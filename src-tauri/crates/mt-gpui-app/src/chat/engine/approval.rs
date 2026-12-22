@@ -36,11 +36,11 @@ fn parse_questions(container: &Value, codex_shape: bool) -> Vec<UserQuestionItem
 pub(super) fn parse_claude_questions(input: &Value) -> Vec<UserQuestionItem> { parse_questions(input, false) }
 pub(super) fn parse_codex_questions(params: &Value) -> Vec<UserQuestionItem> { parse_questions(params, true) }
 
-pub(super) fn question_prompt_for(question: &UserQuestionItem) -> TuiPermissionPrompt {
+pub(super) fn question_prompt_for(question: &UserQuestionItem, title: String) -> TuiPermissionPrompt {
     let mut options: Vec<TuiPermissionOption> = question.options.iter().enumerate()
         .map(|(index, label)| TuiPermissionOption { label: label.clone(), index, digit: None }).collect();
     if options.is_empty() { options.push(TuiPermissionOption { label: "Submit".into(), index: 0, digit: None }); }
-    TuiPermissionPrompt { options, selected: 0, mode: TuiPermissionMode::Arrow }
+    TuiPermissionPrompt { title, options, selected: 0, mode: TuiPermissionMode::Arrow }
 }
 
 pub(super) fn question_title_for(q: &UserQuestionItem, index: usize, total: usize) -> String {
@@ -122,12 +122,13 @@ pub(super) fn answer_for(session: &mut ChatSessionState, pending: &PendingApprov
             let mut next_answers = answers.clone();
             if let Some(q) = questions.get(*index) { next_answers.insert(q.question.clone(), Value::String(chosen)); }
             if let Some(next_q) = questions.get(*index + 1) {
+                let title = question_title_for(next_q, *index + 1, questions.len());
                 session.approval = Some(PendingApproval {
                     kind: ApprovalKind::ClaudeQuestion {
                         request_id: request_id.clone(), input: input.clone(), questions: questions.clone(), index: *index + 1, answers: next_answers,
                     },
-                    prompt: question_prompt_for(next_q),
-                    title: question_title_for(next_q, *index + 1, questions.len()),
+                    prompt: question_prompt_for(next_q, title.clone()),
+                    title,
                 });
                 session.status = "Waiting for approval".into();
                 return Ok(Vec::new());
@@ -151,12 +152,13 @@ pub(super) fn answer_for(session: &mut ChatSessionState, pending: &PendingApprov
             let mut next_answers = answers.clone();
             if let Some(q) = questions.get(*index) { next_answers.insert(q.id.clone(), json!({ "answers": [chosen] })); }
             if let Some(next_q) = questions.get(*index + 1) {
+                let title = question_title_for(next_q, *index + 1, questions.len());
                 session.approval = Some(PendingApproval {
                     kind: ApprovalKind::CodexUserInput {
                         rpc_id: rpc_id.clone(), questions: questions.clone(), index: *index + 1, answers: next_answers,
                     },
-                    prompt: question_prompt_for(next_q),
-                    title: question_title_for(next_q, *index + 1, questions.len()),
+                    prompt: question_prompt_for(next_q, title.clone()),
+                    title,
                 });
                 session.status = "Waiting for approval".into();
                 return Ok(Vec::new());

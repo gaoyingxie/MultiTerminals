@@ -4,6 +4,7 @@ use crate::model::types::SubagentRun;
 
 fn prompt_arrow() -> TuiPermissionPrompt {
     TuiPermissionPrompt {
+        title: "Permission required".into(),
         options: vec![
             TuiPermissionOption { label: "Yes".into(), index: 0, digit: None },
             TuiPermissionOption { label: "No".into(), index: 1, digit: None },
@@ -15,6 +16,7 @@ fn prompt_arrow() -> TuiPermissionPrompt {
 
 fn prompt_digit() -> TuiPermissionPrompt {
     TuiPermissionPrompt {
+        title: "Permission required".into(),
         options: vec![
             TuiPermissionOption { label: "Yes".into(), index: 0, digit: Some(1) },
             TuiPermissionOption {

@@ -343,7 +343,7 @@ impl ChatView {
             .flex().flex_row().items_end().gap(px(6.))
             .child(div().flex_1().min_w_0().child(Textarea::new(&self.approval_input)))
             .child(
-                Button::new(theme, "approval-custom-send", "Send custom").sm().on_click(move |_, window, cx| {
+                Button::new(theme, "approval-custom-send", "Send").sm().on_click(move |_, window, cx| {
                     if let Some(v) = weak_s.upgrade() { v.update(cx, |this, cx| this.submit_approval_custom(window, cx)); }
                 }),
             )
@@ -353,15 +353,12 @@ impl ChatView {
                 }),
             );
 
-        Some(
-            v_stack(6.)
-                .flex_none().px(px(12.)).py(px(8.))
-                .border_t_1().border_color(theme.warn.to_hsla()).bg(theme.surface.to_hsla())
-                .child(heading_label(theme.type_scale.small, theme.warn.to_hsla(), "Permission required"))
-                .child(options)
-                .child(controls)
-                .into_any_element(),
-        )
+        let mut bar = v_stack(6.)
+            .flex_none().px(px(12.)).py(px(8.))
+            .border_t_1().border_color(theme.warn.to_hsla()).bg(theme.surface.to_hsla())
+            .child(heading_label(theme.type_scale.small, theme.warn.to_hsla(), prompt.title.clone()));
+        if !prompt.options.is_empty() { bar = bar.child(options); }
+        Some(bar.child(controls).into_any_element())
     }
 }
 

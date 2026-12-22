@@ -164,11 +164,14 @@ fn p0_10_claude_ask_user_question_and_codex_request_user_input_collect_real_answ
         }
     }));
     assert_eq!(c.approval.as_ref().unwrap().prompt.options[1].label, "Postgres");
+    assert_eq!(c.approval.as_ref().unwrap().prompt.title, "(1/2) DB: Which database?");
+    assert_ne!(c.approval.as_ref().unwrap().prompt.title, "Permission required");
     let step1 = c
         .resolve_approval(&ApprovalAction::Choose { index: 1, keys: String::new() })
         .unwrap();
     assert!(step1.is_empty(), "first question advances to second without sending yet");
     assert!(c.approval.is_some());
+    assert_eq!(c.approval.as_ref().unwrap().prompt.title, "(2/2) Schema name?");
     let step2 = c
         .resolve_approval(&ApprovalAction::Custom("custom_schema".into()))
         .unwrap();
@@ -197,9 +200,12 @@ fn p0_10_claude_ask_user_question_and_codex_request_user_input_collect_real_answ
         }
     }));
     assert_eq!(x.approval.as_ref().unwrap().prompt.options[1].label, "Thorough");
+    assert_eq!(x.approval.as_ref().unwrap().prompt.title, "(1/2) Pick mode");
+    assert_ne!(x.approval.as_ref().unwrap().prompt.title, "Permission required");
     let _ = x
         .resolve_approval(&ApprovalAction::Choose { index: 1, keys: String::new() })
         .unwrap();
+    assert_eq!(x.approval.as_ref().unwrap().prompt.title, "(2/2) Extra note");
     let done = x
         .resolve_approval(&ApprovalAction::Custom("check edge cases".into()))
         .unwrap();

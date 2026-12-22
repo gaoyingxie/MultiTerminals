@@ -135,6 +135,7 @@ fn header_and_status_labels_format_states() {
             method: "confirm".into(),
         },
         prompt: TuiPermissionPrompt {
+            title: "Allow Bash?".into(),
             options: vec![
                 TuiPermissionOption {
                     label: "Yes".into(),
@@ -262,6 +263,9 @@ fn pi_extension_select_approval_routes_chosen_value() {
     }));
     let approval = s.approval.as_ref().unwrap();
     assert_eq!(approval.prompt.options.len(), 2);
+    assert_eq!(approval.prompt.title, "Pick one");
+    let labels: Vec<&str> = approval.prompt.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, vec!["Allow once", "Deny"]);
     assert_eq!(s.status_label(), "Waiting for approval");
 
     let effects = s
@@ -356,6 +360,68 @@ fn pi_confirm_and_custom_approval_routing() {
 }
 
 #[test]
+fn pi_input_and_editor_prompts_render_single_input_row_with_request_title() {
+    let mut s = pi_session();
+    for (method, title) in [("input", "Which database? — Type your answer:"), ("editor", "Notes")] {
+        s.apply_record(&json!({
+            "type": "extension_ui_request",
+            "id": format!("{method}-1"),
+            "method": method,
+            "title": title
+        }));
+        let approval = s.approval.as_ref().unwrap();
+        assert_eq!(approval.prompt.title, title);
+        assert_ne!(approval.prompt.title, "Permission required");
+        assert!(approval.prompt.options.is_empty(), "input prompts must not render Send/Cancel option rows");
+        let effects = s
+            .resolve_approval(&ApprovalAction::Custom("typed answer".into()))
+            .unwrap();
+        let value: Value = match &effects[0] {
+            Effect::SendLine(line) => serde_json::from_str(line).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(value["value"], "typed answer");
+    }
+    s.apply_record(&json!({
+        "type": "extension_ui_request",
+        "id": "in-no-title",
+        "method": "input"
+    }));
+    let prompt = &s.approval.as_ref().unwrap().prompt;
+    assert_eq!(prompt.title, "Input required");
+    assert!(prompt.options.is_empty());
+}
+
+#[test]
+fn pi_select_prompts_show_only_real_options_and_question_titles() {
+    let mut s = pi_session();
+    s.apply_record(&json!({
+        "type": "extension_ui_request",
+        "id": "sel-1",
+        "method": "select",
+        "title": "Which database?",
+        "options": ["SQLite", "Postgres", "✎ Type something."]
+    }));
+    let prompt = &s.approval.as_ref().unwrap().prompt;
+    let labels: Vec<&str> = prompt.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, vec!["SQLite", "Postgres", "✎ Type something."]);
+    assert_eq!(prompt.title, "Which database?");
+    assert_ne!(prompt.title, "Permission required");
+
+    s.apply_record(&json!({
+        "type": "extension_ui_request",
+        "id": "sel-no-options",
+        "method": "select"
+    }));
+    let prompt = &s.approval.as_ref().unwrap().prompt;
+    assert_eq!(prompt.title, "Question");
+    let labels: Vec<&str> = prompt.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, vec!["Allow", "Deny"]);
+    assert!(!labels.contains(&"Send"));
+    assert!(!labels.contains(&"Cancel"));
+}
+
+#[test]
 fn claude_stream_deltas_and_assistant_record_do_not_duplicate_text() {
     let mut s = ChatSessionState::new("c1", AgentKind::Claude, "C:/w");
     s.set_started();
@@ -409,6 +475,7 @@ fn claude_permission_approval_routes_allow_and_deny() {
     let prompt = &s.approval.as_ref().unwrap().prompt;
     let labels: Vec<&str> = prompt.options.iter().map(|o| o.label.as_str()).collect();
     assert_eq!(labels, vec!["Allow once", "Allow always", "Deny"]);
+    assert_eq!(prompt.title, "Permission required");
 
     let effects = s
         .resolve_approval(&ApprovalAction::Choose {
@@ -481,6 +548,7 @@ fn codex_server_approval_requests_route_decisions() {
     });
     s.apply_record(&request);
     assert!(s.approval.is_some());
+    assert_eq!(s.approval.as_ref().unwrap().prompt.title, "Permission required");
     let effects = s
         .resolve_approval(&ApprovalAction::Choose {
             index: 1,

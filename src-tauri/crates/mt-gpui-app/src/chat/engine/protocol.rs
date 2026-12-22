@@ -50,8 +50,9 @@ pub(super) fn pi_queue_texts(value: &Value) -> Vec<String> {
         .collect()
 }
 
-fn prompt_options(labels: &[&str], mode: TuiPermissionMode) -> TuiPermissionPrompt {
+fn prompt_options(title: String, labels: &[&str], mode: TuiPermissionMode) -> TuiPermissionPrompt {
     TuiPermissionPrompt {
+        title,
         options: labels
             .iter()
             .enumerate()
@@ -665,7 +666,8 @@ impl ChatSessionState {
         if id.is_empty() {
             return;
         }
-        let title = non_empty(record.get("title")).unwrap_or("Permission required").to_string();
+        let fallback = if matches!(method, "input" | "editor") { "Input required" } else { "Question" };
+        let title = non_empty(record.get("title")).unwrap_or(fallback).to_string();
         let mut options: Vec<TuiPermissionOption> = record
             .get("options")
             .and_then(Value::as_array)
@@ -678,17 +680,13 @@ impl ChatSessionState {
                     .collect()
             })
             .unwrap_or_default();
-        if options.is_empty() {
-            let labels: &[&str] = match method {
-                "confirm" => &["Yes", "No"],
-                "input" | "editor" => &["Send", "Cancel"],
-                _ => &["Allow", "Deny"],
-            };
-            options = prompt_options(labels, TuiPermissionMode::Arrow).options;
+        if options.is_empty() && !matches!(method, "input" | "editor") {
+            let labels: &[&str] = if method == "confirm" { &["Yes", "No"] } else { &["Allow", "Deny"] };
+            options = prompt_options(String::new(), labels, TuiPermissionMode::Arrow).options;
         }
         self.approval = Some(PendingApproval {
             kind: ApprovalKind::PiExtension { request_id: id.to_string(), method: method.to_string() },
-            prompt: TuiPermissionPrompt { options, selected: 0, mode: TuiPermissionMode::Arrow },
+            prompt: TuiPermissionPrompt { title: title.clone(), options, selected: 0, mode: TuiPermissionMode::Arrow },
             title,
         });
         self.status = "Waiting for approval".to_string();
@@ -907,8 +905,8 @@ impl ChatSessionState {
                 if tool == "AskUserQuestion" {
                     let questions = parse_claude_questions(&input);
                     if !questions.is_empty() {
-                        let prompt = question_prompt_for(&questions[0]);
                         let title = question_title_for(&questions[0], 0, questions.len());
+                        let prompt = question_prompt_for(&questions[0], title.clone());
                         self.approval = Some(PendingApproval {
                             kind: ApprovalKind::ClaudeQuestion {
                                 request_id: id.to_string(),
@@ -929,9 +927,10 @@ impl ChatSessionState {
                 } else {
                     (format!("Allow {tool}?"), &["Allow once", "Allow always", "Deny"])
                 };
+                let heading = if tool == "AskUserQuestion" { title.clone() } else { "Permission required".into() };
                 self.approval = Some(PendingApproval {
                     kind: ApprovalKind::ClaudePermission { request_id: id.to_string(), tool, input },
-                    prompt: prompt_options(labels, TuiPermissionMode::Digit),
+                    prompt: prompt_options(heading, labels, TuiPermissionMode::Digit),
                     title,
                 });
                 self.status = "Waiting for approval".to_string();
@@ -1074,8 +1073,8 @@ impl ChatSessionState {
         if matches!(approval.kind, WireApprovalKind::UserInput) {
             let questions = parse_codex_questions(&params);
             if !questions.is_empty() {
-                let prompt = question_prompt_for(&questions[0]);
                 let title = question_title_for(&questions[0], 0, questions.len());
+                let prompt = question_prompt_for(&questions[0], title.clone());
                 self.approval = Some(PendingApproval {
                     kind: ApprovalKind::CodexUserInput { rpc_id, questions, index: 0, answers: serde_json::Map::new() },
                     prompt,
@@ -1102,9 +1101,10 @@ impl ChatSessionState {
                 }).to_string())];
             }
         };
+        let heading = if method == "item/tool/requestUserInput" { title.clone() } else { "Permission required".into() };
         self.approval = Some(PendingApproval {
             kind: ApprovalKind::CodexServer { rpc_id, method, params },
-            prompt: prompt_options(labels, TuiPermissionMode::Arrow),
+            prompt: prompt_options(heading, labels, TuiPermissionMode::Arrow),
             title,
         });
         self.status = "Waiting for approval".to_string();

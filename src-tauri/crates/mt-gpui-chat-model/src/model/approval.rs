@@ -16,6 +16,7 @@ pub enum TuiPermissionMode { Arrow, Digit }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuiPermissionPrompt {
+    pub title: String,
     pub options: Vec<TuiPermissionOption>,
     pub selected: usize,
     pub mode: TuiPermissionMode,
@@ -50,6 +51,7 @@ mod tests {
 
     fn arrow_prompt(labels: &[&str], selected: usize) -> TuiPermissionPrompt {
         TuiPermissionPrompt {
+            title: "Permission required".into(),
             options: labels
                 .iter()
                 .enumerate()
@@ -66,6 +68,7 @@ mod tests {
 
     fn digit_prompt(labels: &[(&str, i64)], selected: usize) -> TuiPermissionPrompt {
         TuiPermissionPrompt {
+            title: "Permission required".into(),
             options: labels
                 .iter()
                 .enumerate()

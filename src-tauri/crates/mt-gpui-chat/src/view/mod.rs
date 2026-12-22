@@ -749,6 +749,11 @@ impl ChatView {
             self.close_find(window, cx);
             return;
         }
+        if key == "escape" && self.state.approval().is_some() {
+            cx.stop_propagation();
+            self.cancel_approval(cx);
+            return;
+        }
         if self.state.completion().is_some() {
             match key {
                 "down" => { cx.stop_propagation(); self.state.move_completion(1); cx.notify(); return; }
