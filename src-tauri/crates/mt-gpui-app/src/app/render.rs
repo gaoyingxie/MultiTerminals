@@ -7,12 +7,13 @@ use gpui::{
 use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
 use mt_core::types::DefaultSurface;
-use mt_gpui_theme::gpui_compat::{title_bar_chrome, tooltip_builder};
+use mt_gpui_theme::gpui_compat::{svg_icon, title_bar_chrome, tooltip_builder};
 use mt_gpui_theme::{
     tab_chip, tab_chip_action_button, tab_chip_close_button, tab_chip_icon, tab_chip_label,
-    tab_chip_status_dot, GraphiteTheme,
+    tab_chip_status_dot, tab_chip_tag, GraphiteTheme, MONO_FONT_FAMILY,
 };
-use mt_gpui_ui::{h_stack, v_stack, Button, Card, KbdPill};
+use mt_gpui_shell::shortcuts::{hint_for, ShellAction};
+use mt_gpui_ui::{h_stack, v_stack, Button, Card, Hairline, KbdPill, StatusDot, Tone};
 use mt_workspace_model::layout::{self as pane_layout, PaneDir, PaneLayout, PaneSide, SplitSide};
 use mt_workspace_model::reorder::{tab_insertion_for, TabChip};
 
@@ -24,6 +25,7 @@ use crate::terminal::TerminalStatus;
 use crate::terminal_agent;
 use crate::workspace::sidebar_groups;
 
+use super::dialogs::SETTINGS_PANEL_W;
 use super::plugin_surface::PluginSurface;
 use super::*;
 
@@ -72,7 +74,7 @@ fn empty_state_badge(theme: &GraphiteTheme, icon_name: IconName) -> gpui::Div {
 fn empty_state_title(theme: &GraphiteTheme, title: impl Into<SharedString>) -> gpui::Div {
     div()
         .max_w_full().text_size(px(theme.type_scale.dialog_title))
-        .font_weight(FontWeight::SEMIBOLD).text_color(theme.fg.to_hsla())
+        .font_weight(FontWeight::MEDIUM).text_color(theme.fg.to_hsla())
         .overflow_hidden().text_ellipsis().child(title.into())
 }
 
@@ -108,7 +110,7 @@ impl AppView {
         }
         let viewport = window.viewport_size();
         let x = if self.settings.sidebar_visible { self.settings.sidebar_width as f32 } else { 0.0 };
-        let right = if self.settings_open { 304.0 } else { 0.0 };
+        let right = if self.settings_open { SETTINGS_PANEL_W } else { 0.0 };
         let y = 34.0 + self.settings.theme.graphite().metrics.bar_h;
         UiRect {
             x,
@@ -343,7 +345,6 @@ impl AppView {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.settings.theme.graphite();
         let sidebar_visible = self.settings.sidebar_visible;
-        let hover_bg = theme.row_hover.to_hsla();
         let rule = theme.rule.to_hsla();
         let fg_dim = theme.fg_dim.to_hsla();
         let stop_drag = |el: gpui::Div| {
@@ -365,24 +366,22 @@ impl AppView {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).text_color(fg_dim).truncate().child("MultiTerminals")),
             )
             .child(stop_drag(div()).child(icon_button(
+                theme,
                 SharedString::from("toggle-sidebar"),
                 if sidebar_visible { IconName::PanelLeftClose } else { IconName::PanelLeftOpen },
                 "Toggle sidebar (Ctrl+B)",
-                fg_dim,
-                hover_bg,
                 cx,
-                |this, _, _, cx| this.toggle_sidebar(cx),
+                |this, cx| this.toggle_sidebar(cx),
             )));
 
         let right_chrome = h_stack(4.).flex_none().when(!sidebar_visible, |el| {
             el.child(stop_drag(div()).child(icon_button(
+                theme,
                 SharedString::from("menu-toggle"),
                 IconName::Settings,
                 "Settings & menu",
-                if self.menu_open { theme.fg.to_hsla() } else { fg_dim },
-                hover_bg,
                 cx,
-                |this, _, _, cx| this.toggle_gear_menu(cx),
+                |this, cx| this.toggle_gear_menu(cx),
             )))
         });
 
@@ -541,6 +540,9 @@ impl AppView {
         container
     }
 
+    /// Moment #1: the terminal empty state. Real project context, one quiet
+    /// hairline list of launch options, a single primary action and the real
+    /// keybindings — no decorative icon box, no stray corner button.
     fn render_empty_project(&self, theme: &GraphiteTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(project) = self
             .selected_project
@@ -555,41 +557,115 @@ impl AppView {
         let has_agents = actions.len() > 1;
         let pid = project.id.clone();
         let menu_pid = project.id.clone();
+        let meta = self.git_meta.get(&project.id);
+        let cwd = crate::git_meta::cwd_for_project_path(&project.path, meta);
+        let branch = crate::git_meta::branch_for(&project.path, meta);
+        let dirty = meta.and_then(|m| m.dirty).unwrap_or(false);
+        let shell_label = self
+            .settings
+            .shell
+            .as_deref()
+            .and_then(|path| self.shells.iter().find(|s| s.path == path))
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "System default".to_string());
 
         let mut stack = v_stack(0.)
-            .items_center().max_w(px(360.))
-            .child(empty_state_badge(theme, IconName::SquareTerminal))
-            .child(empty_state_title(theme, project.name.clone()).mt(px(14.)))
-            .child(empty_state_description(theme, empty_project_description(has_agents)).mt(px(6.)));
+            .w_full().max_w(px(520.))
+            .child(
+                v_stack(4.)
+                    .child(
+                        div()
+                            .text_size(px(theme.type_scale.dialog_title))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg.to_hsla())
+                            .overflow_hidden().text_ellipsis()
+                            .child(project.name.clone()),
+                    )
+                    .child(
+                        h_stack(8.)
+                            .child(
+                                div()
+                                    .flex_1().min_w_0()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(theme.type_scale.small))
+                                    .text_color(theme.fg_faint.to_hsla())
+                                    .overflow_hidden().text_ellipsis()
+                                    .child(cwd),
+                            )
+                            .when_some(branch, |el, branch| {
+                                el.child(
+                                    h_stack(4.).flex_none()
+                                        .child(Icon::new(IconName::GitBranch).with_size(px(12.)).text_color(theme.fg_faint.to_hsla()))
+                                        .child(div().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child(branch)),
+                                )
+                            })
+                            .when(dirty, |el| el.child(StatusDot::tone(theme, Tone::Warn).size(5.0))),
+                    ),
+            )
+            .child(div().mt(px(16.)).child(Hairline::new(*theme)))
+            .child(
+                div()
+                    .mt(px(16.))
+                    .text_size(px(theme.type_scale.base_md))
+                    .text_color(theme.fg_faint.to_hsla())
+                    .child(empty_project_description(has_agents)),
+            );
 
-        let mut agent_row = h_stack(8.).flex_wrap().justify_center();
-        let mut agent_count = 0usize;
+        let mut list = v_stack(0.).w_full().mt(px(8.));
         for action in actions {
             match action {
                 EmptyAction::NewTerminal => {
                     let new_pid = pid.clone();
-                    stack = stack.child(
-                        div().mt(px(22.)).child(
-                            Button::new(*theme, "empty-new-terminal", "New terminal")
-                                .primary()
-                                .icon(Icon::new(IconName::Plus).with_size(px(13.)))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.selected_project.as_deref() != Some(new_pid.as_str()) {
-                                        this.switch_to_project(&new_pid, None, cx);
-                                    }
-                                    this.new_terminal_tab(None, None, None, cx);
-                                })),
-                        ),
+                    list = list.child(
+                        h_stack(8.)
+                            .id("empty-shell")
+                            .h(px(28.)).px(px(8.)).cursor_pointer()
+                            .border_b_1().border_color(theme.rule.to_hsla())
+                            .hover(|s| s.bg(theme.row_hover.to_hsla()))
+                            .child(svg_icon(IconName::SquareTerminal.path(), 12., theme.fg_dim.to_hsla()))
+                            .child(div().flex_none().text_size(px(theme.type_scale.body)).text_color(theme.fg.to_hsla()).child("Shell"))
+                            .child(
+                                div()
+                                    .flex_1().min_w_0()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(theme.type_scale.small))
+                                    .text_color(theme.fg_faint.to_hsla())
+                                    .overflow_hidden().text_ellipsis()
+                                    .child(shell_label.clone()),
+                            )
+                            .child(div().flex_none().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child("Start"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                if this.selected_project.as_deref() != Some(new_pid.as_str()) {
+                                    this.switch_to_project(&new_pid, None, cx);
+                                }
+                                this.new_terminal_tab(None, None, None, cx);
+                            })),
                     );
                 }
                 EmptyAction::Agent { command, label } => {
                     let pid_agent = pid.clone();
                     let tip = format!("Start {label} in {}", project.name);
                     let id = SharedString::from(format!("empty-agent-{command}"));
-                    agent_count += 1;
-                    agent_row = agent_row.child(
-                        Button::new(*theme, id, label.clone())
-                            .secondary().sm().tooltip(tip)
+                    let agent_kind = AgentKind::from_command(&command);
+                    list = list.child(
+                        h_stack(8.)
+                            .id(id)
+                            .h(px(28.)).px(px(8.)).cursor_pointer()
+                            .border_b_1().border_color(theme.rule.to_hsla())
+                            .hover(|s| s.bg(theme.row_hover.to_hsla()))
+                            .tooltip(tooltip_builder(tip))
+                            .child(svg_icon(agent_kind.map_or_else(|| IconName::SquareTerminal.path(), |agent| agent.icon()), 12., agent_kind.map_or_else(|| theme.fg_dim.to_hsla(), |agent| agent.icon_color(theme).to_hsla())))
+                            .child(div().flex_none().text_size(px(theme.type_scale.body)).text_color(theme.fg.to_hsla()).child(label.clone()))
+                            .child(
+                                div()
+                                    .flex_1().min_w_0()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(theme.type_scale.small))
+                                    .text_color(theme.fg_faint.to_hsla())
+                                    .overflow_hidden().text_ellipsis()
+                                    .child(command.clone()),
+                            )
+                            .child(div().flex_none().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child("Start"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 if this.selected_project.as_deref() != Some(pid_agent.as_str()) {
                                     this.switch_to_project(&pid_agent, None, cx);
@@ -605,17 +681,34 @@ impl AppView {
                 }
             }
         }
-        if agent_count > 0 {
-            stack = stack.child(div().mt(px(10.)).child(agent_row));
-        }
+        stack = stack.child(list).child(
+            div().mt(px(16.)).child(
+                Button::new(*theme, "empty-new-terminal", "New terminal")
+                    .primary()
+                    .icon(Icon::new(IconName::Plus).with_size(px(13.)))
+                    .tooltip("Choose a shell or agent")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let pos = this.last_pointer;
+                        this.open_new_terminal_context(Some(menu_pid.clone()), None, pos, cx);
+                    })),
+            ),
+        );
 
         stack = stack.child(
-            h_stack(5.)
-                .mt(px(22.)).text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla())
-                .child("or press")
-                .child(KbdPill::new(*theme, "Ctrl"))
-                .child("+")
-                .child(KbdPill::new(*theme, "T")),
+            h_stack(8.)
+                .mt(px(16.))
+                .text_size(px(theme.type_scale.small))
+                .text_color(theme.fg_faint.to_hsla())
+                .children(
+                    [
+                        (ShellAction::NewTerminal, "Terminal"),
+                        (ShellAction::NewChat, "Chat"),
+                        (ShellAction::SplitRight, "Split"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(action, label)| hint_for(action).map(|keys| (keys, label)))
+                    .map(|(keys, label)| h_stack(4.).child(KbdPill::new(*theme, keys)).child(label)),
+                ),
         );
 
         if self.smoke {
@@ -625,27 +718,12 @@ impl AppView {
                 "no terminal daemon found (set MT_DAEMON_EXE or build src-tauri/daemon)"
             };
             stack = stack.child(
-                div().mt(px(10.)).text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(smoke_note),
+                div().mt(px(8.)).text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(smoke_note),
             );
         }
 
-        let corner_menu = div().absolute().left(px(8.)).top(px(7.)).child(icon_button(
-            SharedString::from("empty-new-menu"),
-            IconName::Plus,
-            "Choose a shell or agent",
-            theme.fg_faint.to_hsla(),
-            theme.row_hover.to_hsla(),
-            cx,
-            move |this, _, _, cx| {
-                cx.stop_propagation();
-                let pos = this.last_pointer;
-                this.open_new_terminal_context(Some(menu_pid.clone()), None, pos, cx);
-            },
-        ));
-
         div()
-            .relative().size_full().flex().flex_col().items_center().justify_center().p(px(24.))
-            .child(corner_menu)
+            .size_full().flex().flex_col().items_center().justify_center().p(px(24.))
             .child(stack)
             .into_any_element()
     }
@@ -654,10 +732,10 @@ impl AppView {
         div()
             .size_full().flex().flex_col().items_center().justify_center().p(px(24.))
             .child(empty_state_badge(theme, IconName::FolderPlus))
-            .child(empty_state_title(theme, "No projects yet").mt(px(14.)))
-            .child(empty_state_description(theme, "Add a project folder to get started.").mt(px(6.)))
+            .child(empty_state_title(theme, "No projects yet").mt(px(16.)))
+            .child(empty_state_description(theme, "Add a project folder to get started.").mt(px(8.)))
             .child(
-                div().mt(px(22.)).child(
+                div().mt(px(16.)).child(
                     Button::new(*theme, "empty-add-project", "Add a folder")
                         .primary()
                         .icon(Icon::new(IconName::FolderPlus).with_size(px(13.)))
@@ -679,7 +757,6 @@ impl AppView {
         let active_here = pb.tabs.iter().any(|id| Some(id.as_str()) == self.active_session.as_deref());
         let is_split = !pb.path.is_empty();
         let fg_faint = theme.fg_faint.to_hsla();
-        let hover_bg = theme.row_hover.to_hsla();
 
         let mut tabs_strip = h_stack(4.)
             .flex_1().min_w_0().overflow_hidden()
@@ -694,25 +771,23 @@ impl AppView {
         let menu_project = self.workspace.state.sessions.iter().find(|s| s.id == anchor).map(|s| s.project_id.clone());
         tabs_strip = tabs_strip
             .child(icon_button(
+                theme,
                 SharedString::from(format!("pane-add-{}", pb.path)),
                 IconName::Plus,
                 "New terminal in this pane",
-                fg_faint,
-                hover_bg,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.new_terminal_tab(Some(add_anchor.clone()), None, None, cx);
                 },
             ))
             .child(icon_button(
+                theme,
                 SharedString::from(format!("pane-new-menu-{}", pb.path)),
                 IconName::ChevronDown,
                 "New terminal menu",
-                fg_faint,
-                hover_bg,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     let pos = this.last_pointer;
                     this.open_new_terminal_context(menu_project.clone(), Some(menu_anchor.clone()), pos, cx);
@@ -722,25 +797,23 @@ impl AppView {
         let (handoff_sid, split_r, split_d) = (anchor.clone(), anchor.clone(), anchor.clone());
         let pane_actions = h_stack(2.).flex_none()
             .child(icon_button(
+                theme,
                 SharedString::from(format!("pane-handoff-{}", pb.path)),
                 IconName::ArrowUpRight,
                 "Continue in a new session…",
-                fg_faint,
-                hover_bg,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.begin_continue_in_new_session(&handoff_sid, cx);
                 },
             ))
             .child(icon_button(
+                theme,
                 SharedString::from(format!("pane-split-r-{}", pb.path)),
                 IconName::Columns2,
                 "Split right",
-                fg_faint,
-                hover_bg,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.select_tab(MainTab::Terminal, cx);
                     this.focus_or_add_session(&split_r, None, cx);
@@ -748,13 +821,12 @@ impl AppView {
                 },
             ))
             .child(icon_button(
+                theme,
                 SharedString::from(format!("pane-split-d-{}", pb.path)),
                 IconName::Rows2,
                 "Split down",
-                fg_faint,
-                hover_bg,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.select_tab(MainTab::Terminal, cx);
                     this.focus_or_add_session(&split_d, None, cx);
@@ -837,6 +909,9 @@ impl AppView {
         let show_chat_toggle = session.as_ref().is_some_and(session_has_chat_face);
         let chat_face_active = show_chat_toggle && self.terminal_chat_face_active(tab_id, cx);
         let tab = self.terminals.get(tab_id);
+        let agent_kind = tab.and_then(|t| t.agent.as_ref()).and_then(|a| a.command.as_deref()).and_then(AgentKind::from_command)
+            .or_else(|| session.as_ref().and_then(|s| s.command.as_deref()).and_then(AgentKind::from_command))
+            .or_else(|| self.chat.read(cx).tab_agent(tab_id));
         let base_title = session.as_ref().map_or_else(|| tab_id.to_string(), |s| s.title.clone());
         let resolved = super::session_registry::resolved_session_title(
             &base_title,
@@ -845,6 +920,8 @@ impl AppView {
             self.live_titles.get(tab_id).map(String::as_str),
         );
         let label = truncate_label(&resolved, 24);
+        let icon_path = agent_kind.map_or_else(|| if is_chat { IconName::MessageSquare.path() } else { IconName::SquareTerminal.path() }, |agent| agent.icon());
+        let agent_tag = agent_kind.filter(|agent| !agent.title_mentions(&resolved)).map(|agent| agent.label());
         let cwd = tab.and_then(|t| t.cwd.clone()).or_else(|| session.as_ref().map(|s| s.cwd.clone())).unwrap_or_default();
         let status_text = if is_chat {
             "chat".to_string()
@@ -943,8 +1020,9 @@ impl AppView {
                     this.open_terminal_context(&ctx_sid, pos, cx);
                 }
             }))
-            .child(tab_chip_icon(theme, if is_chat { IconName::MessageSquare } else { IconName::SquareTerminal }, is_active))
+            .child(tab_chip_icon(theme, icon_path, is_active, agent_kind.map(|agent| agent.icon_color(theme).to_hsla())))
             .child(tab_chip_label(label, is_active))
+            .when_some(agent_tag, |el, tag| el.child(tab_chip_tag(theme, tag)))
             .when_some(agent_badge.and_then(|b| b.text), |el, text| {
                 el.child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(agent_color).child(text))
             })

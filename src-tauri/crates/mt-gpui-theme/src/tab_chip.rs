@@ -15,16 +15,15 @@ use gpui::prelude::*;
 use gpui::{
     div, px, AnyElement, ElementId, FontWeight, Hsla, IntoElement, SharedString, Stateful,
 };
-use crate::gpui_compat::{colored_icon, icon as compat_icon, tooltip_builder, KitIconName as IconName};
-
-use crate::theme::GraphiteTheme;
+use crate::gpui_compat::{colored_icon, icon as compat_icon, svg_icon, tooltip_builder, KitIconName as IconName};
+use crate::theme::{GraphiteTheme, MONO_FONT_FAMILY};
 
 /// Height of every tab chip in every strip.
 pub const TAB_CHIP_HEIGHT: f32 = 26.0;
 /// The longest a chip may grow before its label ellipsises.
 pub const TAB_CHIP_MAX_WIDTH: f32 = 210.0;
 /// Leading icon size inside a chip.
-pub const TAB_CHIP_ICON_SIZE: f32 = 12.5;
+pub const TAB_CHIP_ICON_SIZE: f32 = 12.0;
 /// Trailing action (close / per-tab toggle) hit size inside a chip.
 pub const TAB_CHIP_ACTION_SIZE: f32 = 18.0;
 /// The trailing `+` / `▾` new-tab buttons.
@@ -48,8 +47,8 @@ pub fn tab_strip(id: impl Into<ElementId>) -> TabChip {
         .overflow_x_scroll()
 }
 
-/// One chip container. `selected` draws the Graphite active tab (fill, ring,
-/// shadow and the accent bar every strip used to draw slightly differently).
+/// One chip container. `selected` draws the Graphite active tab (fill, hairline
+/// ring and the accent rail every strip used to draw slightly differently).
 pub fn tab_chip(
     theme: &GraphiteTheme,
     id: impl Into<ElementId>,
@@ -65,7 +64,7 @@ pub fn tab_chip(
         .items_center()
         .gap(px(5.))
         .h(px(TAB_CHIP_HEIGHT))
-        .pl(px(if selected { 9. } else { 7. }))
+        .pl(px(8.))
         .pr(px(4.))
         .max_w(px(TAB_CHIP_MAX_WIDTH))
         .min_w_0()
@@ -90,11 +89,11 @@ pub fn tab_chip(
             .child(
                 div()
                     .absolute()
-                    .left(px(3.))
+                    .left(px(4.))
                     .top(px(5.))
                     .bottom(px(5.))
-                    .w(px(2.5))
-                    .rounded_full()
+                    .w(px(2.))
+                    .rounded(px(1.))
                     .bg(theme.accent.to_hsla()),
             )
     } else {
@@ -119,18 +118,9 @@ pub fn tab_chip_label(text: impl Into<SharedString>, selected: bool) -> gpui::Di
         .child(text.into())
 }
 
-/// The chip's leading icon, tinted for the chip's selected state.
-pub fn tab_chip_icon(theme: &GraphiteTheme, icon: IconName, selected: bool) -> AnyElement {
-    colored_icon(
-        icon,
-        TAB_CHIP_ICON_SIZE,
-        if selected {
-            theme.fg_dim.to_hsla()
-        } else {
-            theme.fg_faint.to_hsla()
-        },
-    )
-    .into_any_element()
+/// The chip's leading icon: agent brand tint when present, else state graphite.
+pub fn tab_chip_icon(theme: &GraphiteTheme, path: impl Into<SharedString>, selected: bool, agent_tint: Option<Hsla>) -> AnyElement {
+    svg_icon(path, TAB_CHIP_ICON_SIZE, agent_tint.unwrap_or_else(|| if selected { theme.fg_dim.to_hsla() } else { theme.fg_faint.to_hsla() })).into_any_element()
 }
 
 /// A 5px status dot (terminal state, worker state, attention).
@@ -141,9 +131,10 @@ pub fn tab_chip_status_dot(color: Hsla) -> gpui::Div {
 /// A tiny inline tag inside a chip (`Auto`, `Claude`, agent badge text).
 pub fn tab_chip_tag(theme: &GraphiteTheme, text: impl Into<SharedString>) -> gpui::Div {
     div()
+        .font_family(MONO_FONT_FAMILY)
         .flex_none()
         .text_size(px(theme.type_scale.micro))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::NORMAL)
         .text_color(theme.fg_faint.to_hsla())
         .child(text.into())
 }
@@ -174,7 +165,7 @@ pub fn tab_chip_close_button(
                 .bg(theme.row_hover.to_hsla())
                 .text_color(theme.fg.to_hsla())
         })
-        .child(compat_icon(IconName::X, 11.))
+        .child(compat_icon(IconName::X, 12.))
 }
 
 /// A trailing icon action inside a chip (the per-tab Terminal ↔ Chat toggle).
@@ -200,9 +191,9 @@ pub fn tab_chip_action_button(
         .tooltip(tooltip)
         .child(colored_icon(
             icon,
-            11.,
+            12.,
             if active {
-                theme.accent.to_hsla()
+                theme.fg.to_hsla()
             } else {
                 theme.fg_faint.to_hsla()
             },
@@ -238,7 +229,7 @@ pub fn tab_chip_new_button(
         .child(compat_icon(IconName::Plus, 12.))
 }
 
-/// The `▾` beside `+` that opens the "new tab with…" menu.
+/// The chevron beside `+` that opens the "new tab with…" menu.
 pub fn tab_chip_menu_button(
     theme: &GraphiteTheme,
     id: impl Into<ElementId>,
@@ -256,7 +247,6 @@ pub fn tab_chip_menu_button(
         .rounded(px(theme.metrics.radius))
         .border_1()
         .border_color(gpui::transparent_black())
-        .text_size(px(theme.type_scale.micro))
         .text_color(theme.fg_faint.to_hsla())
         .cursor_pointer()
         .hover(move |style| {
@@ -266,7 +256,7 @@ pub fn tab_chip_menu_button(
                 .text_color(theme.fg.to_hsla())
         })
         .tooltip(tooltip)
-        .child("▾")
+        .child(compat_icon(IconName::ChevronDown, 12.))
 }
 
 /// A strip that sits inside the window title bar's drag area must swallow the
@@ -293,6 +283,7 @@ mod tests {
     #[test]
     fn chip_metrics_are_one_contract_for_every_strip() {
         assert_eq!(TAB_CHIP_HEIGHT, 26.0);
+        assert_eq!(TAB_CHIP_ICON_SIZE, 12.0);
         assert_eq!(TAB_CHIP_ACTION_SIZE, 18.0);
         assert_eq!(TAB_CHIP_NEW_SIZE, 24.0);
         assert!(TAB_CHIP_MAX_WIDTH > 100.0);

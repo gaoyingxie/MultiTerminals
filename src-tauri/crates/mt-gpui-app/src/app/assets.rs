@@ -49,6 +49,11 @@ gpui_kit::assets::icon_assets!(
         Zap,
     ]
 );
+const AGENT_ICONS: [(&str, &[u8]); 3] = [
+    ("icons/agent-claude.svg", include_bytes!("../../assets/icons/agent-claude.svg")),
+    ("icons/agent-codex.svg", include_bytes!("../../assets/icons/agent-codex.svg")),
+    ("icons/agent-pi.svg", include_bytes!("../../assets/icons/agent-pi.svg")),
+];
 
 /// Application asset source: checks workspace-specific icons first, then falls
 /// back to `gpui_kit::assets::Assets` (the default `gpui-component` bundle).
@@ -60,6 +65,9 @@ impl AssetSource for AppAssets {
         if path.is_empty() {
             return Ok(None);
         }
+        if let Some((_, bytes)) = AGENT_ICONS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         if let Some(bytes) = ExtraAppIcons.load(path)? {
             return Ok(Some(bytes));
         }
@@ -68,10 +76,9 @@ impl AssetSource for AppAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut out = gpui_kit::assets::Assets.list(path)?;
-        for entry in ExtraAppIcons.list(path)? {
-            if !out.contains(&entry) {
-                out.push(entry);
-            }
+        let custom = AGENT_ICONS.iter().filter(|(name, _)| name.starts_with(path)).map(|(name, _)| SharedString::from(*name));
+        for entry in ExtraAppIcons.list(path)?.into_iter().chain(custom) {
+            if !out.contains(&entry) { out.push(entry); }
         }
         Ok(out)
     }
@@ -211,6 +218,30 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to load raw path {path}: {e}"))
                 .unwrap_or_else(|| panic!("missing raw icon asset {path}"));
             assert!(!loaded.is_empty(), "empty SVG for {path}");
+        }
+}
+
+    #[test]
+    fn agent_icons_are_registered_monochrome_svgs() {
+        use crate::chat::AgentKind;
+        for agent in AgentKind::ALL {
+            let path = agent.icon();
+            let loaded = AppAssets
+                .load(&path)
+                .unwrap_or_else(|e| panic!("failed to load {path}: {e}"))
+                .unwrap_or_else(|| panic!("missing icon asset {path}"));
+            let svg = std::str::from_utf8(&loaded)
+                .unwrap_or_else(|e| panic!("invalid UTF-8 SVG {path}: {e}"));
+            assert!(svg.starts_with("<svg"), "expected SVG root for {path}");
+            assert!(
+                svg.contains("viewBox=\"0 0 24 24\"") || svg.contains("viewBox=\"0 0 600 600\""),
+                "expected 24x24 or 600x600 viewBox for {path}"
+            );
+            assert!(
+                svg.contains("stroke=\"currentColor\"") || svg.contains("fill=\"currentColor\""),
+                "expected currentColor paint for {path}"
+            );
+            assert!(svg.trim_end().ends_with("</svg>"), "expected closed SVG for {path}");
         }
     }
 }

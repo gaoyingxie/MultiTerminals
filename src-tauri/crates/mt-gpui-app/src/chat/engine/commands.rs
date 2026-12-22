@@ -725,7 +725,7 @@ impl ChatSessionState {
         let window = resolve_context_window(explicit, model.and_then(|id| self.model_context_window_for(id)), model) as f64;
         if let Some(mut parsed) = prompt_usage(usage, window) {
             if explicit.is_some() { parsed.estimated = None; }
-            self.usage = Some(parsed);
+            self.set_usage(parsed);
         }
     }
     pub fn apply_resources(&mut self, value: &Value) { self.resources = Some(LoadedResources::from_value(value)); self.resources_note.clear(); }
@@ -823,7 +823,7 @@ impl ChatSessionState {
             AgentKind::Codex => mt_gpui_chat::model::codex::codex_rollout_usage(transcript),
             AgentKind::Pi => None,
         };
-        if let Some(u) = usage { self.usage = Some(u); }
+        if let Some(u) = usage { self.set_usage(u); }
         let count = rows.len();
         if count > 0 { self.messages = rows; self.remember_user_messages(); }
         count
@@ -844,7 +844,7 @@ impl ChatSessionState {
         self.messages = loaded.messages;
         self.remember_user_messages();
         self.messages.extend(trailing_system);
-        if let Some(u) = loaded.usage { self.usage = Some(u); }
+        if let Some(u) = loaded.usage { self.set_usage(u); }
         if let Some(t) = loaded.tasks { self.task_dock.observe(t); }
         count
     }

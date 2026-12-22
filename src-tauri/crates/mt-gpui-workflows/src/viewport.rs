@@ -244,16 +244,20 @@ impl WorkflowViewport {
         self.apply_zoom(1.0, None, true)
     }
 
-    /// Wheel zoom toward the cursor. `delta_y` follows the TS wheel event:
-    /// positive scrolls down (zooms out), lines are normalized ×18, deltas clamp
-    /// to ±180 and the factor is `1.0014^(-delta)`.
+    /// Wheel zoom toward the cursor using GPUI's `ScrollEvent.delta.y` sign.
+    /// GPUI Windows maps `WM_MOUSEWHEEL` positive `WHEEL_DELTA` (wheel up, away
+    /// from the user) to positive `y`, and wheel down to negative `y`; both
+    /// `ScrollDelta::Lines` and `ScrollDelta::Pixels` follow that convention.
+    /// Desktop canvas intuition: wheel up zooms in, wheel down zooms out.
+    /// Lines are normalized ×18, deltas clamp to ±180 and the factor is
+    /// `1.0014^(delta)`.
     pub fn zoom_by_wheel(&mut self, delta_y: f32, is_lines: bool, cursor: (f32, f32)) -> bool {
         if delta_y.abs() < 0.5 {
             return false;
         }
         let raw = if is_lines { delta_y * 18.0 } else { delta_y };
         let clamped_delta = raw.clamp(-180.0, 180.0);
-        let factor = 1.0014_f32.powf(-clamped_delta);
+        let factor = 1.0014_f32.powf(clamped_delta);
         self.apply_zoom(self.zoom * factor, Some(cursor), true)
     }
 
@@ -440,28 +444,67 @@ mod tests {
     }
 
     #[test]
+    fn wheel_zoom_up_zooms_in_and_down_zooms_out_with_fixed_anchor() {
+        // GPUI Windows `ScrollWheelEvent` (gpui_platform_windows events.rs):
+        // WM_MOUSEWHEEL computes
+        // `wheel_distance = signed_hiword / WHEEL_DELTA * wheel_scroll_lines`,
+        // so wheel up/away from the user (positive WHEEL_DELTA) gives
+        // delta.y > 0.0, and wheel down/toward the user gives delta.y < 0.0.
+        // That is the opposite of web WheelEvent.deltaY (positive = scroll
+        // down). Desktop canvas intuition: wheel up zooms in, wheel down out.
+        let anchor = (200.0_f32, 150.0_f32);
+        for (delta, is_lines) in [(3.0_f32, true), (30.0_f32, false)] {
+            let mut vp = WorkflowViewport::new(false);
+            vp.set_viewport_size(800.0, 600.0);
+            let (wx_before, wy_before) = vp.screen_to_world(anchor.0, anchor.1);
+
+            // Wheel up (GPUI positive y) zooms in, cursor world point fixed.
+            assert!(vp.zoom_by_wheel(delta, is_lines, anchor));
+            assert!(vp.zoom > 1.0, "wheel up should zoom in, got {}", vp.zoom);
+            let (wx, wy) = vp.screen_to_world(anchor.0, anchor.1);
+            approx(wx, wx_before);
+            approx(wy, wy_before);
+            approx(vp.pan_x + wx_before * vp.zoom, anchor.0);
+            approx(vp.pan_y + wy_before * vp.zoom, anchor.1);
+
+            // Wheel down (GPUI negative y) zooms out, same anchor fixed.
+            let zoomed_in = vp.zoom;
+            assert!(vp.zoom_by_wheel(-delta, is_lines, anchor));
+            assert!(
+                vp.zoom < zoomed_in,
+                "wheel down should zoom out, got {} from {zoomed_in}",
+                vp.zoom
+            );
+            let (wx, wy) = vp.screen_to_world(anchor.0, anchor.1);
+            approx(wx, wx_before);
+            approx(wy, wy_before);
+            approx(vp.pan_x + wx_before * vp.zoom, anchor.0);
+            approx(vp.pan_y + wy_before * vp.zoom, anchor.1);
+        }
+    }
+
+    #[test]
     fn wheel_zoom_direction_clamps_and_ignores_micro_deltas() {
         let mut vp = WorkflowViewport::new(false);
         vp.set_viewport_size(800.0, 600.0);
         assert!(!vp.zoom_by_wheel(0.2, false, (100.0, 100.0)));
         assert_eq!(vp.zoom, 1.0);
 
-        // Positive wheel delta zooms out; the anchor stays fixed.
+        // Positive (wheel up) zooms in; the anchor stays fixed.
         assert!(vp.zoom_by_wheel(10.0, true, (100.0, 100.0)));
-        assert!(vp.zoom < 1.0);
-        assert!(vp.zoom > 0.5 && vp.zoom < 1.0);
+        assert!(vp.zoom > 1.0);
+        assert!(vp.zoom < 2.2);
         let (wx, wy) = vp.screen_to_world(100.0, 100.0);
         approx(vp.pan_x + wx * vp.zoom, 100.0);
         approx(vp.pan_y + wy * vp.zoom, 100.0);
-
-        // Negative delta zooms in and clamps at MAX_ZOOM.
+        // Huge positive deltas clamp at MAX_ZOOM.
         for _ in 0..10 {
-            vp.zoom_by_wheel(-180.0, false, (100.0, 100.0));
+            vp.zoom_by_wheel(180.0, false, (100.0, 100.0));
         }
         approx(vp.zoom, clamp_zoom(2.2));
-        // Huge positive clamps at MIN_ZOOM.
+        // Negative (wheel down) zooms out and clamps at MIN_ZOOM.
         for _ in 0..20 {
-            vp.zoom_by_wheel(180.0, false, (100.0, 100.0));
+            vp.zoom_by_wheel(-180.0, false, (100.0, 100.0));
         }
         assert_eq!(vp.zoom, clamp_zoom(0.5));
     }

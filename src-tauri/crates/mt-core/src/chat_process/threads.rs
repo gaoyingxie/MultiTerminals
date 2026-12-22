@@ -176,6 +176,7 @@ pub(super) fn track_codex_answer(
             }
             CodexRecord::Ours
         }
+        (CodexRequest::Turn, Some(_)) if status.turn_active => CodexRecord::Ours,
         (CodexRequest::Turn, Some(message)) => CodexRecord::TurnRefused(message),
         (CodexRequest::Turn, None) => CodexRecord::Ours,
     }

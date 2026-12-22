@@ -1,6 +1,6 @@
 {
   "name": "multi-terminals",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "A lightweight Windows workspace for multiple terminal projects: closing the window does not end your terminals",
   "keywords": [
     "terminal",

@@ -234,6 +234,11 @@ fn turn_error(message: String, will_retry: bool, fatal: bool) -> NormalizedTurnE
     NormalizedTurnEvent::TurnError { message, will_retry, fatal }
 }
 
+fn is_busy_prompt_rejection(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("agent is already processing") || m.contains("while compaction is in progress")
+}
+
 fn pi_message_error(msg: &Value) -> Option<(TurnStopReason, String)> {
     let stop_reason = str_field(msg, "stopReason");
     let err_msg = extract_record_error(msg);
@@ -382,6 +387,7 @@ impl AgentDriver for PiWireDriver {
                 });
                 if command.as_deref() == Some("prompt") && bool_field(record, "success") == Some(false) {
                     let msg = error.unwrap_or_else(|| "Prompt request failed.".to_string());
+                    if is_busy_prompt_rejection(&msg) { return events; }
                     events.push(NormalizedTurnEvent::TurnEnded {
                         stop_reason: TurnStopReason::Error,
                         result_text: Some(msg.clone()),
@@ -1505,5 +1511,23 @@ mod tests {
                 fatal: true,
             }]
         );
+    }
+
+    #[test]
+    fn busy_pi_prompt_rejection_is_control_only_not_turn_end() {
+        let dec = AgentWireDecoder::new(AgentKind::Pi);
+        for error in [
+            "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+            "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+        ] {
+            let events = dec.decode_record(&json!({
+                "type": "response",
+                "command": "prompt",
+                "success": false,
+                "error": error
+            }));
+            assert_eq!(events.len(), 1, "{error}");
+            assert!(matches!(&events[0], NormalizedTurnEvent::ControlReply { ok: false, .. }));
+        }
     }
 }

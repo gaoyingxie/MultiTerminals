@@ -72,7 +72,7 @@ pub(crate) fn render_thread_tab(args: ThreadTabArgs<'_>, cx: &mut Context<BotsVi
         chip = chip.opacity(0.72);
     }
     if is_main {
-        chip = chip.child(tab_chip_icon(&theme, IconName::Bot, selected));
+        chip = chip.child(tab_chip_icon(&theme, IconName::Bot.path(), selected, None));
     }
     if let Some(dot) = dot_color {
         chip = chip.child(tab_chip_status_dot(dot));

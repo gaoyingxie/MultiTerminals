@@ -6,16 +6,14 @@ use gpui::{
     div, px, AnyElement, App, Div, FontWeight, Hsla, IntoElement, RenderOnce, SharedString, Window,
 };
 use mt_gpui_theme::gpui_compat::Icon;
-use mt_gpui_theme::GraphiteTheme;
+use mt_gpui_theme::{GraphiteTheme, RADIUS, RADIUS_LG};
 
 use crate::badge::{tone_palette, CountBadge, Tone};
 
-/// Default radius for cards and metric tiles.
-pub const CARD_RADIUS: f32 = 6.0;
-/// Default radius for interactive controls (buttons, inputs, callouts).
-pub const CONTROL_RADIUS: f32 = 6.0;
-/// Radius for softer nested rows inside a card.
-pub const INSET_RADIUS: f32 = 5.0;
+/// Radius aliases kept for downstream crates; the tokens live in `mt_gpui_theme`.
+pub const CARD_RADIUS: f32 = RADIUS_LG;
+pub const CONTROL_RADIUS: f32 = RADIUS;
+pub const INSET_RADIUS: f32 = RADIUS;
 
 /// Shorthand vertical flex stack with a fixed pixel gap.
 pub fn v_stack(gap_px: f32) -> Div {
@@ -39,7 +37,7 @@ pub struct Card {
 
 impl Card {
     pub fn new(theme: GraphiteTheme) -> Self {
-        Self { theme, padding: 13.0, gap: 10.0, elevated: false, children: Vec::new() }
+        Self { theme, padding: 12.0, gap: 8.0, elevated: false, children: Vec::new() }
     }
 
     pub fn padding(mut self, padding_px: f32) -> Self { self.padding = padding_px.max(0.0); self }
@@ -64,7 +62,7 @@ impl RenderOnce for Card {
             .min_w_0()
             .gap(px(self.gap))
             .p(px(self.padding))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(self.theme.metrics.radius_lg))
             .bg(self.theme.surface.to_hsla())
             .border_1()
             .border_color(border.to_hsla())
@@ -76,7 +74,7 @@ impl RenderOnce for Card {
     }
 }
 
-/// Softer nested row inside a [`Card`] (canvas wash at 55% alpha, 5px radius).
+/// Softer nested row inside a [`Card`] (canvas wash at 55% alpha, 4px radius).
 #[derive(IntoElement)]
 pub struct InsetRow {
     theme: GraphiteTheme,
@@ -88,7 +86,7 @@ pub struct InsetRow {
 
 impl InsetRow {
     pub fn new(theme: GraphiteTheme) -> Self {
-        Self { theme, horizontal: false, padding: 10.0, gap: 6.0, children: Vec::new() }
+        Self { theme, horizontal: false, padding: 8.0, gap: 4.0, children: Vec::new() }
     }
 
     pub fn horizontal(mut self) -> Self { self.horizontal = true; self }
@@ -111,7 +109,7 @@ impl RenderOnce for InsetRow {
             .min_w_0()
             .gap(px(self.gap))
             .p(px(self.padding))
-            .rounded(px(INSET_RADIUS))
+            .rounded(px(self.theme.metrics.radius))
             .bg(self.theme.canvas.to_hsla().opacity(0.55))
             .border_1()
             .border_color(self.theme.rule.to_hsla());
@@ -149,13 +147,13 @@ impl SectionHead {
 
 impl RenderOnce for SectionHead {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let mut left = h_stack(7.).min_w_0();
+        let mut left = h_stack(8.).min_w_0();
         if let Some(icon) = self.icon {
-            left = left.child(icon.text_color(self.theme.accent.to_hsla()));
+            left = left.child(icon.text_color(self.theme.fg_dim.to_hsla()));
         }
         left = left.child(
             EllipsisLine::new(self.title, self.theme.type_scale.base_md, self.theme.fg.to_hsla())
-                .semibold(),
+                .weight(FontWeight::MEDIUM),
         );
         if let Some(count) = self.count {
             left = left.child(CountBadge::new(self.theme, count));
@@ -230,9 +228,9 @@ impl RenderOnce for StatTile {
             .flex()
             .flex_col()
             .gap(px(2.))
-            .px(px(11.))
-            .py(px(9.))
-            .rounded(px(CARD_RADIUS))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(self.theme.metrics.radius_lg))
             .bg(self.theme.surface.to_hsla())
             .border_1()
             .border_color(self.theme.rule.to_hsla())
@@ -280,10 +278,10 @@ impl RenderOnce for Callout {
             .flex()
             .flex_row()
             .items_start()
-            .gap(px(7.))
-            .px(px(9.))
-            .py(px(7.))
-            .rounded(px(CONTROL_RADIUS))
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(self.theme.metrics.radius))
             .border_1()
             .border_color(p.border)
             .bg(p.bg);

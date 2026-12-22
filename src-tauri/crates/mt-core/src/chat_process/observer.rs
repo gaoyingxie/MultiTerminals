@@ -98,6 +98,7 @@ pub(super) fn apply_observation_to_status(
         RecordObservation::None | RecordObservation::ApprovalRequested(_) => None,
         RecordObservation::TurnStarted => {
             status.working = true;
+            status.turn_active = true;
             status.pending_control_request = None;
             status.usage_limit_hit_in_turn = false;
             status.last_turn_error = None;
@@ -105,6 +106,7 @@ pub(super) fn apply_observation_to_status(
         }
         RecordObservation::AssistantText(text) => {
             status.working = true;
+            status.turn_active = true;
             status.last_assistant_text = text;
             status.pending_control_request = None;
             status.last_turn_error = None;
@@ -123,6 +125,7 @@ pub(super) fn apply_observation_to_status(
                 return None;
             }
             status.working = false;
+            status.turn_active = false;
             status.pending_control_request = None;
             let hit_limit_in_turn =
                 std::mem::replace(&mut status.usage_limit_hit_in_turn, false);
@@ -150,6 +153,7 @@ pub(super) fn apply_observation_to_status(
             result_text,
         } => {
             status.working = false;
+            status.turn_active = false;
             status.pending_control_request = None;
             let hit_limit_in_turn =
                 std::mem::replace(&mut status.usage_limit_hit_in_turn, false);

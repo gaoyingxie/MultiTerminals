@@ -2,17 +2,17 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, ClickEvent, Context, ElementId, FontWeight, Hsla, IntoElement,
+    div, px, AnyElement, ClickEvent, Context, ElementId, FontWeight, IntoElement,
     MouseButton, MouseDownEvent, SharedString,
 };
 use gpui_kit::assets::IconName;
 use mt_gpui_theme::gpui_compat::tooltip_builder;
 use mt_gpui_theme::GraphiteTheme;
-use mt_gpui_ui::{h_stack, status_dot_color, v_stack, EllipsisLine, PillBadge, StatusDot, Tone};
+use mt_gpui_ui::{h_stack, status_dot_color, v_stack, EllipsisLine, StatusDot, Tone};
 use mt_plugin_bots::types::{BotAccentColor, BotRecord, BotSessionRecord, BotSessionSource, BotStatus};
 
 use crate::actions::BotsAction;
-use crate::chrome::{icon_btn, icon_px};
+use crate::chrome::{icon_btn, icon_px, quiet_meta, section_head, status_mark};
 use crate::events::BotsViewEvent;
 use crate::forms::BotWorker;
 use crate::projection::{BotThreadProjection, ProjectedBotThread};
@@ -27,15 +27,6 @@ fn sidebar_bot_session(bot: &BotRecord) -> Option<(String, String)> {
     BotThreadProjection::from_parts(bot, &[], &[], &std::collections::BTreeMap::new(), 0)
         .active_session()
         .map(|s| (s.id.clone(), s.session_id.clone()))
-}
-
-fn worker_hint(label: &'static str, color: Hsla) -> AnyElement {
-    div()
-        .flex_none().px(px(5.)).rounded(px(3.)).border_1()
-        .border_color(color.opacity(0.36)).bg(color.opacity(0.14))
-        .text_size(px(9.5)).font_weight(FontWeight::SEMIBOLD).text_color(color)
-        .child(label)
-        .into_any_element()
 }
 
 fn sidebar_thread_close_button(
@@ -56,7 +47,7 @@ fn sidebar_thread_close_button(
         .group_hover(hover_group, |s| s.opacity(1.0))
         .hover(move |s| s.bg(hover_bg))
         .tooltip(tooltip_builder(tooltip))
-        .child(icon_px(IconName::X, 11.).text_color(theme.fg_faint.to_hsla()))
+        .child(icon_px(IconName::X, 12.).text_color(theme.fg_faint.to_hsla()))
         .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
@@ -75,7 +66,7 @@ pub(crate) fn sidebar_thread_dot_color(
     session: &BotSessionRecord,
     activity: &crate::events::ThreadActivity,
     active_online: bool,
-) -> Hsla {
+) -> gpui::Hsla {
     let is_task = session.source == BotSessionSource::Task || session.worker_status.is_some();
     let dot = crate::projection::compute_thread_dot(is_task, session.worker_status.as_deref(), activity);
     crate::projection::thread_dot_hsla(theme, dot, is_task, active_online, true, false)
@@ -118,27 +109,19 @@ impl BotsView {
         let name = if worker.title.trim().is_empty() { worker.id.clone() } else { worker.title.clone() };
         let (hover_bg, hover_fg) = (theme.row_hover.to_hsla(), theme.fg.to_hsla());
 
-        let leading = if waiting_answer {
-            div()
-                .flex().items_center().justify_center().size(px(12.)).rounded_full()
-                .bg(theme.warn.to_hsla().opacity(0.2)).text_size(px(9.)).font_weight(FontWeight::BOLD)
-                .text_color(theme.warn.to_hsla()).child("?").into_any_element()
-        } else {
-            let dot = if needs_approval { theme.warn.to_hsla() }
-                else { status_dot_color(&theme, Some(&worker.status)).unwrap_or_else(|| theme.fg_faint.to_hsla()) };
-            StatusDot::new(dot).into_any_element()
-        };
+        let dot = if needs_approval || waiting_answer { theme.warn.to_hsla() }
+            else if stalled { theme.danger.to_hsla() }
+            else { status_dot_color(&theme, Some(&worker.status)).unwrap_or_else(|| theme.fg_faint.to_hsla()) };
+        let state = if needs_approval { "Approve" } else if waiting_answer { "Ask" } else if stalled { "Stall" } else { "" };
 
         let mut row = h_stack(6.)
             .id(ElementId::Name(SharedString::from(format!("bot-worker-{}", worker.id))))
-            .h(px(24.)).px(px(7.)).rounded(px(3.)).border_1().border_color(gpui::transparent_black())
+            .h(px(24.)).px(px(8.)).rounded(px(3.)).border_1().border_color(gpui::transparent_black())
             .text_color(theme.fg_dim.to_hsla()).cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .child(leading)
+            .child(StatusDot::new(dot).size(5.))
             .child(div().flex_1().min_w_0().child(EllipsisLine::new(name, 11.5, theme.fg_dim.to_hsla()).weight(FontWeight::MEDIUM)));
-        if needs_approval { row = row.child(worker_hint("Approve", theme.warn.to_hsla())); }
-        else if waiting_answer { row = row.child(worker_hint("Ask", theme.warn.to_hsla())); }
-        else if stalled { row = row.child(worker_hint("Stall", theme.danger.to_hsla())); }
+        if !state.is_empty() { row = row.child(quiet_meta(theme, state)); }
 
         let worker_id = worker.id.clone();
         row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -167,10 +150,10 @@ impl BotsView {
         let mut row = h_stack(5.)
             .id(ElementId::Name(SharedString::from(format!("sidebar-thread-{}", session.id))))
             .group(hover_group.clone())
-            .h(px(24.)).px(px(5.)).rounded(px(4.)).cursor_pointer()
+            .h(px(24.)).px(px(8.)).rounded(px(4.)).cursor_pointer()
             .when(active_thread, |el| el.bg(theme.session_active.to_hsla()))
             .when(!active_thread, |el| el.hover(move |s| s.bg(hover_bg)))
-            .child(StatusDot::new(dot_color))
+            .child(StatusDot::new(dot_color).size(5.))
             .child(div().flex_1().min_w_0().child(
                 EllipsisLine::new(thread.display_title.clone(), 11.5, if active_thread { theme.fg } else { theme.fg_dim }.to_hsla()),
             ));
@@ -210,12 +193,12 @@ impl BotsView {
             .cursor_pointer().hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.host_collapsed = !this.host_collapsed; cx.notify(); }))
             .child(icon_px(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }, 12.).text_color(theme.fg_faint.to_hsla()))
-            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg_dim.to_hsla()).child("Bots"))
-            .when(needs_total > 0, |el| el.child(PillBadge::new(theme, format!("{needs_total} Needs you"), Tone::Danger)));
+            .child(section_head(theme, "Bots"))
+            .when(needs_total > 0, |el| el.child(status_mark(theme, Tone::Danger, format!("{needs_total} waiting"))));
 
         let (v_ins, v_imp, v_new) = (cx.entity().clone(), cx.entity().clone(), cx.entity().clone());
         let header = h_stack(2.)
-            .flex_none().justify_between().h(px(32.)).px(px(6.))
+            .flex_none().justify_between().h(px(28.)).px(px(8.))
             .child(header_toggle)
             .child(
                 h_stack(1.).flex_none()
@@ -246,11 +229,11 @@ impl BotsView {
                     })),
             );
 
-        let mut body = v_stack(1.).px(px(6.)).pb(px(6.));
+        let mut body = v_stack(1.).px(px(8.)).pb(px(8.));
         if bots.is_empty() {
             body = body.child(
                 h_stack(6.)
-                    .id("bots-host-empty-create").justify_center().h(px(30.)).rounded(px(5.))
+                    .id("bots-host-empty-create").justify_center().h(px(28.)).rounded(px(5.))
                     .border_1().border_color(theme.rule.to_hsla()).cursor_pointer()
                     .text_size(px(12.)).text_color(theme.fg_dim.to_hsla())
                     .hover(move |s| s.bg(hover_bg).text_color(theme.fg.to_hsla()))
@@ -269,7 +252,6 @@ impl BotsView {
             let selected = active_surface && selected_id.as_deref() == Some(bot.id.as_str());
             let active = bot.status == BotStatus::Active;
             let needs_you = self.state.needs_you_count(Some(&bot.id), now);
-            let accent = accent_hsla(bot.accent_color);
             let avatar = self.avatar(&bot.name, &bot.avatar, bot.accent_color, 26.);
             let role = if bot.role.trim().is_empty() { bot.agent.as_str().to_string() } else { bot.role.clone() };
             let bot_id = bot.id.clone();
@@ -277,9 +259,9 @@ impl BotsView {
 
             let row = h_stack(8.)
                 .id(ElementId::Name(SharedString::from(format!("bot-row-{}", bot.id))))
-                .relative().min_h(px(42.)).px(px(6.)).py(px(4.)).rounded(px(5.)).cursor_pointer()
+                .relative().min_h(px(42.)).px(px(8.)).py(px(4.)).rounded(px(5.)).cursor_pointer()
                 .when(selected, |el| el.bg(theme.session_active.to_hsla()).child(
-                    div().absolute().left(px(0.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded_full().bg(accent),
+                    div().absolute().left(px(4.)).top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(theme.accent.to_hsla()),
                 ))
                 .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_bot_from_sidebar(&bot_id, cx)))
@@ -289,11 +271,11 @@ impl BotsView {
                         .child(
                             h_stack(4.)
                                 .child(div().flex_1().min_w_0().child(EllipsisLine::new(bot.name.clone(), 12.5, theme.fg.to_hsla()).semibold()))
-                                .when(needs_you > 0, |el| el.child(PillBadge::new(theme, format!("{needs_you}"), Tone::Danger))),
+                                .when(needs_you > 0, |el| el.child(status_mark(theme, Tone::Danger, needs_you.to_string()))),
                         )
                         .child(EllipsisLine::new(role, 11., theme.fg_dim.to_hsla())),
                 )
-                .child(StatusDot::new(status_dot));
+                .child(StatusDot::new(status_dot).size(5.));
             body = body.child(row);
 
             if let Some(proj) = self.state.bot_projection(&bot.id, now) {
@@ -303,11 +285,11 @@ impl BotsView {
                         let is_act = sidebar_thread_is_active(selected, active_surface, active_sid, &t.session.id);
                         self.render_sidebar_thread_row(&bot.id, t, is_act, theme, cx)
                     }).collect::<Vec<_>>();
-                    body = body.child(v_stack(1.).pl(px(28.)).pr(px(2.)).pb(px(4.)).children(rows));
+                    body = body.child(v_stack(1.).pl(px(24.)).pr(px(4.)).pb(px(4.)).children(rows));
                 }
                 if !proj.sidebar_workers.is_empty() {
                     let rows = proj.sidebar_workers.iter().map(|w| self.render_sidebar_worker_row(w, theme, cx)).collect::<Vec<_>>();
-                    body = body.child(v_stack(1.).ml(px(18.)).pl(px(8.)).mb(px(4.)).border_l_1().border_color(theme.rule.to_hsla()).children(rows));
+                    body = body.child(v_stack(1.).ml(px(16.)).pl(px(8.)).mb(px(4.)).border_l_1().border_color(theme.rule.to_hsla()).children(rows));
                 }
             }
         }

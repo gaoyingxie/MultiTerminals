@@ -2,10 +2,11 @@
 
 use gpui::prelude::*;
 use gpui::{div, px, relative, AnyElement, Context, MouseButton, SharedString};
+use mt_gpui_theme::gpui_compat::{icon, KitIconName};
 use mt_gpui_theme::MONO_FONT_FAMILY;
 use mt_gpui_ui::{h_stack, v_stack, Button, EllipsisLine, PillBadge, StatusDot, Tone};
 
-use super::chrome::{heading_label, label, subagent_tone};
+use super::chrome::{heading_label, icon_button, label, subagent_tone, ICON_SM};
 use super::{ChatView, ChatViewEvent, SubagentDetail};
 
 impl ChatView {
@@ -27,12 +28,10 @@ impl ChatView {
             .on_click(move |_, _, cx| {
                 if let Some(v) = weak_b.upgrade() { v.update(cx, |this, cx| this.close_subagent_sheet(cx)); }
             });
-        let weak_c = cx.entity().downgrade();
-        let close = Button::new(theme, "subagent-sheet-close", "×")
-            .ghost().sm()
-            .on_click(move |_, _, cx| {
-                if let Some(v) = weak_c.upgrade() { v.update(cx, |this, cx| this.close_subagent_sheet(cx)); }
-            });
+        let close = icon_button(
+            theme, "subagent-sheet-close", icon(KitIconName::X, ICON_SM), "Close", false, cx,
+            |this, _, _, cx| this.close_subagent_sheet(cx),
+        );
 
         let head = h_stack(8.)
             .flex_none().px(px(12.)).py(px(9.))
@@ -54,13 +53,13 @@ impl ChatView {
             .px(px(14.)).pt(px(12.)).pb(px(16.))
             .child(
                 v_stack(6.)
-                    .child(heading_label(theme.type_scale.micro, faint, "PROMPT"))
+                    .child(heading_label(theme.type_scale.micro, faint, "Prompt"))
                     .child(label(theme.type_scale.body, theme.fg.to_hsla(), detail.prompt.clone()).line_height(relative(1.45))),
             );
 
         if !detail.steps.is_empty() {
             let mut steps = v_stack(6.)
-                .child(heading_label(theme.type_scale.micro, faint, format!("STEPS ({})", detail.steps.len())));
+                .child(heading_label(theme.type_scale.micro, faint, format!("Steps ({})", detail.steps.len())));
             for step in &detail.steps {
                 let border = if step.is_error { theme.danger } else { theme.rule };
                 let title_c = if step.is_error { theme.danger } else { theme.fg };
@@ -80,7 +79,7 @@ impl ChatView {
                     );
                 if !step.output.is_empty() {
                     row = row.child(
-                        label(theme.type_scale.micro, theme.fg_dim.to_hsla(), step.output.clone())
+                        label(theme.type_scale.small, theme.fg_dim.to_hsla(), step.output.clone())
                             .px(px(8.)).py(px(6.)).rounded(px(4.)).bg(theme.canvas.to_hsla())
                             .font_family(SharedString::from(MONO_FONT_FAMILY)),
                     );
@@ -93,7 +92,7 @@ impl ChatView {
         let mut reply_col = v_stack(6.).child(heading_label(
             theme.type_scale.micro,
             faint,
-            if detail.reply_is_error { "ERROR" } else { "REPLY" },
+            if detail.reply_is_error { "Error" } else { "Reply" },
         ));
         if detail.reply.is_empty() {
             reply_col = reply_col.child(label(

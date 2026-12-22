@@ -10,6 +10,17 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.2
+
+（2026-12-22）Unslop UI refresh, official agent brand icons, chat and orchestration fixes, and Workflow zoom polish.
+
+- **Unslop UI refresh**：Sidebar、Titlebar、Chat Composer、Settings、Terminal Empty State 与 Bots `Needs you` 面板换用安静的发丝边框、4px 间距网格、统一 `SectionHead` 和 off-white 主操作按钮，并修复 Settings 面板宽度（`304 → 420`）。
+- **Official agent brand icons and colors**：Claude（`#D97757`）、OpenAI Codex（云形 `>_` 标识，`#7A9DFF` / `#4F5BFF`）与 Pi（`π`，`#4D9ABF`）的官方品牌图标和配色覆盖侧栏、标签胶囊、Chat 顶栏、终端空状态与 `/resume`。
+- **Chat input and TPS fixes**：去重 Send/Cancel 操作并修正 `Input required` / `Question` 标题；Pi `get_session_stats` 刷新时保留 TPS 读数，流式输出期间实时更新 TPS。
+- **Orchestration reliability**：向忙碌的 Pi worker 发送后续消息时传入 `streamingBehavior: "followUp"`（并正确处理运行中的 Codex turn），不再误判活跃 worker 失败；已解决的 `failed` 任务线程移入 History。
+- **Workflow zoom fix**：修正 Windows 上 Workflow 画布滚轮缩放方向（滚轮向上放大、向下缩小）。
+- **Docs and visuals**：更新双语 ADE README，并刷新 2x 深色/浅色展示图。
+
 ## 1.0.1
 
 （2026-12-22）Fixes and polish across agents, chat, and the workspace.

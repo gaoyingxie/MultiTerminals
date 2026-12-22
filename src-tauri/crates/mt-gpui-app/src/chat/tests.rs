@@ -1594,3 +1594,21 @@ fn resume_row_meta_shows_short_id_and_transcript_file() {
         "01234567 · 0123.jsonl"
     );
 }
+
+#[test]
+fn chat_toolbar_shows_brand_agent_icon_and_neutral_name_between_status_dot_and_cwd() {
+    let render = include_str!("workspace_render.rs");
+    assert!(render.contains("agent.label()"));
+    assert!(render.contains("svg_icon(active_agent.map_or_else(|| IconName::Bot.path(), |agent| agent.icon())"));
+    assert!(render.contains("active_agent.map_or(fg_dim, |agent| agent.icon_color(&theme).to_hsla())"));
+    assert!(render.contains(".text_color(fg_dim).child(agent.label())"));
+    assert!(!render.contains("glyph_color"));
+    let agent_icon = render.find("agent.icon()").expect("agent icon");
+    let dot = render.find("rounded_full().bg(dot_color.to_hsla())").expect("status dot");
+    let label = render.find("agent.label()").expect("agent label");
+    let cwd = render.find(".child(cwd)").expect("cwd");
+    assert!(agent_icon < dot && dot < label && label < cwd, "agent name must sit between the status dot and cwd");
+    for (agent, expected) in [(AgentKind::Pi, "Pi"), (AgentKind::Claude, "Claude"), (AgentKind::Codex, "Codex")] {
+        assert_eq!(agent.label(), expected);
+    }
+}

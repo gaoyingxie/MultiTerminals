@@ -14,6 +14,7 @@ use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY, UI_FONT_FAMILY};
 use mt_gpui_ui::{h_stack, v_stack, Card, EllipsisLine, Hairline, Tone};
 
 use crate::markdown::{Alignment, Block, CodeBlock, Inline, Rgb};
+use super::chrome::ICON_SM;
 use crate::view::visual::VisualDirective;
 
 type OpenVisualFn = Rc<dyn Fn(&VisualDirective, &mut Window, &mut App)>;
@@ -415,7 +416,7 @@ fn render_code_block(code: &CodeBlock, ctx: &mut RenderCtx) -> AnyElement {
                 .border_1().border_color(hsl(theme.rule))
                 .text_size(px(theme.type_scale.micro)).text_color(hsl(theme.fg_dim))
                 .cursor_pointer().hover(move |s| s.bg(hsl(theme.row_hover)))
-                .child(Icon::new(IconName::Copy).with_size(px(11.)).text_color(hsl(theme.fg_dim)))
+                .child(Icon::new(IconName::Copy).with_size(px(ICON_SM)).text_color(hsl(theme.fg_dim)))
                 .child("Copy")
                 .on_click(move |_, window, cx| on_copy(&source, window, cx)),
         );
@@ -460,7 +461,7 @@ fn render_visual_card(visual: &VisualDirective, ctx: &mut RenderCtx) -> AnyEleme
             .padding(10.0)
             .gap(4.0)
             .child(
-                div().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::SEMIBOLD)
+                div().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::MEDIUM)
                     .text_color(hsl(theme.fg_faint)).child("HTML source"),
             )
             .child(
@@ -481,8 +482,8 @@ fn render_visual_card(visual: &VisualDirective, ctx: &mut RenderCtx) -> AnyEleme
         .child(
             h_stack(6.)
                 .child(
-                    div().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsl(theme.fg_faint)).child("VISUAL"),
+                    div().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::MEDIUM)
+                        .text_color(hsl(theme.fg_faint)).child("Visual"),
                 )
                 .child(
                     div().flex_1().min_w_0().child(

@@ -179,6 +179,9 @@ pub(super) fn prompt_payload(
         }
         super::spec::Agent::Pi | super::spec::Agent::Codex => {
             let mut payload = serde_json::json!({ "type": "prompt", "message": text });
+            if matches!(agent, super::spec::Agent::Pi) {
+                payload["streamingBehavior"] = Value::String("followUp".into());
+            }
             if !images.is_empty() {
                 payload["images"] = Value::Array(
                     images

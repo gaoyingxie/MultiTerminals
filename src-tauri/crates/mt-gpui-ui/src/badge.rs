@@ -1,4 +1,4 @@
-//! Semantic tones, status dots, pill badges, count badges and keycap hints.
+//! Semantic tones, status dots, quiet mono badges and keycap hints.
 
 use gpui::prelude::*;
 use gpui::{div, px, App, FontWeight, Hsla, IntoElement, RenderOnce, SharedString, Window};
@@ -31,32 +31,20 @@ pub fn tone_palette(theme: &GraphiteTheme, tone: Tone) -> TonePalette {
             border: theme.rule.to_hsla(),
             fg: theme.fg_dim.to_hsla(),
         },
-        Tone::Accent => TonePalette {
-            bg: theme.accent_wash.to_hsla(),
-            border: theme.accent_ring.to_hsla(),
-            fg: theme.accent.to_hsla(),
-        },
-        Tone::Ok => {
-            let fg = theme.ok.to_hsla();
-            TonePalette {
-                bg: fg.opacity(0.14),
-                border: fg.opacity(0.36),
-                fg,
-            }
-        }
-        Tone::Warn => {
-            let fg = theme.warn.to_hsla();
-            TonePalette {
-                bg: fg.opacity(0.14),
-                border: fg.opacity(0.38),
-                fg,
-            }
-        }
-        Tone::Danger => TonePalette {
-            bg: theme.danger_wash.to_hsla(),
-            border: theme.danger_ring.to_hsla(),
-            fg: theme.danger.to_hsla(),
-        },
+        Tone::Accent => hairline(theme.accent_wash.to_hsla(), theme.accent.to_hsla()),
+        Tone::Ok => hairline(theme.ok.to_hsla().opacity(0.14), theme.ok.to_hsla()),
+        Tone::Warn => hairline(theme.warn.to_hsla().opacity(0.14), theme.warn.to_hsla()),
+        Tone::Danger => hairline(theme.danger_wash.to_hsla(), theme.danger.to_hsla()),
+    }
+}
+
+/// A semantic tone's wash, hairline border and foreground. Borders stay in the
+/// 6–12% band so a tone reads as a tint, never as a neon outline.
+fn hairline(bg: Hsla, fg: Hsla) -> TonePalette {
+    TonePalette {
+        bg,
+        border: fg.opacity(0.12),
+        fg,
     }
 }
 
@@ -127,7 +115,7 @@ impl RenderOnce for StatusDot {
     }
 }
 
-/// Compact semantic status pill (3px radius, translucent wash + border).
+/// Quiet semantic status text (mono, no fill, no border) for inline labels.
 #[derive(IntoElement)]
 pub struct PillBadge {
     theme: GraphiteTheme,
@@ -161,14 +149,10 @@ impl RenderOnce for PillBadge {
             .flex_row()
             .items_center()
             .gap(px(4.))
-            .px(px(7.))
-            .py(px(1.))
-            .rounded(px(3.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.bg)
-            .text_size(px(self.theme.type_scale.micro + 0.5))
-            .font_weight(FontWeight::SEMIBOLD)
+            .px(px(4.))
+            .rounded(px(self.theme.metrics.radius))
+            .font_family(MONO_FONT_FAMILY)
+            .text_size(px(self.theme.type_scale.micro))
             .text_color(palette.fg)
             .whitespace_nowrap();
         if let Some(icon) = self.icon {
@@ -178,7 +162,7 @@ impl RenderOnce for PillBadge {
     }
 }
 
-/// Quiet rounded count badge placed beside page titles, section heads or nav items.
+/// Quiet mono count beside page titles, section heads or nav items.
 #[derive(Clone, Copy, IntoElement)]
 pub struct CountBadge {
     theme: GraphiteTheme,
@@ -203,24 +187,16 @@ impl CountBadge {
 
 impl RenderOnce for CountBadge {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let (bg, fg) = match self.tone {
-            Some(tone) => {
-                let p = tone_palette(&self.theme, tone);
-                (p.bg, p.fg)
-            }
-            None => (
-                self.theme.row_active.to_hsla(),
-                self.theme.fg_dim.to_hsla(),
-            ),
+        let fg = match self.tone {
+            Some(tone) => tone_palette(&self.theme, tone).fg,
+            None => self.theme.fg_faint.to_hsla(),
         };
         div()
             .flex_none()
-            .px(px(6.))
-            .py(px(1.))
-            .rounded(px(9.))
-            .bg(bg)
+            .px(px(4.))
+            .rounded(px(self.theme.metrics.radius))
+            .font_family(MONO_FONT_FAMILY)
             .text_size(px(self.theme.type_scale.micro))
-            .font_weight(FontWeight::SEMIBOLD)
             .text_color(fg)
             .child(self.count.to_string())
     }
@@ -266,7 +242,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tone_palettes_use_translucent_washes_in_both_themes() {
+    fn tone_palettes_keep_washes_translucent_and_borders_hairline() {
         for theme in [GraphiteTheme::dark(), GraphiteTheme::light()] {
             for tone in [
                 Tone::Neutral,
@@ -278,7 +254,7 @@ mod tests {
                 let p = tone_palette(&theme, tone);
                 assert!(p.bg.a > 0.0 && p.bg.a <= 0.25, "{tone:?} bg alpha {}", p.bg.a);
                 assert!(
-                    p.border.a > 0.0 && p.border.a <= 0.6,
+                    p.border.a > 0.0 && p.border.a <= 0.12,
                     "{tone:?} border alpha {}",
                     p.border.a
                 );

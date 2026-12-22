@@ -8,7 +8,7 @@ use gpui_component::{Icon, IconName, Sizable};
 use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::{h_stack, v_stack, Button, Callout, EllipsisLine, StatusDot, Tone};
 
-use super::chrome::{heading_label, label, render_persona_avatar, row_icon_button, IconColors};
+use super::chrome::{heading_label, icon_button, label, render_persona_avatar, ICON_SM};
 use super::question_rail::{self, RailMark};
 use super::{ChatView, ChatViewEvent, TaskStatus};
 use crate::model::approval::TuiPermissionPrompt;
@@ -34,9 +34,9 @@ impl ChatView {
                 .into_any_element()
         } else {
             let bot_badge = div()
-                .size(px(20.0 * zoom)).rounded(px(6.)).bg(hover_bg)
+                .size(px(20.0 * zoom)).rounded(px(theme.metrics.radius)).bg(hover_bg)
                 .flex().items_center().justify_center()
-                .child(Icon::new(IconName::Bot).with_size(px(13.0 * zoom)).text_color(fg_dim));
+                .child(Icon::new(IconName::Bot).with_size(px(ICON_SM * zoom)).text_color(fg_dim));
             h_stack(7.0 * zoom)
                 .min_w_0()
                 .child(bot_badge)
@@ -52,22 +52,19 @@ impl ChatView {
                 let text = format!("{tasks} subagent{}", if tasks == 1 { "" } else { "s" });
                 d.child(label(theme.type_scale.micro, theme.accent.to_hsla(), text).px(px(6.)))
             })
-            .child(row_icon_button(
-                "chat-find-open", Icon::new(IconName::Search), "Find in chat (Ctrl+F)",
-                IconColors(fg_dim, fg, hover_bg), cx,
+            .child(icon_button(
+                theme, "chat-find-open", Icon::new(IconName::Search), "Find in chat (Ctrl+F)", false, cx,
                 |this, _, window, cx| this.open_find(window, cx),
             ))
-            .child(row_icon_button(
-                "chat-code-wrap", Icon::new(IconName::ALargeSmall),
-                if wrap_on { "Code wrap: on" } else { "Code wrap: off" },
-                IconColors(if wrap_on { theme.accent.to_hsla() } else { fg_dim }, fg, hover_bg), cx,
+            .child(icon_button(
+                theme, "chat-code-wrap", Icon::new(IconName::ALargeSmall),
+                if wrap_on { "Code wrap: on" } else { "Code wrap: off" }, wrap_on, cx,
                 |this, _, _, cx| { this.state.toggle_code_wrap(); cx.notify(); },
             ))
-            .child(row_icon_button(
-                "chat-visual-source",
+            .child(icon_button(
+                theme, "chat-visual-source",
                 Icon::new(if visual_src { IconName::Eye } else { IconName::EyeOff }),
-                if visual_src { "Showing HTML source" } else { "Show HTML source" },
-                IconColors(if visual_src { theme.accent.to_hsla() } else { fg_dim }, fg, hover_bg), cx,
+                if visual_src { "Showing HTML source" } else { "Show HTML source" }, visual_src, cx,
                 |this, _, _, cx| { this.state.toggle_visual_source(); cx.notify(); },
             ));
 
@@ -260,7 +257,10 @@ impl ChatView {
             .id("chat-task-dock-header")
             .min_w_0().w_full().cursor_pointer()
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_task_dock(cx)))
-            .child(label(theme.type_scale.micro, faint, if open { "▾" } else { "▸" }).flex_none())
+            .child(div().flex_none().child(
+                Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .with_size(px(ICON_SM)).text_color(faint),
+            ))
             .child(heading_label(theme.type_scale.small, theme.fg.to_hsla(), dock.title()).flex_none());
         if total > 0 {
             header = header.child(label(theme.type_scale.micro, faint, format!("{completed}/{total}")).flex_none());

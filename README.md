@@ -75,7 +75,7 @@ No Chromium, no Node runtime, and no persistent WebView2 renderer. GPUI draws te
 
 Windows 10 1809+ (x64). Per-user install, no administrator rights.
 
-- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.1_x64-setup.exe) · checksum `SHA256-1.0.1.txt`
+- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.2_x64-setup.exe) · checksum `SHA256-1.0.2.txt`
 - **npm:** `npx multi-terminals@latest` (first run opens the installer, run again to launch) · or `npm i -g multi-terminals`
 - **Upgrades:** install over the old version and relaunch; running terminals stay alive
 

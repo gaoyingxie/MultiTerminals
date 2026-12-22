@@ -233,14 +233,7 @@ impl ChatWorkspace {
         let hint_bar = self.sessions[index].state.hint_bar.clone();
         self.sessions[index].view.update(cx, |view, cx| {
             view.set_context_meter(meter.tokens, meter.window, meter.percent, measured, cx);
-            view.set_tps(
-                self.sessions[index]
-                    .state
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.tps),
-                cx,
-            );
+            view.set_tps(self.sessions[index].state.tps(), cx);
             view.set_connection_closed(closed, cx);
             view.set_following_terminal(following, cx);
             view.set_hint_bar(hint_bar, cx);

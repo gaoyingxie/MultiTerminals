@@ -283,7 +283,7 @@ impl ChatSessionState {
                             parsed.percent = ((parsed.context / resolved.max(1.0)) * 100.0).round().min(100.0);
                         }
                     }
-                    self.usage = Some(parsed);
+                    self.set_usage(parsed);
                 } else if let Some(u) = data.get("contextUsage").or_else(|| data.get("usage")) {
                     self.observe_usage_with_window(u, explicit, None);
                 }

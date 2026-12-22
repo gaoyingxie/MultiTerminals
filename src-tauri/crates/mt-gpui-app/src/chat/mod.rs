@@ -1437,6 +1437,10 @@ impl ChatWorkspace {
     pub fn active_tab_id(&self) -> Option<String> {
         self.active_slot().map(|slot| slot.state.tab_id.clone())
     }
+    /// Agent backing a chat tab, including slots not yet merged into workspace state.
+    pub fn tab_agent(&self, tab_id: &str) -> Option<AgentKind> {
+        self.sessions.iter().find(|s| s.state.tab_id == tab_id).map(|s| s.state.agent)
+    }
 
     /// Whether the active chat session is bound to a Bot thread (for the
     /// embedded Bots-center chat surface).

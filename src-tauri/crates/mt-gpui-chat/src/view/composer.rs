@@ -8,11 +8,15 @@ use gpui::{
 use gpui_component::input::Textarea;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Sizable};
+use mt_gpui_theme::gpui_compat::{icon, KitIconName};
 use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::{h_stack, v_stack, Button, Callout, Tone};
 
 use super::attachment::{ImageAttachment, TextAttachment};
-use super::chrome::{composer_picker_chip, label, quote_card, reply_quote_column, row_icon_button, IconColors};
+use super::chrome::{
+    composer_picker_chip, icon_button, label, mono_readout, quote_card, reply_quote_column, ICON_MD,
+    ICON_SM,
+};
 use crate::model::quote::parse_quotes;
 use super::{ChatView, ChatViewEvent, ComposerPickerKind};
 
@@ -31,7 +35,7 @@ impl ChatView {
         let card_max_w = self.chat_width.map(|w| w.min(880.0)).unwrap_or(880.0);
         let mut card = v_stack(4.0 * zoom)
             .w_full().max_w(px(card_max_w))
-            .px(px(10.0 * zoom)).pt(px(8.0 * zoom)).pb(px(6.0 * zoom))
+            .px(px(12.0 * zoom)).pt(px(8.0 * zoom)).pb(px(8.0 * zoom))
             .rounded(px(14.)).bg(theme.surface.to_hsla())
             .border_1().border_color(theme.rule.to_hsla())
             .shadow_sm().relative();
@@ -51,32 +55,27 @@ impl ChatView {
             card = card.child(self.render_text_attachments_row(&text_attachments, &theme, cx));
         }
         if let Some(reply) = self.state.reply_target().cloned() {
-            let weak = cx.entity().downgrade();
             card = card.child(
                 div()
-                    .flex().flex_row().items_start().gap(px(6.))
-                    .px(px(9.)).py(px(5.)).rounded(px(5.))
+                    .flex().flex_row().items_start().gap(px(4.))
+                    .px(px(8.)).py(px(4.)).rounded(px(theme.metrics.radius))
                     .border_l_2().border_color(theme.accent.to_hsla())
                     .bg(theme.row_active.to_hsla())
-                    .child(reply_quote_column(&theme, &reply, fg, 2.))
-                    .child(
-                        Button::new(theme, "chat-reply-cancel", "×").ghost().xs().on_click(move |_, _, cx| {
-                            if let Some(v) = weak.upgrade() {
-                                v.update(cx, |this, cx| { this.state.clear_reply_target(); cx.notify(); });
-                            }
-                        }),
-                    ),
+                    .child(reply_quote_column(&theme, &reply, fg, 4.))
+                    .child(icon_button(
+                        theme, "chat-reply-cancel", icon(KitIconName::X, ICON_SM), "Cancel reply", false, cx,
+                        |this, _, _, cx| { this.state.clear_reply_target(); cx.notify(); },
+                    )),
             );
         }
         if let Some(selection) = self.state.selection_quote().map(str::to_string) {
             let preview: String = selection.chars().take(120).collect();
             let weak_q = cx.entity().downgrade();
-            let weak_c = cx.entity().downgrade();
             card = card.child(
-                h_stack(6.)
-                    .p(px(6.)).rounded(px(theme.metrics.radius))
+                h_stack(4.)
+                    .p(px(8.)).rounded(px(theme.metrics.radius))
                     .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla())
-                    .child(label(theme.type_scale.micro, fg_dim, preview).flex_1().min_w_0())
+                    .child(label(theme.type_scale.small, fg_dim, preview).flex_1().min_w_0())
                     .child(
                         Button::new(theme, "chat-quote-selection", "Quote selection").sm().on_click(move |_, window, cx| {
                             if let Some(v) = weak_q.upgrade() {
@@ -92,13 +91,10 @@ impl ChatView {
                             }
                         }),
                     )
-                    .child(
-                        Button::new(theme, "chat-quote-selection-cancel", "×").ghost().xs().on_click(move |_, _, cx| {
-                            if let Some(v) = weak_c.upgrade() {
-                                v.update(cx, |this, cx| this.clear_selection(cx));
-                            }
-                        }),
-                    ),
+                    .child(icon_button(
+                        theme, "chat-quote-selection-cancel", icon(KitIconName::X, ICON_SM), "Cancel", false, cx,
+                        |this, _, _, cx| this.clear_selection(cx),
+                    )),
             );
         }
         if let Some(completion) = self.state.completion().cloned() {
@@ -120,32 +116,28 @@ impl ChatView {
                     }),
                 );
             }
-            let weak_d = cx.entity().downgrade();
-            actions = actions.child(
-                Button::new(theme, "chat-hint-dismiss", "×").ghost().xs().on_click(move |_, _, cx| {
-                    if let Some(v) = weak_d.upgrade() {
-                        v.update(cx, |this, cx| {
-                            this.state.set_hint_bar(None);
-                            cx.emit(ChatViewEvent::HintDismiss);
-                            cx.notify();
-                        });
-                    }
-                }),
-            );
+            actions = actions.child(icon_button(
+                theme, "chat-hint-dismiss", icon(KitIconName::X, ICON_SM), "Dismiss", false, cx,
+                |this, _, _, cx| {
+                    this.state.set_hint_bar(None);
+                    cx.emit(ChatViewEvent::HintDismiss);
+                    cx.notify();
+                },
+            ));
             card = card.child(Callout::new(theme, Tone::Accent, hint.text).action(actions));
         }
 
         card = card.child(div().w_full().min_w_0().child(textarea));
 
-        let mut foot_left = h_stack(4.).flex_wrap().child(
+        let mut foot_left = h_stack(4.).flex_1().min_w_0().flex_wrap().child(
             div()
                 .id("chat-attach")
                 .flex().items_center().justify_center()
-                .size(px(26.0 * zoom)).rounded(px(6.)).cursor_pointer()
+                .size(px(26.0 * zoom)).rounded(px(theme.metrics.radius)).cursor_pointer()
                 .text_color(fg_dim)
                 .hover(move |s| s.bg(hover_bg).text_color(fg))
                 .tooltip(|window, cx| Tooltip::new("Attach images or text files").build(window, cx))
-                .child(Icon::empty().path("icons/paperclip.svg").with_size(px(14.0 * zoom)))
+                .child(Icon::empty().path("icons/paperclip.svg").with_size(px(ICON_MD * zoom)))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     let Some(picker) = this.attachment_picker.clone() else {
                         this.state.set_notice("This build has no file picker for attachments.");
@@ -169,9 +161,8 @@ impl ChatView {
                 foot_left = foot_left.child(composer_picker_chip(id, text, theme, kind, cx));
             }
         }
-        foot_left = foot_left.child(row_icon_button(
-            "chat-draft-add-foot", Icon::new(IconName::Plus), "New draft",
-            IconColors(fg_faint, fg, hover_bg), cx,
+        foot_left = foot_left.child(icon_button(
+            theme, "chat-draft-add-foot", icon(KitIconName::Plus, ICON_SM), "New draft", false, cx,
             |_, _, _, cx| cx.emit(ChatViewEvent::AddDraft),
         ));
 
@@ -191,12 +182,12 @@ impl ChatView {
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)));
         }
         let foot_right = h_stack(8.)
-            .text_size(px(theme.type_scale.micro)).text_color(fg_faint)
+            .flex_none().whitespace_nowrap()
+            .text_size(px(theme.type_scale.small)).text_color(fg_faint)
             .when(self.state.is_read_only(), |r| r.child("Archived · read-only"))
-            .when_some(self.state.context_meter().map(str::to_string), |r, s| r.child(SharedString::from(s)))
-            .when_some(self.state.tps(), |r, tps| r.child(SharedString::from(format!("{tps:.0} tps"))))
+            .when_some(self.state.context_meter().map(str::to_string), |r, s| r.child(mono_readout(&theme, s)))
+            .when_some(self.state.tps(), |r, tps| r.child(mono_readout(&theme, format!("{tps:.0} tps"))))
             .child(send_btn);
-
         card = card.child(
             h_stack(6.).justify_between().min_h(px(26.0 * zoom)).child(foot_left).child(foot_right),
         );
@@ -220,7 +211,7 @@ impl ChatView {
                 .size(px(18.0 * zoom)).rounded(px(4.0 * zoom)).cursor_pointer()
                 .text_color(fg_faint)
                 .hover(move |s| s.bg(hover_bg).text_color(fg))
-                .child(Icon::new(IconName::Close).with_size(px(10.0 * zoom)))
+                .child(icon(KitIconName::X, ICON_SM * zoom))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     if this.state.remove_pending_quote(id) {
@@ -239,18 +230,18 @@ impl ChatView {
         let mut bar = h_stack(4.).flex_wrap();
         for (index, text) in self.draft_tabs.iter().enumerate() {
             let active = index == self.draft_index;
-            let close = div()
-                .id(ElementId::Name(format!("chat-draft-close-{index}").into()))
-                .cursor_pointer().text_color(fg_faint).child("×")
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            let close = icon_button(
+                *theme, format!("chat-draft-close-{index}"), icon(KitIconName::X, ICON_SM), "Close draft", false, cx,
+                move |_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(ChatViewEvent::CloseDraft(index));
-                }));
+                },
+            );
             bar = bar.child(
                 h_stack(4.)
                     .id(ElementId::Name(format!("chat-draft-{index}").into()))
-                    .cursor_pointer().px(px(6.)).py(px(2.)).rounded(px(5.))
-                    .text_size(px(theme.type_scale.micro))
+                    .cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(theme.metrics.radius))
+                    .text_size(px(theme.type_scale.small))
                     .text_color(if active { fg } else { fg_faint })
                     .when(active, |t| t.bg(theme.row_active.to_hsla()))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.emit(ChatViewEvent::SelectDraft(index))))
@@ -258,14 +249,10 @@ impl ChatView {
                     .child(close),
             );
         }
-        let weak = cx.entity().downgrade();
-        bar.child(
-            Button::new(*theme, "chat-draft-add-bar", "+").ghost().xs().on_click(move |_, _, cx| {
-                if let Some(v) = weak.upgrade() {
-                    v.update(cx, |_, cx| cx.emit(ChatViewEvent::AddDraft));
-                }
-            }),
-        )
+        bar.child(icon_button(
+            *theme, "chat-draft-add-bar", icon(KitIconName::Plus, ICON_SM), "New draft", false, cx,
+            |_, _, _, cx| cx.emit(ChatViewEvent::AddDraft),
+        ))
         .into_any_element()
     }
 
@@ -275,24 +262,20 @@ impl ChatView {
         theme: &GraphiteTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut row = h_stack(6.).flex_wrap();
+        let mut row = h_stack(4.).flex_wrap();
         for (index, att) in attachments.iter().enumerate() {
-            let mut chip = h_stack(6.)
-                .px(px(6.)).py(px(4.)).rounded(px(theme.metrics.radius))
+            let mut chip = h_stack(4.)
+                .px(px(8.)).py(px(4.)).rounded(px(theme.metrics.radius))
                 .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla());
             if let Some(path) = att.path.as_ref() {
-                chip = chip.child(label(theme.type_scale.micro, theme.fg_faint.to_hsla(), path.clone()));
+                chip = chip.child(label(theme.type_scale.small, theme.fg_faint.to_hsla(), path.clone()));
             }
             chip = chip
-                .child(label(theme.type_scale.micro, theme.fg.to_hsla(), att.chip_label()))
-                .child(
-                    div()
-                        .id(ElementId::Name(format!("chat-text-remove-{index}").into()))
-                        .cursor_pointer().px(px(4.)).text_color(theme.fg_faint.to_hsla()).child("×")
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.remove_text_attachment(index, cx);
-                        })),
-                );
+                .child(label(theme.type_scale.small, theme.fg.to_hsla(), att.chip_label()))
+                .child(icon_button(
+                    *theme, format!("chat-text-remove-{index}"), icon(KitIconName::X, ICON_SM), "Remove attachment", false, cx,
+                    move |this, _, _, cx| { this.remove_text_attachment(index, cx); },
+                ));
             row = row.child(chip);
         }
         row.into_any_element()
@@ -314,7 +297,7 @@ impl ChatView {
             let mut chip = div()
                 .id(ElementId::Name(format!("chat-image-tile-{index}").into()))
                 .group(group.clone()).relative().flex_none()
-                .size(px(tile)).rounded(px(8.))
+                .size(px(tile)).rounded(px(theme.metrics.radius))
                 .border_1().border_color(theme.rule.to_hsla()).bg(theme.surface.to_hsla())
                 .overflow_hidden().cursor_pointer()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -325,7 +308,7 @@ impl ChatView {
             } else {
                 chip = chip.child(
                     div().size_full().flex().items_center().justify_center().child(
-                        Icon::new(IconName::File).with_size(px(18. * zoom)).text_color(theme.fg_faint.to_hsla()),
+                        Icon::new(IconName::File).with_size(px(ICON_MD * zoom)).text_color(theme.fg_faint.to_hsla()),
                     ),
                 );
             }
@@ -333,8 +316,8 @@ impl ChatView {
                 .child(
                     div()
                         .absolute().left(px(0.)).right(px(0.)).bottom(px(0.))
-                        .px(px(4.)).pt(px(10.)).pb(px(3.)).bg(theme.scrim.to_hsla())
-                        .text_size(px(9.5)).text_color(gpui::white())
+                        .px(px(4.)).pt(px(8.)).pb(px(4.)).bg(theme.scrim.to_hsla())
+                        .text_size(px(theme.type_scale.small)).text_color(theme.fg.to_hsla())
                         .overflow_hidden().text_ellipsis().whitespace_nowrap()
                         .opacity(0.0).group_hover(group, |s| s.opacity(1.0))
                         .child(SharedString::from(name)),
@@ -345,9 +328,9 @@ impl ChatView {
                         .absolute().top(px(2.)).right(px(2.))
                         .flex().items_center().justify_center()
                         .size(px(18.0 * zoom)).rounded_full()
-                        .bg(theme.scrim.to_hsla()).text_color(gpui::white())
+                        .bg(theme.scrim.to_hsla()).text_color(theme.fg.to_hsla())
                         .cursor_pointer().hover(|s| s.opacity(0.86))
-                        .child(Icon::new(IconName::Close).with_size(px(10.0 * zoom)))
+                        .child(icon(KitIconName::X, ICON_SM * zoom))
                         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.remove_image(index, cx);
@@ -366,21 +349,21 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let prefix = completion.prefix.as_char();
-        let mut list = v_stack(2.)
-            .p(px(6.)).rounded(px(theme.metrics.radius))
+        let mut list = v_stack(4.)
+            .p(px(8.)).rounded(px(theme.metrics.radius))
             .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla());
         for (index, item) in completion.items.iter().enumerate() {
             let detail = if item.detail.is_empty() { &item.hint } else { &item.detail };
-            let mut row = h_stack(6.)
+            let mut row = h_stack(4.)
                 .id(ElementId::Name(format!("chat-completion-{index}").into()))
-                .cursor_pointer().px(px(6.)).py(px(3.)).rounded(px(4.))
+                .cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(theme.metrics.radius))
                 .when(index == completion.index, |r| r.bg(theme.row_active.to_hsla()))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.accept_completion_item(index, window, cx);
                 }))
                 .child(label(theme.type_scale.small, theme.fg.to_hsla(), format!("{prefix}{}", item.value)));
             if !detail.is_empty() {
-                row = row.child(label(theme.type_scale.micro, theme.fg_faint.to_hsla(), detail.clone()));
+                row = row.child(label(theme.type_scale.small, theme.fg_faint.to_hsla(), detail.clone()));
             }
             list = list.child(row);
         }

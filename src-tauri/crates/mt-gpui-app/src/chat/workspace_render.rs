@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 
 use mt_gpui_chat::model::delivery::AttemptState;
 use mt_gpui_ui::{h_stack, v_stack};
+use mt_gpui_theme::gpui_compat::svg_icon;
 
 use super::*;
 
@@ -281,12 +282,14 @@ impl ChatWorkspace {
             |slot| (slot.state.cwd_label(), slot.state.busy || slot.state.approval.is_some(), slot.state.error.is_some() || slot.state.exited.is_some(), slot.state.capabilities_summary()),
         );
         let dot_color = if errored { theme.danger } else if busy { theme.accent } else { theme.fg_faint };
-
+        let active_agent = self.active_slot().map(|slot| slot.state.agent);
         let mut left = h_stack(7.0 * zoom).flex_1().min_w_0()
             .child(div().flex_none().size(px(20.0 * zoom)).rounded(px(6.)).bg(hover_bg).flex().items_center().justify_center()
-                .child(Icon::new(IconName::Bot).with_size(px(13.0 * zoom)).text_color(fg_dim)))
+                .child(svg_icon(active_agent.map_or_else(|| IconName::Bot.path(), |agent| agent.icon()), 13.0 * zoom, active_agent.map_or(fg_dim, |agent| agent.icon_color(&theme).to_hsla()))))
             .child(div().flex_none().size(px(7.)).rounded_full().bg(dot_color.to_hsla()));
-
+        if let Some(agent) = active_agent {
+            left = left.child(div().flex_none().font_weight(FontWeight::MEDIUM).text_size(px(theme.type_scale.base_sm)).text_color(fg_dim).child(agent.label()));
+        }
         if let Some(reset_bot_id) = self.active_slot().and_then(|s| bot_main_reset_bot_id(s.state.bot_id.as_deref(), s.bot_is_main).map(str::to_string)) {
             left = left.child(toolbar_icon_button("chat-reset-bot-main".into(), IconName::RefreshCw, "Reset Main context", fg_dim, hover_bg, cx, move |_, _, _, cx| {
                 cx.stop_propagation();

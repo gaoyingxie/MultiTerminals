@@ -705,9 +705,9 @@ fn view_context_meter_and_bars_state() {
     let mut state = ChatState::new();
     assert!(state.context_meter().is_none());
     state.set_context_meter(12_300, 200_000, 6, false);
-    assert_eq!(state.context_meter(), Some("~12.3k / 200k (6%)"));
-    state.set_context_meter(12_300, 200_000, 6, true);
-    assert_eq!(state.context_meter(), Some("12.3k / 200k (6%)"));
+    assert_eq!(state.context_meter(), Some("12.3k / 200k"));
+    state.set_context_meter(150_000, 200_000, 75, true);
+    assert_eq!(state.context_meter(), Some("150k / 200k"));
     assert!(state.tps().is_none());
     state.set_tps(Some(24.55));
     assert_eq!(state.tps(), Some(24.55));

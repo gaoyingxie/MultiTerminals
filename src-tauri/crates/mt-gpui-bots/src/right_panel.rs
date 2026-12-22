@@ -11,8 +11,7 @@ use gpui::{
 use gpui_kit::assets::IconName;
 use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::{
-    h_stack, status_dot_color, v_stack, CountBadge, EllipsisLine, IconButton, PillBadge,
-    StatusDot, Tone,
+    h_stack, status_dot_color, v_stack, EllipsisLine, IconButton, StatusDot, Tone,
 };
 use mt_plugin_bots::types::{
     BotAutomation, BotAutomationRun, BotAutomationRunStatus, BotItem, BotItemStatus, BotRecord,
@@ -20,7 +19,7 @@ use mt_plugin_bots::types::{
 };
 
 use crate::actions::BotsAction;
-use crate::chrome::{btn, icon_px};
+use crate::chrome::{btn, icon_px, quiet_meta, section_head, status_mark};
 use crate::events::BotsViewEvent;
 use crate::forms::BotWorker;
 use crate::model::{
@@ -70,9 +69,9 @@ fn rp_list_row(
     let hover_bg = theme.row_hover.to_hsla();
     h_stack(6.)
         .id(id.into())
-        .px(px(8.)).py(px(6.)).cursor_pointer()
+        .px(px(8.)).py(px(8.)).cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .child(StatusDot::new(dot_color).size(7.))
+        .child(StatusDot::new(dot_color).size(5.))
         .child(div().flex_1().min_w_0().child(EllipsisLine::new(title, theme.type_scale.small, theme.fg.to_hsla())))
         .child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(meta.into()))
 }
@@ -83,7 +82,7 @@ fn rp_mini_icon(
     icon: IconName,
     tooltip: impl Into<SharedString>,
 ) -> IconButton {
-    IconButton::new(theme, id.into(), icon_px(icon, 11.)).size(20.).tooltip(tooltip)
+    IconButton::new(theme, id.into(), icon_px(icon, 12.)).size(20.).tooltip(tooltip)
 }
 
 /// Icon for the automation enable/pause toggle. It must never reuse the `Play`
@@ -147,7 +146,7 @@ impl BotsView {
                     .child(
                         h_stack(6.).min_w_0()
                             .child(div().flex_1().min_w_0().child(EllipsisLine::new(bot.name.clone(), theme.type_scale.base_md, theme.fg.to_hsla()).semibold()))
-                            .child(PillBadge::new(theme, agent_display_name(bot.agent), Tone::Neutral)),
+                            .child(quiet_meta(theme, agent_display_name(bot.agent))),
                     )
                     .child(EllipsisLine::new(status_line, theme.type_scale.micro, theme.fg_faint.to_hsla())),
             )
@@ -209,51 +208,28 @@ impl BotsView {
 
     fn render_rp_needs_card(&mut self, needs_you: &[BotItem], now: u64, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        let hover_bg = theme.row_hover.to_hsla();
         let mut children: Vec<AnyElement> = needs_you.iter().take(4).map(|item| {
             let prompt = item.question.as_ref().map(|q| q.prompt.as_str()).unwrap_or(item.description.as_str()).trim().to_string();
-            let options = item.question.as_ref().map(|q| q.options.clone()).unwrap_or_default();
-            let mut actions = v_stack(3.).pt(px(3.));
-            for (idx, opt) in options.iter().take(3).enumerate() {
-                let (item_id, answer) = (item.id.clone(), opt.clone());
-                actions = actions.child(
-                    h_stack(6.)
-                        .id(SharedString::from(format!("rp-need-opt-{}-{idx}", item.id)))
-                        .px(px(7.)).py(px(4.)).rounded(px(4.)).border_1().border_color(theme.rule.to_hsla())
-                        .bg(theme.canvas.to_hsla()).cursor_pointer().hover(move |s| s.bg(hover_bg))
-                        .child(div().flex_none().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg_faint.to_hsla()).child(format!("{}", idx + 1)))
-                        .child(div().flex_1().min_w_0().child(EllipsisLine::new(opt.clone(), theme.type_scale.small, theme.fg.to_hsla())))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dispatch(BotsAction::AnswerItem { item_id: item_id.clone(), answer: answer.clone(), hold: false, attachments: Vec::new() }, cx);
-                        })),
-                );
-            }
             let item_open = item.clone();
-            actions = actions.child(
-                h_stack(4.)
-                    .id(SharedString::from(format!("rp-need-open-{}", item.id)))
-                    .justify_end().pt(px(2.)).text_size(px(theme.type_scale.micro)).font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.accent.to_hsla()).cursor_pointer()
-                    .child(if options.is_empty() { "Reply" } else { "More…" })
-                    .child(icon_px(IconName::ArrowRight, 11.))
+            let mut row = v_stack(4.)
+                .px(px(8.)).py(px(8.)).border_b_1().border_color(theme.rule.to_hsla())
+                .child(
+                    h_stack(6.)
+                        .child(StatusDot::tone(&theme, Tone::Warn).size(5.))
+                        .child(div().flex_1().min_w_0().child(EllipsisLine::new(item.title.clone(), theme.type_scale.small, theme.fg.to_hsla()).weight(FontWeight::MEDIUM)))
+                        .child(quiet_meta(theme, format_relative_time(Some(item.updated_at), now))),
+                );
+            if !prompt.is_empty() {
+                row = row.child(div().text_size(px(theme.type_scale.micro)).text_color(theme.fg_dim.to_hsla()).child(prompt));
+            }
+            row.child(
+                btn(theme, SharedString::from(format!("rp-need-answer-{}", item.id)), "Answer").primary().sm()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.state.select_item(&item_open);
                         this.state.select_workspace_tab(BotWorkspaceTab::Items);
                         cx.notify();
                     })),
-            );
-            let mut row = v_stack(3.)
-                .px(px(8.)).py(px(7.)).border_b_1().border_color(theme.rule.to_hsla().opacity(0.6))
-                .child(
-                    h_stack(6.)
-                        .child(StatusDot::tone(&theme, Tone::Warn).size(7.))
-                        .child(div().flex_1().min_w_0().child(EllipsisLine::new(item.title.clone(), theme.type_scale.small, theme.fg.to_hsla()).semibold()))
-                        .child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(format_relative_time(Some(item.updated_at), now))),
-                );
-            if !prompt.is_empty() {
-                row = row.child(div().text_size(px(theme.type_scale.micro)).text_color(theme.fg_dim.to_hsla()).child(prompt));
-            }
-            row.child(actions).into_any_element()
+            ).into_any_element()
         }).collect();
         if needs_you.len() > 4 {
             children.push(self.render_rp_footer_link("rp-needs-all", format!("View all {} needs you", needs_you.len()), BotWorkspaceTab::Items, cx));
@@ -332,7 +308,7 @@ impl BotsView {
             let (v_run, v_tog) = (cx.entity().clone(), cx.entity().clone());
             h_stack(4.)
                 .id(SharedString::from(format!("rp-auto-{}", auto.id)))
-                .px(px(8.)).py(px(6.)).hover(move |s| s.bg(hover_bg)).cursor_pointer()
+                .px(px(8.)).py(px(8.)).hover(move |s| s.bg(hover_bg)).cursor_pointer()
                 .on_click(cx.listener(move |this, _: &ClickEvent, win, cx| {
                     this.state.click_automation(&auto_click);
                     this.sync_automation_inputs(win, cx);
@@ -340,7 +316,7 @@ impl BotsView {
                 }))
                 .child(
                     h_stack(7.).id(SharedString::from(format!("rp-auto-main-{}", auto.id))).flex_1().min_w_0()
-                        .child(StatusDot::new(dot).size(7.))
+                        .child(StatusDot::new(dot).size(5.))
                         .child(
                             v_stack(1.).flex_1().min_w_0()
                                 .child(EllipsisLine::new(auto.title.clone(), theme.type_scale.small, theme.fg.to_hsla()))
@@ -406,7 +382,7 @@ impl BotsView {
             let (start_id, dismiss_id) = (s.id.clone(), s.id.clone());
             let (v_start, v_dis) = (cx.entity().clone(), cx.entity().clone());
             let mut row = v_stack(4.)
-                .px(px(8.)).py(px(7.)).border_b_1().border_color(theme.rule.to_hsla().opacity(0.6))
+                .px(px(8.)).py(px(8.)).border_b_1().border_color(theme.rule.to_hsla())
                 .child(div().text_size(px(theme.type_scale.small)).font_weight(FontWeight::MEDIUM).text_color(theme.fg.to_hsla()).child(s.title.clone()));
             if !s.rationale.trim().is_empty() {
                 row = row.child(div().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(s.rationale.clone()));
@@ -438,8 +414,8 @@ impl BotsView {
             children.push(
                 h_stack(6.)
                     .id(SharedString::from(format!("rp-run-{}", run.id)))
-                    .px(px(8.)).py(px(6.)).cursor_pointer().hover(move |s| s.bg(hover_bg))
-                    .child(PillBadge::new(theme, status_lbl, tone))
+                    .px(px(8.)).py(px(8.)).cursor_pointer().hover(move |s| s.bg(hover_bg))
+                    .child(status_mark(theme, tone, status_lbl))
                     .child(div().flex_1().min_w_0().child(EllipsisLine::new(name, theme.type_scale.small, theme.fg.to_hsla())))
                     .child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(age))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -461,7 +437,7 @@ impl BotsView {
             let path = proj.path.clone();
             h_stack(6.)
                 .id(SharedString::from(format!("rp-proj-{}", proj.project_id)))
-                .px(px(8.)).py(px(6.)).cursor_pointer().hover(move |s| s.bg(hover_bg))
+                .px(px(8.)).py(px(8.)).cursor_pointer().hover(move |s| s.bg(hover_bg))
                 .child(icon_px(IconName::Folder, 12.).text_color(theme.fg_faint.to_hsla()))
                 .child(div().flex_1().min_w_0().child(EllipsisLine::new(proj.name.clone(), theme.type_scale.small, theme.fg.to_hsla())))
                 .child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child("Open"))
@@ -474,16 +450,16 @@ impl BotsView {
 
         let chip = |id: &'static str, icon: IconName, label: &'static str| {
             h_stack(4.)
-                .id(id).h(px(24.)).px(px(7.)).rounded(px(4.)).border_1()
+                .id(id).h(px(24.)).px(px(8.)).rounded(px(4.)).border_1()
                 .border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla())
                 .text_size(px(theme.type_scale.micro)).font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_dim.to_hsla()).cursor_pointer()
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                .child(icon_px(icon, 11.)).child(label)
+                .child(icon_px(icon, 12.)).child(label)
         };
         let home_path = bot.home_path.clone();
         children.push(
-            h_stack(5.).flex_wrap().px(px(8.)).py(px(7.))
+            h_stack(5.).flex_wrap().px(px(8.)).py(px(8.))
                 .child(chip("rp-open-folder", IconName::FolderOpen, "Open folder").on_click(cx.listener(move |this, _: &ClickEvent, _, _| {
                     this.emit(BotsViewEvent::OpenPath(home_path.clone()));
                     this.flush_view_events();
@@ -519,13 +495,13 @@ impl BotsView {
             RightPanelCardKey::Recent => "recent",
             RightPanelCardKey::Workspace => "workspace",
         };
-        let mut fold = h_stack(5.)
+        let mut fold = h_stack(4.)
             .id(SharedString::from(format!("rp-card-toggle-{slug}")))
-            .flex_1().min_w_0().py(px(2.)).cursor_pointer().text_color(theme.fg_dim.to_hsla())
+            .flex_1().min_w_0().py(px(4.)).cursor_pointer().text_color(theme.fg_dim.to_hsla())
             .hover(move |s| s.text_color(theme.fg.to_hsla()))
-            .child(icon_px(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }, 11.))
-            .child(div().text_size(px(theme.type_scale.micro)).font_weight(FontWeight::SEMIBOLD).child(title));
-        if let Some(n) = count.filter(|n| *n > 0) { fold = fold.child(CountBadge::new(theme, n)); }
+            .child(icon_px(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }, 12.))
+            .child(section_head(theme, title));
+        if let Some(n) = count.filter(|n| *n > 0) { fold = fold.child(quiet_meta(theme, n.to_string())); }
         fold = fold.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.state.toggle_right_panel_card(card_key);
             cx.notify();
@@ -534,12 +510,14 @@ impl BotsView {
         if let Some(act) = action_el { head = head.child(act); }
         let mut wrap = v_stack(4.).child(head);
         if !collapsed {
-            wrap = wrap.child(
-                v_stack(0.).rounded(px(6.)).border_1()
-                    .border_color(if warning { theme.warn.to_hsla().opacity(0.45) } else { theme.rule.to_hsla() })
-                    .bg(if warning { theme.warn.to_hsla().opacity(0.06) } else { theme.canvas.to_hsla() })
-                    .overflow_hidden().children(children),
-            );
+            let mut card = v_stack(0.).relative().rounded(px(6.)).border_1()
+                .border_color(if warning { theme.warn.to_hsla().opacity(0.12) } else { theme.rule.to_hsla() })
+                .bg(if warning { theme.warn.to_hsla().opacity(0.06) } else { theme.canvas.to_hsla() })
+                .overflow_hidden();
+            if warning {
+                card = card.child(div().absolute().left(px(4.)).top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(theme.warn.to_hsla()));
+            }
+            wrap = wrap.child(card.children(children));
         }
         wrap.into_any_element()
     }
@@ -548,12 +526,12 @@ impl BotsView {
         let theme = self.theme;
         let hover_bg = theme.row_hover.to_hsla();
         h_stack(4.)
-            .id(id).justify_between().px(px(8.)).py(px(6.))
-            .border_t_1().border_color(theme.rule.to_hsla().opacity(0.6))
+            .id(id).justify_between().px(px(8.)).py(px(8.))
+            .border_t_1().border_color(theme.rule.to_hsla())
             .text_size(px(theme.type_scale.micro)).font_weight(FontWeight::MEDIUM)
             .text_color(theme.fg_dim.to_hsla()).cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(theme.fg.to_hsla()))
-            .child(label).child(icon_px(IconName::ArrowRight, 11.))
+            .child(label).child(icon_px(IconName::ArrowRight, 12.))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.state.select_workspace_tab(target);
                 cx.notify();

@@ -269,6 +269,8 @@ pub struct ChatSessionState {
     pub at_rest_notice: String,
     /// Latest provider usage report (measured context ring).
     pub usage: Option<ChatUsage>,
+    /// Last measured output speed, kept even before usage exists or across stats refreshes.
+    pub pending_tps: Option<f64>,
     /// Streaming speed clock: first delta, last delta, message start (epoch ms).
     pub speed_started_ms: Option<u64>,
     pub speed_first_ms: Option<u64>,
@@ -420,6 +422,7 @@ impl ChatSessionState {
             at_rest_commands: Vec::new(),
             at_rest_notice: String::new(),
             usage: None,
+            pending_tps: None,
             speed_started_ms: None,
             speed_first_ms: None,
             speed_last_ms: None,
@@ -488,9 +491,9 @@ impl ChatSessionState {
         Some(self.current_model_choice().map(|m| m.name.clone()).unwrap_or_else(|| id.into()))
     }
     pub fn is_running(&self) -> bool { self.started && self.exited.is_none() }
-
+    pub fn tps(&self) -> Option<f64> { self.usage.as_ref().and_then(|u| u.tps).or(self.pending_tps) }
     pub(super) fn reset_conversation_state(&mut self) {
-        self.usage = None;
+        self.usage = None; self.pending_tps = None;
         self.messages.clear();
         self.task_dock = Default::default();
     }
@@ -533,16 +536,22 @@ impl ChatSessionState {
     }
     fn speed_apply(&mut self, output: f64, fallback_elapsed_ms: Option<f64>) -> Option<f64> {
         let tps = (output > 0.0).then(|| self.speed_elapsed_ms(fallback_elapsed_ms).map(|e| output / (e / 1000.0))).flatten();
-        if let (Some(v), Some(u)) = (tps, self.usage.as_mut()) { u.tps = Some(v); }
+        if let Some(v) = tps { self.apply_tps(v); }
         self.speed_clock_reset();
         tps
     }
     fn speed_apply_live(&mut self, output: f64) {
         if output > 0.0 {
-            if let (Some(e), Some(u)) = (self.speed_elapsed_ms(None), self.usage.as_mut()) {
-                u.tps = Some(output / (e / 1000.0));
-            }
+            if let Some(e) = self.speed_elapsed_ms(None) { self.apply_tps(output / (e / 1000.0)); }
         }
+    }
+    fn apply_tps(&mut self, tps: f64) {
+        self.pending_tps = Some(tps);
+        if let Some(u) = self.usage.as_mut() { u.tps = Some(tps); }
+    }
+    fn set_usage(&mut self, mut parsed: ChatUsage) {
+        if parsed.tps.is_none() { parsed.tps = self.usage.as_ref().and_then(|u| u.tps).or(self.pending_tps); }
+        self.usage = Some(parsed);
     }
 
     fn replace_background_tasks(&mut self, tasks: &Value) {

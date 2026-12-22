@@ -158,7 +158,9 @@ impl BotThreadProjection {
         //    running/waiting/failed Tasks + whichever history thread is currently active.
         //    Completed/done Tasks stay tucked in the Chat History picker unless active.
         let show_in_strip = |t: &ProjectedBotThread| -> bool {
-            t.is_main || t.is_active || (!t.session.archived && !is_completed_task_thread(t))
+            t.is_main || t.is_active
+                || (!t.session.archived && !is_completed_task_thread(t)
+                    && !failed_task_has_resolved_item(&bot.id, &t.session, &live_workers, all_items))
         };
         let sidebar_threads: Vec<ProjectedBotThread> =
             all_visible.iter().filter(|t| show_in_strip(t)).cloned().collect();
@@ -238,6 +240,24 @@ fn is_completed_task_thread(thread: &ProjectedBotThread) -> bool {
             .worker_status
             .as_deref()
             .is_some_and(is_completed_worker_status)
+}
+
+fn failed_task_has_resolved_item(
+    bot_id: &str,
+    session: &BotSessionRecord,
+    live_workers: &[BotWorker],
+    all_items: &[BotItem],
+) -> bool {
+    let is_failed = session.source == BotSessionSource::Task
+        && session.worker_status.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("failed"));
+    if !is_failed { return false; }
+    let worker = matching_worker_for_session(session, live_workers);
+    all_items.iter().any(|item| {
+        item.bot_id == bot_id && item.status.is_terminal() && (
+            worker.is_some_and(|w| is_item_linked_to_worker(item, w))
+            || session.worker_id.as_deref().is_some_and(|wid| item.links.iter().any(|l| l.kind == BotItemLinkKind::Worker && l.r#ref == wid))
+        )
+    })
 }
 
 /// True when a session belongs in the collapsed History group: archived
@@ -852,6 +872,42 @@ mod tests {
             assert_eq!(sidebar, Some(expected_color));
             assert_eq!(titlebar, Some(expected_color));
             assert_eq!(right_active, Some(expected_color));
+        }
+    }
+
+    #[test]
+    fn failed_task_moves_to_history_when_linked_item_resolves_or_thread_archives() {
+        let mut state = BotsUiState::new(fixture_snapshot());
+        {
+            let bot = state.snapshot.bots.iter_mut().find(|b| b.id == "bot_alpha").unwrap();
+            bot.sessions.extend([
+                make_session("orch-fail-open", "Task: still open", BotSessionSource::Task, false, Some("w-fail-open"), Some("failed"), 30),
+                make_session("orch-fail-done", "Task: item done", BotSessionSource::Task, false, Some("w-fail-done"), Some("failed"), 35),
+                make_session("orch-fail-canceled", "Task: item canceled", BotSessionSource::Task, false, Some("w-fail-canceled"), Some("failed"), 40),
+                make_session("orch-fail-archived", "Task: archived", BotSessionSource::Task, true, Some("w-fail-archived"), Some("failed"), 45),
+            ]);
+        }
+        state.snapshot.items = vec![
+            make_item("item-open", BotItemStatus::Working, Some("w-fail-open")),
+            make_item("item-done", BotItemStatus::Done, Some("w-fail-done")),
+            make_item("item-canceled", BotItemStatus::Canceled, Some("w-fail-canceled")),
+        ];
+        state.set_workers(vec![
+            make_worker("w-fail-open", "failed", Some("item-open")),
+            make_worker("w-fail-done", "failed", Some("item-done")),
+            make_worker("w-fail-canceled", "failed", Some("item-canceled")),
+        ]);
+        let proj = BotThreadProjection::for_bot(&state, "bot_alpha", 1000).unwrap();
+        let sidebar: Vec<&str> = proj.sidebar_threads.iter().map(|t| t.session.id.as_str()).collect();
+        let tabs: Vec<&str> = proj.tab_threads.iter().map(|t| t.session.id.as_str()).collect();
+        assert!(sidebar.contains(&"orch-fail-open"), "failed task with open item stays pinned");
+        assert!(tabs.contains(&"orch-fail-open"));
+        for hidden in ["orch-fail-done", "orch-fail-canceled", "orch-fail-archived"] {
+            assert!(!sidebar.contains(&hidden), "resolved/archived failed task should leave sidebar: {hidden}");
+            assert!(!tabs.contains(&hidden), "resolved/archived failed task should leave tabs: {hidden}");
+            let row = proj.all_visible.iter().find(|t| t.session.id == hidden).expect("kept in history");
+            assert!(row.is_history, "history remains traceable for {hidden}");
+            assert_eq!(row.dot, ThreadDotKind::Failed);
         }
     }
 }

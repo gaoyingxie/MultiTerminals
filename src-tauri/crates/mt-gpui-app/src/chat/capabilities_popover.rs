@@ -160,7 +160,7 @@ pub(super) fn render_capabilities_popover(workspace: &ChatWorkspace, theme: Grap
 
     let mut skills_section = v_stack(1.0).child(
         h_stack(6.0).px(px(ROW_PAD_X)).pt(px(4.)).pb(px(2.))
-            .child(section_title("SKILLS", &theme))
+            .child(section_title("Skills", &theme))
             .child(pill_chip(skills_section_badge(skills.len()), theme.fg_faint.to_hsla(), theme.row_solid.to_hsla(), &theme)),
     );
     if skills.is_empty() { skills_section = skills_section.child(muted_line(skills_empty_text(&workspace.cap_query), &theme)); }

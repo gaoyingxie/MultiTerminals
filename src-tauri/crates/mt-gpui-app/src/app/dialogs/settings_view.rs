@@ -15,8 +15,8 @@ use crate::updates;
 use super::super::plugin_surface::PluginSurface;
 use super::*;
 
-const SETTINGS_PANEL_W: f32 = 420.0;
-const SETTINGS_NAV_W: f32 = 148.0;
+pub(crate) const SETTINGS_PANEL_W: f32 = 420.0;
+const SETTINGS_NAV_W: f32 = 152.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsSection { Appearance, Terminal, Notifications, Plugins, Shortcuts, Updates, About }
@@ -91,13 +91,13 @@ fn settings_stepper(
     inc_id: &'static str,
     value: impl Into<SharedString>,
     cx: &mut Context<AppView>,
-    on_dec: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
-    on_inc: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
+    on_dec: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+    on_inc: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
 ) -> AnyElement {
-    h_stack(2.)
-        .child(icon_button(theme, dec_id, IconName::Minus, 22., None, cx, on_dec))
+    h_stack(4.)
+        .child(icon_button(theme, dec_id, IconName::Minus, "Decrease", cx, on_dec))
         .child(div().min_w(px(58.)).px(px(4.)).flex().items_center().justify_center().text_size(px(theme.type_scale.small)).text_color(theme.fg.to_hsla()).child(value.into()))
-        .child(icon_button(theme, inc_id, IconName::Plus, 22., None, cx, on_inc))
+        .child(icon_button(theme, inc_id, IconName::Plus, "Increase", cx, on_inc))
         .into_any_element()
 }
 
@@ -123,7 +123,7 @@ fn settings_block(theme: &GraphiteTheme, title: &str, subtitle: Option<&str>, co
         .child(div().text_size(px(theme.type_scale.base_lg)).text_color(theme.fg.to_hsla()).child(title.to_string()))
         .when_some(subtitle, |el, s| el.child(div().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child(s.to_string())));
     let head = h_stack(12.).justify_between().child(text).when_some(control, |el, c| el.child(h_stack(6.).flex_none().child(c)));
-    v_stack(6.).py(px(9.)).child(head).children(extras).into_any_element()
+    v_stack(6.).py(px(8.)).child(head).children(extras).into_any_element()
 }
 
 fn settings_row(theme: &GraphiteTheme, title: &str, subtitle: Option<&str>, control: AnyElement) -> AnyElement {
@@ -143,7 +143,7 @@ fn settings_group(theme: &GraphiteTheme, title: &str, rows: Vec<AnyElement>) -> 
 }
 
 fn value_text(theme: &GraphiteTheme, text: impl Into<SharedString>, danger: bool) -> AnyElement {
-    div().max_w(px(170.)).text_size(px(theme.type_scale.small)).text_color(if danger { theme.danger.to_hsla() } else { theme.fg_dim.to_hsla() }).child(text.into()).into_any_element()
+    div().max_w(px(168.)).text_size(px(theme.type_scale.small)).text_color(if danger { theme.danger.to_hsla() } else { theme.fg_dim.to_hsla() }).child(text.into()).into_any_element()
 }
 
 fn kbd_chord(theme: &GraphiteTheme, parts: &[String]) -> AnyElement {
@@ -193,8 +193,8 @@ impl AppView {
         let font_stepper = settings_stepper(
             theme, "settings-font-decrease", "settings-font-increase",
             format!("{} px", format_setting_number(self.settings.font_size)), cx,
-            |this, _, _, cx| this.adjust_font_size(-FONT_SIZE_STEP, cx),
-            |this, _, _, cx| this.adjust_font_size(FONT_SIZE_STEP, cx),
+            |this, cx| this.adjust_font_size(-FONT_SIZE_STEP, cx),
+            |this, cx| this.adjust_font_size(FONT_SIZE_STEP, cx),
         );
         let wide = self.settings.chat_width.is_none();
         let chat_width_ctrl = h_stack(8.)
@@ -202,7 +202,7 @@ impl AppView {
             .child(segmented_choice_chip(theme, "settings-chat-width-wide", "Wide", wide, cx.listener(|this, _: &ClickEvent, _, cx| this.update_settings(cx, |s| s.set_chat_width(None)))))
             .into_any_element();
 
-        v_stack(14.).children([
+        v_stack(16.).children([
             settings_group(theme, "Theme", vec![settings_row(theme, "Theme", Some("Applies to every window, panel and dialog"), segmented_pill_group(theme, theme_items))]),
             settings_group(theme, "Layout", vec![
                 settings_row(theme, "Sidebar visible", Some("Projects and workspace groups"), settings_switch(theme, "settings-sidebar-toggle", self.settings.sidebar_visible, cx, |this, _, _, cx| this.toggle_sidebar(cx))),
@@ -227,10 +227,10 @@ impl AppView {
         let scrollback = settings_stepper(
             theme, "settings-scrollback-decrease", "settings-scrollback-increase",
             format!("{} lines", self.settings.scrollback), cx,
-            |this, _, _, cx| this.update_settings(cx, |s| s.set_scrollback(s.scrollback.saturating_sub(1000).max(500))),
-            |this, _, _, cx| this.update_settings(cx, |s| s.set_scrollback(s.scrollback.saturating_add(1000))),
+            |this, cx| this.update_settings(cx, |s| s.set_scrollback(s.scrollback.saturating_sub(1000).max(500))),
+            |this, cx| this.update_settings(cx, |s| s.set_scrollback(s.scrollback.saturating_add(1000))),
         );
-        v_stack(14.).children([
+        v_stack(16.).children([
             settings_group(theme, "Shell", vec![settings_block(theme, "Default shell", Some("Used by every new terminal"), None, vec![wrapping_pill_group(theme, shells)])]),
             settings_group(theme, "Scrollback", vec![settings_row(theme, "Scrollback", Some("Lines kept above the terminal viewport"), scrollback)]),
         ]).into_any_element()
@@ -243,10 +243,10 @@ impl AppView {
         let volume = settings_stepper(
             theme, "settings-volume-decrease", "settings-volume-increase",
             format!("{}%", format_setting_number(self.settings.notifications.volume)), cx,
-            |this, _, _, cx| this.adjust_volume(-VOLUME_STEP, cx),
-            |this, _, _, cx| this.adjust_volume(VOLUME_STEP, cx),
+            |this, cx| this.adjust_volume(-VOLUME_STEP, cx),
+            |this, cx| this.adjust_volume(VOLUME_STEP, cx),
         );
-        v_stack(14.).children([
+        v_stack(16.).children([
             self.render_switch_group(theme, "Alerts", &ALERT_SWITCHES, cx),
             self.render_switch_group(theme, "Delivery", &DELIVERY_SWITCHES, cx),
             settings_group(theme, "Sound", vec![
@@ -266,11 +266,11 @@ impl AppView {
         ].into_iter().map(|(t, sub, id, on, surface)| {
             settings_row(theme, t, sub, settings_switch(theme, id, on, cx, move |this, _, w, cx| this.toggle_plugin(surface, w, cx)))
         }).collect();
-        v_stack(14.).child(settings_group(theme, "Built-in surfaces", rows)).into_any_element()
+        v_stack(16.).child(settings_group(theme, "Built-in surfaces", rows)).into_any_element()
     }
 
     fn render_settings_shortcuts(&self, theme: &GraphiteTheme) -> AnyElement {
-        v_stack(14.).children(shortcut_table().into_iter().map(|(title, rows)| {
+        v_stack(16.).children(shortcut_table().into_iter().map(|(title, rows)| {
             settings_group(theme, title, rows.into_iter().map(|(label, chords)| {
                 settings_row(theme, label, None, v_stack(4.).items_end().children(chords.iter().map(|c| kbd_chord(theme, c))).into_any_element())
             }).collect())
@@ -298,7 +298,7 @@ impl AppView {
             let confirm_text = prompt.confirm_label.clone().unwrap_or_else(|| "OK".to_string());
             let mut actions: Vec<AnyElement> = Vec::new();
             if prompt.busy {
-                card = card.child(Callout::new(*theme, Tone::Neutral, "Please wait..."));
+                card = card.child(Callout::new(*theme, Tone::Neutral, "Checking for updates"));
             } else if prompt.is_error {
                 if updates::retry_command(&self.update_phase).is_some() {
                     actions.push(Button::new(*theme, "settings-update-retry", "Retry").primary().sm().on_click(cx.listener(|this, _, _, cx| this.retry_update(cx))).into_any_element());
@@ -313,7 +313,7 @@ impl AppView {
 
         let data_path = self.workspace.path.display().to_string();
         groups.push(settings_group(theme, "Data", vec![settings_row(theme, "Data folder", Some(data_path.as_str()), Button::new(*theme, "settings-open-data", "Open data folder").ghost().sm().on_click(cx.listener(|this, _, _, cx| this.open_data_dir(cx))).into_any_element())]));
-        v_stack(14.).children(groups).into_any_element()
+        v_stack(16.).children(groups).into_any_element()
     }
 
     fn render_settings_about(&self, theme: &GraphiteTheme) -> AnyElement {
@@ -334,7 +334,7 @@ impl AppView {
         if let Some(p) = &self.workspace.problem { diag.push(settings_row(theme, "Problem", None, value_text(theme, p.clone(), true))); }
         if let Some(k) = &self.workspace.kept_as { diag.push(settings_row(theme, "Kept as", None, value_text(theme, k.display().to_string(), false))); }
         if !diag.is_empty() { groups.push(settings_group(theme, "Diagnostics", diag)); }
-        v_stack(14.).children(groups).into_any_element()
+        v_stack(16.).children(groups).into_any_element()
     }
 
     pub(in crate::app) fn render_settings(&self, theme: &GraphiteTheme, as_overlay: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -342,15 +342,14 @@ impl AppView {
         let meta = section.meta();
         let (hover_bg, active_bg) = (theme.row_hover.to_hsla(), theme.row_active.to_hsla());
 
-        let nav = v_stack(2.)
-            .w(px(SETTINGS_NAV_W)).flex_none().p(px(10.)).border_r_1().border_color(theme.rule.to_hsla())
-            .child(div().px(px(8.)).pb(px(8.)).text_size(px(theme.type_scale.dialog)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg.to_hsla()).child("Settings"))
+        let nav = v_stack(4.)
+            .w(px(SETTINGS_NAV_W)).flex_none().p(px(12.)).border_r_1().border_color(theme.rule.to_hsla())
             .children(SECTION_META.iter().map(|item| {
                 let candidate = item.section;
                 let active = candidate == section;
                 h_stack(8.)
                     .id(SharedString::from(format!("settings-nav-{}", item.key)))
-                    .px(px(8.)).py(px(6.)).rounded(px(theme.metrics.radius)).cursor_pointer()
+                    .h(px(28.)).px(px(8.)).rounded(px(theme.metrics.radius)).cursor_pointer()
                     .when(active, |el| el.bg(active_bg).text_color(theme.fg.to_hsla()).font_weight(FontWeight::MEDIUM))
                     .when(!active, |el| el.text_color(theme.fg_dim.to_hsla()).hover(move |s| s.bg(hover_bg)))
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| { set_settings_section(candidate); cx.notify(); }))
@@ -365,7 +364,7 @@ impl AppView {
                     .child(div().text_size(px(theme.type_scale.dialog)).font_weight(FontWeight::SEMIBOLD).text_color(theme.fg.to_hsla()).child(meta.label))
                     .child(div().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child(meta.subtitle)),
             )
-            .child(icon_button(theme, "settings-close", IconName::X, 24., Some("Close settings"), cx, |this, _, _, cx| {
+            .child(icon_button(theme, "settings-close", IconName::X, "Close settings", cx, |this, cx| {
                 this.settings_open = false;
                 cx.notify();
             }));
@@ -389,7 +388,7 @@ impl AppView {
             .child(nav)
             .child(
                 div().flex_1().min_w_0().flex().flex_col().child(header).child(
-                    div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).py(px(14.)).child(content),
+                    div().id("settings-content").flex_1().min_h_0().overflow_y_scroll().px(px(16.)).py(px(16.)).child(content),
                 ),
             );
 

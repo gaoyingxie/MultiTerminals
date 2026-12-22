@@ -6,7 +6,7 @@ use gpui_component::input::Input;
 use gpui_component::{Icon, IconName, Sizable};
 use mt_gpui_ui::{h_stack, Hairline};
 
-use super::chrome::chip_button;
+use super::chrome::{chip_button, ICON_SM};
 use super::ChatView;
 
 const BAR_HEIGHT: f32 = 30.0;
@@ -49,7 +49,7 @@ impl ChatView {
             .bg(theme.surface.to_hsla())
             .border_1().border_color(theme.rule_strong.to_hsla())
             .shadow_sm()
-            .child(Icon::new(IconName::Search).with_size(px(13.)).text_color(theme.fg_faint.to_hsla()))
+            .child(Icon::new(IconName::Search).with_size(px(ICON_SM)).text_color(theme.fg_faint.to_hsla()))
             .child(field)
             .child(counter)
             .child(div().flex_none().h(px(14.)).child(Hairline::new(theme).vertical()))

@@ -86,7 +86,7 @@ impl WorkflowsWorkspace {
         ));
         if self.state.tab == WorkspaceTab::Runs {
             let is_overlay = layout.inspector_overlay;
-            right = right.child(icon_btn(theme, "wf-toggle-inspector", IconName::PanelRight).tooltip("Toggle inspector").on_click(
+            right = right.child(icon_btn(theme, "wf-toggle-inspector", IconName::PanelRight, "Toggle inspector").on_click(
                 cx.listener(move |this, _: &ClickEvent, _w, cx| {
                     if is_overlay { this.inspector_narrow_open = !this.inspector_narrow_open; }
                     else { this.inspector_visible = !this.inspector_visible; }
@@ -116,17 +116,17 @@ impl WorkflowsWorkspace {
                 h_stack(5.).id("wf-host-toggle").flex_1().min_w_0().cursor_pointer()
                     .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| { this.host_collapsed = !this.host_collapsed; cx.notify(); }))
                     .child(colored_icon(chevron, 11., theme.fg_faint.to_hsla()))
-                    .child(section_label(theme, "WORKFLOWS"))
+                    .child(section_label(theme, "Workflows"))
                     .when(attention > 0, |el| el.child(PillBadge::new(theme, format!("{attention} needs you"), Tone::Warn)))
                     .when(attention == 0 && active > 0, |el| el.child(PillBadge::new(theme, active.to_string(), Tone::Accent))),
             )
-            .child(icon_btn(theme, "wf-host-templates", IconName::LayoutDashboard).tooltip("Workflow templates").on_click(
+            .child(icon_btn(theme, "wf-host-templates", IconName::LayoutDashboard, "Workflow templates").on_click(
                 cx.listener(|this, _: &ClickEvent, _w, cx| {
                     this.switch_tab(WorkspaceTab::Templates, cx);
                     cx.emit(WorkflowsViewEvent::ShowWorkspace);
                 }),
             ))
-            .child(icon_btn(theme, "wf-host-new-run", IconName::Plus).tooltip("Run a workflow").on_click(
+            .child(icon_btn(theme, "wf-host-new-run", IconName::Plus, "Run a workflow").on_click(
                 cx.listener(|this, _: &ClickEvent, w, cx| {
                     cx.emit(WorkflowsViewEvent::ShowWorkspace);
                     this.open_launch(None, w, cx);

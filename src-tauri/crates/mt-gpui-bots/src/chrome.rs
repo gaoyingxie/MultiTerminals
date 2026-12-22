@@ -9,15 +9,17 @@
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Div, ElementId, FontWeight, Hsla, SharedString, Stateful};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
 use mt_gpui_theme::gpui_compat::tooltip_builder;
-use mt_gpui_theme::GraphiteTheme;
+use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
-    compute_split_layout, h_stack, Button, EllipsisLine, IconButton, SplitLayoutSpec,
-    CONTROL_RADIUS,
+    compute_split_layout, h_stack, Button, EllipsisLine, IconButton, SplitLayoutSpec, StatusDot,
+    Tone, CONTROL_RADIUS,
 };
 
+/// Sized icon from the shared GPUI compat buffer, re-exported so every Bots
+/// surface builds icons through one constructor.
+pub(crate) use mt_gpui_theme::gpui_compat::icon as icon_px;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BotsResponsiveLayout {
@@ -47,8 +49,6 @@ pub fn compute_responsive_layout(
     }
 }
 
-pub(crate) fn icon_px(name: IconName, size: f32) -> Icon { Icon::new(name).with_size(px(size)) }
-
 pub(crate) fn btn(theme: GraphiteTheme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(theme, id, label)
 }
@@ -59,7 +59,30 @@ pub(crate) fn icon_btn(
     name: IconName,
     tooltip: impl Into<SharedString>,
 ) -> IconButton {
-    IconButton::new(theme, id, icon_px(name, 14.)).tooltip(tooltip)
+    IconButton::new(theme, id, icon_px(name, 14.)).size(24.).tooltip(tooltip)
+}
+
+/// Section heading in the shared `SectionHead` voice: sentence case, 12.5px
+/// medium, so the sidebar and the right panel resolve one heading style.
+pub(crate) fn section_head(theme: GraphiteTheme, title: impl Into<SharedString>) -> Div {
+    h_stack(8.)
+        .min_w_0()
+        .child(EllipsisLine::new(title, theme.type_scale.base_md, theme.fg.to_hsla()).weight(FontWeight::MEDIUM))
+}
+
+/// Quiet mono meta text for counts, state words and agent names.
+pub(crate) fn quiet_meta(theme: GraphiteTheme, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(theme.type_scale.micro))
+        .text_color(theme.fg_faint.to_hsla())
+        .child(text.into())
+}
+
+/// Quiet status marker: a 5px semantic dot plus mono meta text.
+pub(crate) fn status_mark(theme: GraphiteTheme, tone: Tone, text: impl Into<SharedString>) -> Div {
+    h_stack(4.).flex_none().child(StatusDot::tone(&theme, tone).size(5.)).child(quiet_meta(theme, text))
 }
 
 pub(crate) fn text_input(theme: GraphiteTheme, state: &gpui::Entity<InputState>) -> Input {

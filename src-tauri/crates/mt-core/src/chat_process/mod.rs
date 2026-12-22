@@ -120,6 +120,7 @@ pub(super) struct Status {
     pub(super) usage_limit_hit_in_turn: bool,
     /// Error recorded for the active turn (e.g. Pi `message_end`/`turn_end` with `stopReason == "error"`, `auto_retry_end(success=false)`, or top-level `error`). Cleared on a subsequent successful turn start, recovery, or assistant text so transient errors followed by auto-retry do not fail the turn, while a turn or process ending after an unrecovered error is never marked `completed`.
     pub(super) last_turn_error: Option<String>,
+    pub(super) turn_active: bool,
 }
 
 /// Everything the reader/writer/waiter threads share for one process.
@@ -474,6 +475,7 @@ fn open_with_channel(
             codex_requests: Vec::new(),
             usage_limit_hit_in_turn: false,
             last_turn_error: None,
+            turn_active: false,
         }),
         stdin: Mutex::new(stdin),
         events: Mutex::new(on_event),

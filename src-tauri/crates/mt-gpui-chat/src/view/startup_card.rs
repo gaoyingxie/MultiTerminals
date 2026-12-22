@@ -6,10 +6,27 @@ use gpui_component::{Icon, IconName, Sizable};
 use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{h_stack, v_stack, Card};
 
-use super::chrome::{heading_label, label, render_persona_avatar};
+use super::chrome::{heading_label, label, mono_readout, render_persona_avatar, ICON_SM};
 use super::ChatView;
 use crate::model::startup::{StartupCard, PI_STARTUP_NOTE, STARTUP_HINT_CONNECTED, STARTUP_KEYS};
 use crate::view::state::ChatViewEvent;
+
+/// Width of the mono label column in the empty-session definition list.
+const STARTUP_LABEL_W: f32 = 72.0;
+
+/// Quiet definition row: mono label column, value in the body colour.
+fn startup_row(theme: &GraphiteTheme, name: impl Into<SharedString>, value: impl IntoElement) -> gpui::Div {
+    h_stack(8.)
+        .items_start()
+        .child(
+            div().flex_none().w(px(STARTUP_LABEL_W))
+                .font_family(SharedString::from(MONO_FONT_FAMILY))
+                .text_size(px(theme.type_scale.small))
+                .text_color(theme.fg_faint.to_hsla())
+                .child(name.into()),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
 
 pub(super) fn render_empty_chat_state(
     view: &mut ChatView,
@@ -24,7 +41,7 @@ pub(super) fn render_empty_chat_state(
     } else if let Some(persona) = view.persona.clone() {
         empty = empty
             .child(render_persona_avatar(theme, &persona, 56.0))
-            .child(heading_label(theme.type_scale.base_lg, theme.fg.to_hsla(), format!("Chat with {}", persona.name)));
+            .child(heading_label(theme.type_scale.dialog_title, theme.fg.to_hsla(), format!("Chat with {}", persona.name)));
         if !persona.role.trim().is_empty() {
             empty = empty.child(label(theme.type_scale.body, theme.fg_dim.to_hsla(), persona.role));
         }
@@ -60,18 +77,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let zoom = self.zoom;
-        let icon_color = if card.agent_name.contains("Claude") { theme.brand_claude } else { theme.fg_dim };
-        let badge = div()
-            .flex().items_center().justify_center()
-            .size(px(32.0 * zoom)).rounded(px(8.))
-            .bg(theme.surface.to_hsla())
-            .border_1().border_color(theme.rule.to_hsla())
-            .child(Icon::new(IconName::Bot).with_size(px(16.0 * zoom)).text_color(icon_color.to_hsla()));
-
         v_stack(8.0 * zoom)
             .w_full().max_w(px(560.0 * zoom)).items_center()
-            .child(badge)
-            .child(heading_label(theme.type_scale.base_lg, theme.fg.to_hsla(), card.title()))
+            .child(heading_label(theme.type_scale.dialog_title, theme.fg.to_hsla(), card.title()))
             .child(label(theme.type_scale.small, theme.fg_faint.to_hsla(), STARTUP_HINT_CONNECTED))
             .child(self.render_startup_details(card, true, theme, cx))
             .into_any_element()
@@ -91,16 +99,21 @@ impl ChatView {
             .w_full().max_w(px(560.0 * zoom)).text_align(gpui::TextAlign::Left)
             .child(label(theme.type_scale.small, fg_faint, STARTUP_KEYS).whitespace_normal());
 
+        let mut rows = v_stack(4.0 * zoom)
+            .child(startup_row(theme, "Agent", label(theme.type_scale.small, fg_dim, card.agent_name.clone())));
+        if let Some(model) = card.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            rows = rows.child(startup_row(theme, "Model", label(theme.type_scale.small, fg_dim, model.to_string())));
+        }
         if let Some(summary) = card.groups_summary() {
             let open = self.state.startup_resources_open();
             let toggle = h_stack(4.0 * zoom)
                 .id("chat-startup-resources-toggle")
-                .rounded(px(4.)).px(px(4.0 * zoom)).py(px(2.0 * zoom)).cursor_pointer()
+                .rounded(px(theme.metrics.radius)).px(px(4.0 * zoom)).py(px(2.0 * zoom)).cursor_pointer()
                 .text_size(px(theme.type_scale.small)).text_color(fg_dim)
                 .hover(move |s| s.bg(hover_bg))
                 .child(
                     Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .with_size(px(10.0 * zoom))
+                        .with_size(px(ICON_SM * zoom))
                         .text_color(fg_faint),
                 )
                 .child(SharedString::from(summary))
@@ -108,26 +121,24 @@ impl ChatView {
                     this.state.toggle_startup_resources();
                     cx.notify();
                 }));
-            details = details.child(toggle);
+            rows = rows.child(startup_row(theme, "Resources", toggle));
             if open {
-                let mut groups = v_stack(4.0 * zoom).pl(px(18.0 * zoom));
+                let mut groups = v_stack(4.0 * zoom);
                 for group in &card.groups {
-                    groups = groups.child(
-                        div()
-                            .flex().flex_row().items_start().gap(px(8.0 * zoom))
-                            .child(label(theme.type_scale.micro, fg_faint, group.title.clone()).flex_none().w(px(78.0 * zoom)))
-                            .child(label(theme.type_scale.small, fg_dim, group.names.join(", ")).flex_1().min_w_0().whitespace_normal()),
-                    );
+                    groups = groups.child(startup_row(
+                        theme,
+                        group.title.clone(),
+                        label(theme.type_scale.small, fg_dim, group.names.join(", ")),
+                    ));
                 }
-                details = details.child(groups);
+                rows = rows.child(groups);
             }
         }
-        if let Some(model) = card.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            details = details.child(label(theme.type_scale.small, fg_dim, format!("Model: {model}")));
-        }
+        details = details.child(rows);
+
         let cwd = card.cwd.trim();
         if !cwd.is_empty() {
-            details = details.child(label(theme.type_scale.micro, fg_faint, cwd.to_string()).whitespace_normal());
+            details = details.child(mono_readout(theme, cwd.to_string()).whitespace_normal());
         }
         if include_note && card.is_pi {
             details = details.child(label(theme.type_scale.small, fg_faint, PI_STARTUP_NOTE));
@@ -135,7 +146,7 @@ impl ChatView {
         for (index, update) in card.updates.iter().enumerate() {
             let mut box_el = Card::new(*theme)
                 .padding(8.0 * zoom)
-                .gap(3.0 * zoom)
+                .gap(4.0 * zoom)
                 .child(heading_label(theme.type_scale.small, fg, update.title.clone()))
                 .child(
                     h_stack(4.0 * zoom)
@@ -152,14 +163,14 @@ impl ChatView {
             if !update.items.is_empty() {
                 let mut list = v_stack(0.);
                 for item in &update.items {
-                    list = list.child(label(theme.type_scale.micro, fg_dim, item.clone()));
+                    list = list.child(label(theme.type_scale.small, fg_dim, item.clone()));
                 }
                 box_el = box_el.child(list);
             }
             if !update.link.is_empty() {
                 let url = update.link.clone();
                 box_el = box_el.child(
-                    label(theme.type_scale.micro, theme.accent.to_hsla(), update.link.clone())
+                    label(theme.type_scale.small, theme.accent.to_hsla(), update.link.clone())
                         .id(SharedString::from(format!("chat-startup-update-link-{index}")))
                         .cursor_pointer()
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {

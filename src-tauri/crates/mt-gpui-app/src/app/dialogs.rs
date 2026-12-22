@@ -1,6 +1,7 @@
 //! Menus, context menus and modal dialogs built on `mt_gpui_ui`.
 
 mod settings_view;
+pub(crate) use settings_view::SETTINGS_PANEL_W;
 
 use gpui::{
     canvas, div, px, AnyElement, ClickEvent, Context, FontWeight, Hsla, IntoElement, MouseButton,
@@ -11,7 +12,7 @@ use gpui_kit::assets::IconName;
 use mt_core::types::{CloseAnswer, DefaultSurface};
 use mt_gpui_chat::model::continuation::{has_full_context, ContinuationMode};
 use mt_gpui_shell::update::UpdatePrompt;
-use mt_gpui_theme::gpui_compat::{themed_input, tooltip_builder};
+use mt_gpui_theme::gpui_compat::themed_input;
 use mt_gpui_theme::{Color, GraphiteTheme};
 use mt_gpui_ui::{h_stack, v_stack, Button, ButtonKind, Callout, FormField, Hairline, ModalShell, Tone};
 
@@ -99,26 +100,6 @@ fn wrapping_pill_group(theme: &GraphiteTheme, items: Vec<AnyElement>) -> AnyElem
     pill_group(theme, items, true)
 }
 
-fn icon_button(
-    theme: &GraphiteTheme,
-    id: impl Into<SharedString>,
-    icon_name: IconName,
-    size_px: f32,
-    tooltip: Option<&'static str>,
-    cx: &mut Context<AppView>,
-    handler: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
-) -> AnyElement {
-    let hover_bg = theme.row_hover.to_hsla();
-    div()
-        .id(id.into())
-        .flex_none().size(px(size_px)).flex().items_center().justify_center()
-        .rounded(px(theme.metrics.radius)).text_color(theme.fg_faint.to_hsla())
-        .cursor_pointer().hover(move |s| s.bg(hover_bg))
-        .when_some(tooltip, |el, text| el.tooltip(tooltip_builder(text)))
-        .on_click(cx.listener(handler))
-        .child(Icon::new(icon_name).with_size(px((size_px * 0.55).max(10.0))))
-        .into_any_element()
-}
 
 // ---------------------------------------------------------------------------
 // Text prompt helpers

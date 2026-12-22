@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::model::approval::{tui_choice_keys, TuiPermissionPrompt};
-use crate::model::context::{meter_label, ContextUsage};
+use crate::model::context::compact_tokens;
 use crate::model::find::{highlight_segments, visible_row, FindRow, FindSegment, FindState};
 use crate::model::quote::{compose_quoted_prompt, parse_quotes, source_text, PendingQuote, QuoteSource};
 use crate::model::reply::{make_reply_ref, with_reply, ChatReplyRef, ChatReplyRole};
@@ -468,8 +468,8 @@ impl ChatState {
         }
     }
 
-    pub fn set_context_meter(&mut self, tokens: u64, window: u64, percent: u64, measured: bool) {
-        self.context_meter = Some(meter_label(ContextUsage { tokens, window, percent }, measured));
+    pub fn set_context_meter(&mut self, tokens: u64, window: u64, _percent: u64, _measured: bool) {
+        self.context_meter = Some(format!("{} / {}", compact_tokens(tokens), compact_tokens(window)));
     }
     pub fn context_meter(&self) -> Option<&str> { self.context_meter.as_deref() }
     pub fn set_tps(&mut self, tps: Option<f64>) {

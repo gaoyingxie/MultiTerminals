@@ -9,9 +9,9 @@ use gpui::{
 use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
 use mt_gpui_shell::notifications::NotifyKind;
-use mt_gpui_theme::gpui_compat::{colored_icon, tooltip_builder};
+use mt_gpui_theme::gpui_compat::{colored_icon, svg_icon, tooltip_builder};
 use mt_gpui_theme::GraphiteTheme;
-use mt_gpui_ui::{h_stack, v_stack, StatusDot, Tone};
+use mt_gpui_ui::{h_stack, v_stack, SectionHead, StatusDot, Tone};
 use mt_workspace_model::workspaces::ProjectRecord as ModelProject;
 
 use crate::notify;
@@ -99,7 +99,7 @@ impl AppView {
         let chat_slots = self.chat.read(cx).project_chat_slots();
         let active_chat = self.chat.read(cx).active_tab_id();
         let registry = self.session_registry(&chat_slots, active_chat.as_deref(), self.active_tab == MainTab::Chat);
-        let mut list = v_stack(1.).id("sidebar-list").flex_none().min_h_0().px(px(6.)).py(px(4.));
+        let mut list = v_stack(1.).id("sidebar-list").flex_none().min_h_0().px(px(8.)).py(px(4.));
         for group in &self.groups {
             list = list.child(self.render_workspace_band(group, theme, cx));
             if group.workspace.collapsed {
@@ -108,7 +108,7 @@ impl AppView {
             if group.projects.is_empty() {
                 list = list.child(
                     div()
-                        .pl(px(29.)).pr(px(8.)).py(px(3.))
+                        .pl(px(28.)).pr(px(8.)).py(px(4.))
                         .text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla())
                         .child("No projects"),
                 );
@@ -129,26 +129,25 @@ impl AppView {
             }));
 
 
-        let (fg_faint, hover_bg) = (theme.fg_faint.to_hsla(), theme.row_hover.to_hsla());
-        let header = h_stack(0.)
-            .flex_none().justify_between().h(px(32.)).pl(px(14.)).pr(px(8.)).pt(px(2.))
-            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_faint).child("PROJECTS"))
-            .child(
-                h_stack(1.)
-                    .child(icon_button(SharedString::from("sidebar-refresh-git"), IconName::RefreshCw, "Refresh git status", fg_faint, hover_bg, cx, |this, _, _, cx| {
-                        this.refresh_all_git();
-                        this.status = "Refreshed git status".to_string();
-                        cx.notify();
-                    }))
-                    .child(icon_button(SharedString::from("sidebar-collapse-all"), IconName::ChevronsDownUp, "Collapse all projects", fg_faint, hover_bg, cx, |this, _, _, cx| {
-                        this.toggle_collapse_all_workspaces();
-                        cx.notify();
-                    }))
-                    .child(icon_button(SharedString::from("sidebar-add-group"), IconName::Plus, "New workspace", fg_faint, hover_bg, cx, |this, _, _, cx| {
-                        this.prompt_new_workspace(cx);
-                    })),
-            );
-
+        let header = div().flex_none().h(px(32.)).px(px(12.)).child(
+            SectionHead::new(*theme, "Projects")
+                .count(self.workspace.state.projects.len())
+                .right(
+                    h_stack(4.)
+                        .child(icon_button(theme, SharedString::from("sidebar-refresh-git"), IconName::RefreshCw, "Refresh git status", cx, |this, cx| {
+                            this.refresh_all_git();
+                            this.status = "Refreshed git status".to_string();
+                            cx.notify();
+                        }))
+                        .child(icon_button(theme, SharedString::from("sidebar-collapse-all"), IconName::ChevronsDownUp, "Collapse all projects", cx, |this, cx| {
+                            this.toggle_collapse_all_workspaces();
+                            cx.notify();
+                        }))
+                        .child(icon_button(theme, SharedString::from("sidebar-add-group"), IconName::Plus, "New workspace", cx, |this, cx| {
+                            this.prompt_new_workspace(cx);
+                        })),
+                ),
+        );
         let gear_active = self.menu_open || self.settings_open;
         let footer = h_stack(0.)
             .flex_none().justify_between().h(px(34.)).px(px(8.))
@@ -205,10 +204,10 @@ impl AppView {
         let drag = WorkspaceDrag { workspace_id: ws.id.clone(), label: format!("Workspace: {}", ws.name) };
         let ws_group = SharedString::from(format!("ws-band-{}", ws.id));
 
-        h_stack(2.)
+        h_stack(4.)
             .id(gpui::ElementId::Name(SharedString::from(format!("workspace-{}", ws.id))))
             .group(ws_group)
-            .mt(px(10.)).h(px(24.)).pl(px(6.)).pr(px(4.)).rounded(px(theme.metrics.radius))
+            .mt(px(8.)).h(px(24.)).pl(px(8.)).pr(px(4.)).rounded(px(theme.metrics.radius))
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .on_drag(drag, |d: &WorkspaceDrag, _, _, cx| cx.new(|_| DragPreviewView { label: SharedString::from(d.label.clone()) }))
             .on_drag_move::<WorkspaceDrag>(cx.listener(move |this, e: &DragMoveEvent<WorkspaceDrag>, _, cx| {
@@ -226,13 +225,12 @@ impl AppView {
                 this.open_workspace_context(&ws_ctx, collapsed, (e.position.x.as_f32(), e.position.y.as_f32()), cx);
             }))
             .child(icon_button(
+                theme,
                 SharedString::from(format!("ws-toggle-{}", ws.id)),
                 if collapsed { IconName::ChevronRight } else { IconName::ChevronDown },
                 if collapsed { "Expand workspace" } else { "Collapse workspace" },
-                theme.fg_faint.to_hsla(),
-                theme.row_active.to_hsla(),
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.toggle_workspace(&ws_toggle, cx);
                 },
@@ -241,7 +239,7 @@ impl AppView {
                 div()
                     .id(gpui::ElementId::Name(SharedString::from(format!("ws-name-{}", ws.id))))
                     .flex_1().min_w_0().cursor_pointer()
-                    .text_size(px(theme.type_scale.small)).font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(theme.type_scale.small)).font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_dim.to_hsla()).text_ellipsis()
                     .child(ws.name.clone())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -250,15 +248,13 @@ impl AppView {
                     })),
             )
             .child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(group.projects.len().to_string()))
-            .child(icon_button_sized(
+            .child(icon_button(
+                theme,
                 SharedString::from(format!("ws-add-{}", ws.id)),
                 IconName::FolderPlus,
                 format!("Add project to {}", ws.name),
-                theme.fg_faint.to_hsla(),
-                theme.row_active.to_hsla(),
-                15.,
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.pick_projects(Some(ws_add.clone()), cx);
                 },
@@ -283,29 +279,28 @@ impl AppView {
         let proj_group = SharedString::from(format!("proj-row-{}", project.id));
         let sessions = registry.sidebar_entries(&project.id);
 
-        let header = h_stack(2.)
+        let header = h_stack(4.)
             .id(gpui::ElementId::Name(SharedString::from(format!("project-header-{}", project.id))))
             .group(proj_group.clone())
-            .h(px(28.)).pl(px(16.)).pr(px(2.)).rounded(px(theme.metrics.radius))
+            .h(px(28.)).pl(px(12.)).pr(px(4.)).rounded(px(theme.metrics.radius))
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 this.open_project_context(&pid_ctx, (e.position.x.as_f32(), e.position.y.as_f32()), cx);
             }))
             .child(icon_button(
+                theme,
                 SharedString::from(format!("project-toggle-{}", project.id)),
                 if project.collapsed { IconName::ChevronRight } else { IconName::ChevronDown },
                 if project.collapsed { "Expand project" } else { "Collapse project" },
-                theme.fg_faint.to_hsla(),
-                theme.row_active.to_hsla(),
                 cx,
-                move |this, _, _, cx| {
+                move |this, cx| {
                     cx.stop_propagation();
                     this.toggle_project(&pid_tog, cx);
                 },
             ))
             .child(
-                h_stack(5.)
+                h_stack(4.)
                     .id(gpui::ElementId::Name(SharedString::from(format!("project-open-{}", project.id))))
                     .flex_1().min_w_0().cursor_pointer()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -328,9 +323,9 @@ impl AppView {
             )
             .when_some(branch, |el, branch| {
                 el.child(
-                    h_stack(3.)
+                    h_stack(4.)
                         .flex_none().max_w(px(78.))
-                        .child(Icon::new(IconName::GitBranch).with_size(px(11.5)).text_color(if dirty { theme.warn.to_hsla() } else { theme.brand_git.to_hsla() }))
+                        .child(Icon::new(IconName::GitBranch).with_size(px(12.)).text_color(theme.fg_faint.to_hsla()))
                         .child(div().min_w_0().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).text_ellipsis().child(branch)),
                 )
             })
@@ -342,26 +337,24 @@ impl AppView {
                 h_stack(1.)
                     .flex_none().opacity(0.0).group_hover(proj_group, |s| s.opacity(1.0))
                     .child(icon_button(
+                        theme,
                         SharedString::from(format!("project-new-{}", project.id)),
                         IconName::Plus,
                         "New terminal in project",
-                        theme.fg_faint.to_hsla(),
-                        theme.row_active.to_hsla(),
                         cx,
-                        move |this, _, _, cx| {
+                        move |this, cx| {
                             cx.stop_propagation();
                             let pos = this.last_pointer;
                             this.open_new_terminal_context(Some(pid_new.clone()), None, pos, cx);
                         },
                     ))
                     .child(icon_button(
+                        theme,
                         SharedString::from(format!("project-menu-{}", project.id)),
                         IconName::Ellipsis,
                         "Project actions",
-                        theme.fg_faint.to_hsla(),
-                        theme.row_active.to_hsla(),
                         cx,
-                        move |this, _, _, cx| {
+                        move |this, cx| {
                             cx.stop_propagation();
                             let pos = this.last_pointer;
                             this.open_project_context(&pid_menu, pos, cx);
@@ -395,35 +388,12 @@ impl AppView {
             .child(div().absolute().left(px(18.)).top(px(-1.)).bottom(px(-1.)).w(px(1.)).bg(theme.rule.to_hsla()))
     }
 
-    pub(super) fn session_glyph_color(
-        &self,
-        command: Option<&str>,
-        theme: &GraphiteTheme,
-        is_chat: bool,
-        active: bool,
-    ) -> Hsla {
-        let cmd = command.unwrap_or("").to_ascii_lowercase();
-        if cmd.contains("claude") {
-            return theme.brand_claude.to_hsla();
-        }
-        if cmd.contains("git") || cmd.contains("bash") {
-            return theme.brand_git.to_hsla();
-        }
-        if !is_chat {
-            let shell = self.settings.shell.as_deref().unwrap_or("").to_ascii_lowercase();
-            if cmd.is_empty()
-                || cmd.contains("pwsh")
-                || cmd.contains("powershell")
-                || shell.contains("pwsh")
-                || shell.contains("powershell")
-            {
-                return theme.brand_powershell.to_hsla();
-            }
-        }
-        if active { theme.accent.to_hsla() } else { theme.fg_dim.to_hsla() }
-    }
     fn render_session_mark(icon: IconName, color: Hsla) -> AnyElement {
         div().flex_none().flex().items_center().justify_center().w(px(14.)).child(Icon::new(icon).with_size(px(12.)).text_color(color)).into_any_element()
+    }
+    pub(super) fn session_agent_kind(&self, entry: &SessionEntry, cx: &mut Context<Self>) -> Option<AgentKind> {
+        let term = self.terminals.get(&entry.id).and_then(|t| t.agent.as_ref()).and_then(|a| a.command.as_deref()).and_then(AgentKind::from_command);
+        term.or_else(|| entry.command.as_deref().and_then(AgentKind::from_command)).or_else(|| self.chat.read(cx).tab_agent(&entry.id))
     }
 
     fn render_project_session_row(&self, entry: &SessionEntry, theme: &GraphiteTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -438,13 +408,9 @@ impl AppView {
             !is_chat && self.terminal_chat_face_active(&entry.id, cx),
         );
         let term = self.terminals.get(&entry.id);
+        let agent_kind = self.session_agent_kind(entry, cx);
         let agent_text = if is_chat {
-            entry.command.as_deref().map(|c| match c {
-                "claude" => "Claude",
-                "codex" => "Codex",
-                "pi" => "Pi",
-                other => other,
-            }.to_string())
+            agent_kind.map(|agent| agent.label().to_string())
         } else {
             term.and_then(|t| t.agent.as_ref()).map(terminal_agent::badge).and_then(|b| b.text).map(str::to_string)
         };
@@ -478,26 +444,24 @@ impl AppView {
             entry.id.clone(), entry.id.clone(), entry.id.clone(), entry.id.clone(), entry.id.clone(),
         );
         let sess_group = SharedString::from(format!("sess-row-{}", entry.id));
-        let glyph_color = self.session_glyph_color(entry.command.as_deref(), theme, is_chat, active);
-
-        let row = h_stack(6.)
+        let (icon_path, icon_color) = agent_kind.map_or_else(|| (if is_chat { IconName::MessageSquare.path() } else { IconName::SquareTerminal.path() }, if active { theme.fg_dim.to_hsla() } else { theme.fg_faint.to_hsla() }), |agent| (agent.icon(), agent.icon_color(theme).to_hsla()));
+        let row = h_stack(4.)
             .id(gpui::ElementId::Name(SharedString::from(format!("session-row-{}", entry.id))))
             .group(sess_group.clone())
-            .relative().h(px(27.)).pl(px(24.)).pr(px(4.)).rounded(px(theme.metrics.radius_lg)).cursor_pointer()
+            .relative().h(px(28.)).pl(px(24.)).pr(px(4.)).rounded(px(theme.metrics.radius_lg)).cursor_pointer()
             .when(active, |el| {
                 el.bg(theme.session_active.to_hsla()).child(
-                    div().absolute().left(px(3.)).top(px(6.)).bottom(px(6.)).w(px(2.5)).rounded_full().bg(theme.accent.to_hsla()),
+                    div().absolute().left(px(4.)).top(px(6.)).bottom(px(6.)).w(px(2.)).rounded(px(1.)).bg(theme.accent.to_hsla()),
                 )
             })
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .tooltip(tooltip_builder(format!("{} — {} — {}", entry.title, entry.cwd, status_text)))
-            .when(is_dead, |el| el.opacity(0.62))
-            .child(colored_icon(if is_chat { IconName::MessageSquare } else { IconName::SquareTerminal }, 13., glyph_color))
+            .child(svg_icon(icon_path, 12., icon_color))
             .child(
                 div()
                     .flex_1().min_w_0().text_size(px(theme.type_scale.base_md))
                     .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(if active { theme.fg.to_hsla() } else { theme.fg_dim.to_hsla() })
+                    .text_color(if active { theme.fg.to_hsla() } else if is_dead { theme.fg_faint.to_hsla() } else { theme.fg_dim.to_hsla() })
                     .text_ellipsis().child(title),
             )
             .when_some(mark, |el, (icon, color)| el.child(Self::render_session_mark(icon, color)))
@@ -509,13 +473,12 @@ impl AppView {
                     .flex_none().opacity(if active { 0.85 } else { 0.0 })
                     .group_hover(sess_group, |s| s.opacity(1.0))
                     .child(icon_button(
+                        theme,
                         SharedString::from(format!("session-close-{sid_close}")),
                         IconName::X,
                         if is_chat { "Close chat" } else { "Close terminal" },
-                        theme.fg_faint.to_hsla(),
-                        theme.row_active.to_hsla(),
                         cx,
-                        move |this, _, _, cx| {
+                        move |this, cx| {
                             cx.stop_propagation();
                             let pos = this.last_pointer;
                             this.close_titlebar_tab(&sid_close, pos, cx);

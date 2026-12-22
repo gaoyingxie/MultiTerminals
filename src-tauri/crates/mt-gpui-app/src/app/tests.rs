@@ -760,3 +760,67 @@ fn titlebar_offers_a_single_plus_that_opens_the_shell_and_agent_picker() {
     assert!(!items[0].group_start);
     assert!(items[4].group_start, "the separator groups shells apart from agents");
 }
+
+#[test]
+fn agent_sessions_use_distinct_brand_icons_in_graphite() {
+    use crate::chat::AgentKind;
+    use gpui_kit::assets::IconName;
+    let claude = AgentKind::Claude.icon();
+    let pi = AgentKind::Pi.icon();
+    let codex = AgentKind::Codex.icon();
+    assert_ne!(claude, pi);
+    assert_ne!(pi, codex);
+    assert_ne!(claude, codex);
+    let shell = IconName::SquareTerminal.path();
+    let chat = IconName::MessageSquare.path();
+    for path in [&claude, &pi, &codex] {
+        assert_ne!(path.as_str(), shell.as_str());
+        assert_ne!(path.as_str(), chat.as_str());
+        assert!(path.ends_with(".svg"));
+    }
+    for (theme, codex_rgb) in [
+        (&mt_gpui_theme::DARK, (0x7a, 0x9d, 0xff)),
+        (&mt_gpui_theme::LIGHT, (0x4f, 0x5b, 0xff)),
+    ] {
+        let rgb = |agent: AgentKind| { let c = agent.icon_color(theme); (c.r, c.g, c.b) };
+        let (claude_rgb, pi_rgb) = (rgb(AgentKind::Claude), rgb(AgentKind::Pi));
+        assert_eq!(claude_rgb, (0xd9, 0x77, 0x57));
+        assert_eq!(rgb(AgentKind::Codex), codex_rgb);
+        assert_eq!(pi_rgb, (0x4d, 0x9a, 0xbf));
+        assert_ne!(claude_rgb, pi_rgb);
+        assert_ne!(pi_rgb, codex_rgb);
+        assert_ne!(claude_rgb, codex_rgb);
+    }
+    let session_rules = include_str!("../chat/session_rules.rs");
+    let sidebar = include_str!("sidebar.rs");
+    let tabs = include_str!("tabs.rs");
+    let render = include_str!("render.rs");
+    let resume = include_str!("../chat/resume.rs");
+    for source in [session_rules, sidebar, tabs, render, resume] {
+        assert!(!source.contains("glyph_color"), "agent color must come from icon_color");
+    }
+    assert!(session_rules.contains("pub fn icon(self) -> gpui::SharedString"));
+    assert!(session_rules.contains("pub fn icon_color(self, theme: &mt_gpui_theme::GraphiteTheme)"));
+    assert!(sidebar.contains("agent.icon_color(theme)"));
+    assert!(sidebar.contains("svg_icon(icon_path, 12., icon_color)"));
+    assert!(sidebar.contains("if active { theme.fg_dim.to_hsla() } else { theme.fg_faint.to_hsla() }"));
+    assert!(tabs.contains("agent.icon_color(theme)"));
+    assert!(tabs.contains("tab_chip_icon(theme, icon_path, selected, agent_kind.map(|agent| agent.icon_color(theme).to_hsla()))"));
+    assert!(tabs.contains("tab_chip_tag"));
+    assert!(render.contains("agent.icon_color(theme)"));
+    assert!(render.contains("tab_chip_icon(theme, icon_path, is_active, agent_kind.map(|agent| agent.icon_color(theme).to_hsla()))"));
+    assert!(render.contains("svg_icon(IconName::SquareTerminal.path(), 12., theme.fg_dim.to_hsla())"));
+    assert!(render.contains("tab_chip_tag"));
+    assert!(resume.contains("Icon::default().path(agent.icon())"));
+    assert!(resume.contains("agent.icon_color(theme)"));
+    let tab_chip = include_str!("../../../mt-gpui-theme/src/tab_chip.rs");
+    assert!(tab_chip.contains("theme.fg_dim.to_hsla()") && tab_chip.contains("theme.fg_faint.to_hsla()"));
+    assert!(tab_chip.contains("agent_tint"));
+    assert_eq!(AgentKind::Claude.label(), "Claude");
+    assert_eq!(AgentKind::Pi.label(), "Pi");
+    assert_eq!(AgentKind::Codex.label(), "Codex");
+    assert!(AgentKind::Claude.title_mentions("Claude Code"));
+    assert!(!AgentKind::Claude.title_mentions("VS build failure"));
+    assert!(AgentKind::Pi.title_mentions("Pi session"));
+    assert!(!AgentKind::Pi.title_mentions("pipeline"));
+}

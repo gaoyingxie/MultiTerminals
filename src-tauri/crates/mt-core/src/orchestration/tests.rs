@@ -27,6 +27,7 @@ pub(super) struct FakeRuntime {
     pub(super) fail_next_spawn: AtomicBool,
     pub(super) parent_states: Mutex<HashMap<String, ParentSessionState>>,
     pub(super) fail_parent_prompt: AtomicBool,
+    pub(super) fail_next_prompt: Mutex<Option<String>>,
 }
 
 impl FakeRuntime {
@@ -42,6 +43,7 @@ impl FakeRuntime {
             fail_next_spawn: AtomicBool::new(false),
             parent_states: Mutex::new(HashMap::new()),
             fail_parent_prompt: AtomicBool::new(false),
+            fail_next_prompt: Mutex::new(None),
         })
     }
 
@@ -57,6 +59,7 @@ impl FakeRuntime {
             fail_next_spawn: AtomicBool::new(false),
             parent_states: Mutex::new(HashMap::new()),
             fail_parent_prompt: AtomicBool::new(false),
+            fail_next_prompt: Mutex::new(None),
         })
     }
 
@@ -96,6 +99,9 @@ impl OrchRuntime for FakeRuntime {
     }
 
     fn send_prompt(&self, tab_id: &str, agent: &str, text: &str) -> Result<(), String> {
+        if tab_id.starts_with("orch-") {
+            if let Some(err) = self.fail_next_prompt.lock_or_recover().take() { return Err(err); }
+        }
         if !tab_id.starts_with("orch-") && self.fail_parent_prompt.swap(false, Ordering::SeqCst) {
             return Err("simulated parent prompt failure".into());
         }
@@ -2044,6 +2050,45 @@ fn worker_stop_reason_and_orch_spawn_alias_with_item_id_roundtrip() {
     assert_eq!(decoded.stop_reason, None);
 
     let _ = rt;
+    svc.shutdown();
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+}
+
+#[test]
+fn non_fatal_send_rejection_keeps_running_worker_alive() {
+    let root = temp_dir("nonfatal-send");
+    let data = temp_dir("nonfatal-send-data");
+    let rt = FakeRuntime::new(root.clone());
+    let svc = OrchestrationService::start(&data, rt.clone()).unwrap();
+    let auth = format!("Bearer {}", svc.token());
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("X-MT-Session-Id", "p-send"),
+    ];
+    let (st, spawned) = raw_http(
+        svc.addr,
+        "POST",
+        "/v1/orch/spawn",
+        &headers,
+        Some(&json!({ "title": "Busy worker", "task": "Work", "agent": "pi" }).to_string()),
+    );
+    assert_eq!(st, 200);
+    let worker_id = spawned["worker"]["id"].as_str().unwrap().to_string();
+    *rt.fail_next_prompt.lock_or_recover() = Some(
+        "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into(),
+    );
+    let (st, _) = raw_http(
+        svc.addr,
+        "POST",
+        "/v1/send",
+        &headers,
+        Some(&json!({ "workerId": worker_id, "message": "follow up" }).to_string()),
+    );
+    assert_eq!(st, 500);
+    let worker = svc.list_workers("p-send").into_iter().find(|w| w.id == worker_id).unwrap();
+    assert_eq!(worker.status, WorkerStatus::Running);
+    assert_eq!(worker.stop_reason, None);
     svc.shutdown();
     let _ = fs::remove_dir_all(root);
     let _ = fs::remove_dir_all(data);

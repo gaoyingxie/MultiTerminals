@@ -103,7 +103,7 @@ impl ChatSessionState {
                 if str_at(record, "/message/role") == "assistant" {
                     self.begin_reasoning_message();
                     self.note_busy(true);
-                    self.speed_clock_open();
+                    self.speed_clock_open(); self.streamed_text.clear();
                     self.settle_pending_send(SendEvidenceKind::Taken, "");
                 }
                 return Vec::new();
@@ -143,7 +143,7 @@ impl ChatSessionState {
                         self.task_dock = Default::default();
                         self.title_auto = None;
                         self.claude_title_requested = false;
-                        self.usage = None;
+                        self.usage = None; self.pending_tps = None;
                         self.hint_bar = None;
                     }
                     _ => self.apply_claude_system(record),
@@ -195,7 +195,7 @@ impl ChatSessionState {
                         AgentKind::Codex => {
                             self.push_assistant_delta_with_id(record.pointer("/params/itemId").and_then(Value::as_str), &delta);
                         }
-                        AgentKind::Pi => self.push_assistant_delta(&delta),
+                        AgentKind::Pi => { self.streamed_text.push_str(&delta); self.push_assistant_delta(&delta); }
                     }
                 }
                 NormalizedTurnEvent::ThinkingDelta(delta) => {
@@ -204,6 +204,7 @@ impl ChatSessionState {
                         let block = record.pointer("/params/summaryIndex").and_then(Value::as_u64).unwrap_or(0);
                         self.push_codex_reasoning_delta(str_at(record, "/params/itemId"), block, &delta);
                     } else {
+                        if self.agent == AgentKind::Pi { self.streamed_text.push_str(&delta); }
                         self.push_reasoning_delta(&delta);
                     }
                 }
@@ -285,6 +286,11 @@ impl ChatSessionState {
                         if !text.is_empty() && self.trailing_assistant_empty() {
                             self.push_assistant_delta(text);
                         }
+                    }
+                    if matches!(str_at(record, "/assistantMessageEvent/type"), "text_delta" | "thinking_delta") {
+                        let output = record.pointer("/message/usage").and_then(|u| u.get("output").or_else(|| u.get("outputTokens")).or_else(|| u.get("output_tokens"))).and_then(Value::as_f64).filter(|v| *v > 0.0)
+                            .unwrap_or(self.streamed_text.len() as f64 / 4.0);
+                        self.speed_apply_live(output);
                     }
                     return Vec::new();
                 }
@@ -1042,7 +1048,7 @@ impl ChatSessionState {
         if total > 0.0 {
             if let Some(mut parsed) = prompt_usage(&normalized, window) {
                 parsed.estimated = Some(false);
-                self.usage = Some(parsed);
+                self.set_usage(parsed);
             }
             let reasoning = last.get("reasoningOutputTokens").or_else(|| last.get("reasoning_output_tokens")).and_then(Value::as_f64).unwrap_or(0.0);
             self.speed_apply_live((output - reasoning).max(0.0));

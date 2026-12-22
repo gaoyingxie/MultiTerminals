@@ -510,7 +510,7 @@ fn render_worker_detail_body(
         .child(meta)
         .child(
             v_stack(3.)
-                .child(SectionHead::new(*theme, "TASK"))
+                .child(SectionHead::new(*theme, "Task"))
                 .child(text_line(worker.task.clone(), theme.fg_dim.to_hsla(), theme.type_scale.base_sm)),
         );
 
@@ -519,7 +519,7 @@ fn render_worker_detail_body(
             v_stack(3.)
                 .p(px(8.)).rounded(px(theme.metrics.radius))
                 .border_1().border_color(theme.warn.with_alpha(0.45).to_hsla()).bg(theme.warn.with_alpha(0.10).to_hsla())
-                .child(SectionHead::new(*theme, "QUESTION FOR COORDINATOR"))
+                .child(SectionHead::new(*theme, "Question for coordinator"))
                 .child(text_line(q.question.clone(), theme.fg.to_hsla(), theme.type_scale.base_sm))
                 .children(q.options.iter().map(|o| text_line(format!("• {o}"), theme.fg_dim.to_hsla(), theme.type_scale.small))),
         );
@@ -527,7 +527,7 @@ fn render_worker_detail_body(
 
     sections = sections.child(
         v_stack(3.)
-            .child(SectionHead::new(*theme, "SUMMARY"))
+            .child(SectionHead::new(*theme, "Summary"))
             .child(match card.detail_text.as_ref() {
                 Some(text) => text_line(
                     text.clone(),
@@ -541,7 +541,7 @@ fn render_worker_detail_body(
     if !worker.artifacts.is_empty() {
         sections = sections.child(
             v_stack(2.)
-                .child(SectionHead::new(*theme, "ARTIFACTS"))
+                .child(SectionHead::new(*theme, "Artifacts"))
                 .children(worker.artifacts.iter().map(|a| text_line(a.clone(), theme.fg_dim.to_hsla(), theme.type_scale.small))),
         );
     }
@@ -549,7 +549,7 @@ fn render_worker_detail_body(
     if let Some(wt) = &worker.worktree {
         sections = sections.child(
             v_stack(4.)
-                .child(SectionHead::new(*theme, "WORKTREE"))
+                .child(SectionHead::new(*theme, "Worktree"))
                 .child(text_line(
                     format!("Branch: {} · Base: {} · Merged: {} · Cleaned: {}", wt.branch, wt.base_branch.as_deref().unwrap_or("—"), wt.merged, wt.cleaned),
                     theme.fg_dim.to_hsla(),

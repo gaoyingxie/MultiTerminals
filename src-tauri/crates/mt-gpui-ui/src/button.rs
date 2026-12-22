@@ -8,10 +8,9 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 use mt_gpui_theme::gpui_compat::{tooltip_builder, Icon};
-use mt_gpui_theme::GraphiteTheme;
+use mt_gpui_theme::{Color, GraphiteTheme};
 
 use crate::badge::{tone_palette, Tone};
-use crate::card::CONTROL_RADIUS;
 
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -58,14 +57,23 @@ pub struct ButtonPalette {
 pub fn button_palette(theme: &GraphiteTheme, kind: ButtonKind) -> ButtonPalette {
     let clear = gpui::transparent_black();
     match kind {
-        ButtonKind::Primary => ButtonPalette {
-            bg: theme.accent_wash_strong.to_hsla(),
-            border: theme.accent_ring.to_hsla(),
-            fg: theme.accent.to_hsla(),
-            hover_bg: theme.accent.to_hsla().opacity(0.2),
-            hover_border: theme.accent_ring_strong.to_hsla(),
-            hover_fg: theme.accent.to_hsla(),
-        },
+        // The primary action is an off-white from the ramp with dark text on
+        // dark, and its inverse on light; the accent stays for selection.
+        ButtonKind::Primary => {
+            let (bg, hover_bg, fg) = if theme.scheme.is_dark() {
+                (Color::hex(0xe4e6ec), Color::hex(0xf4f5f8), Color::hex(0x101114))
+            } else {
+                (Color::hex(0x1e2026), Color::hex(0x2f323a), Color::hex(0xffffff))
+            };
+            ButtonPalette {
+                bg: bg.to_hsla(),
+                border: clear,
+                fg: fg.to_hsla(),
+                hover_bg: hover_bg.to_hsla(),
+                hover_border: clear,
+                hover_fg: fg.to_hsla(),
+            }
+        }
         ButtonKind::Secondary => ButtonPalette {
             bg: theme.row_hover.to_hsla(),
             border: theme.rule_strong.to_hsla(),
@@ -84,10 +92,10 @@ pub fn button_palette(theme: &GraphiteTheme, kind: ButtonKind) -> ButtonPalette 
         },
         ButtonKind::Danger => ButtonPalette {
             bg: theme.danger_wash.to_hsla(),
-            border: theme.danger_ring.to_hsla(),
+            border: theme.danger.to_hsla().opacity(0.16),
             fg: theme.danger.to_hsla(),
             hover_bg: theme.danger.to_hsla().opacity(0.18),
-            hover_border: theme.danger.to_hsla().opacity(0.55),
+            hover_border: theme.danger.to_hsla().opacity(0.3),
             hover_fg: theme.danger.to_hsla(),
         },
     }
@@ -122,8 +130,8 @@ fn wire_interactive(
     el
 }
 
-/// Lightweight Graphite button: Secondary by default, translucent wash for
-/// Primary/Danger, transparent for Ghost.
+/// Lightweight Graphite button: Secondary by default, one solid off-white fill
+/// for Primary, a tinted wash for Danger, transparent for Ghost.
 #[derive(IntoElement)]
 pub struct Button {
     theme: GraphiteTheme,
@@ -183,7 +191,7 @@ impl RenderOnce for Button {
             .id(self.id)
             .flex_none().flex().flex_row().items_center().justify_center()
             .gap(px(gap)).h(px(height)).px(px(pad_x))
-            .rounded(px(CONTROL_RADIUS))
+            .rounded(px(self.theme.metrics.radius))
             .border_1().border_color(p.border).bg(p.bg)
             .text_size(px(font_size)).font_weight(FontWeight::MEDIUM)
             .text_color(p.fg).whitespace_nowrap();
@@ -331,7 +339,7 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .size(px(self.size))
-            .rounded(px(self.theme.metrics.radius_lg))
+            .rounded(px(self.theme.metrics.radius))
             .border_1()
             .border_color(p.border)
             .bg(p.bg)
@@ -347,12 +355,20 @@ mod tests {
     use mt_gpui_theme::gpui_compat::{icon, KitIconName};
 
     #[test]
-    fn button_palettes_stay_distinct_and_translucent_in_both_themes() {
+    fn button_palettes_stay_distinct_in_both_themes() {
         for theme in [GraphiteTheme::dark(), GraphiteTheme::light()] {
             let primary = button_palette(&theme, ButtonKind::Primary);
-            assert!(primary.bg.a > 0.0 && primary.bg.a < 0.25);
-            assert_eq!(primary.fg, theme.accent.to_hsla());
-
+            // Primary is the one solid, high-contrast fill: an off-white from
+            // the ramp with dark text on dark, and its inverse on light.
+            let (bg, fg) = if theme.scheme.is_dark() {
+                (Color::hex(0xe4e6ec), Color::hex(0x101114))
+            } else {
+                (Color::hex(0x1e2026), Color::hex(0xffffff))
+            };
+            assert_eq!(primary.bg, bg.to_hsla());
+            assert_eq!(primary.fg, fg.to_hsla());
+            assert_eq!(primary.border.a, 0.0);
+            assert!(fg.contrast_ratio(bg) >= 4.5);
             let ghost = button_palette(&theme, ButtonKind::Ghost);
             assert_eq!(ghost.bg.a, 0.0);
             assert_eq!(ghost.border.a, 0.0);
@@ -361,6 +377,7 @@ mod tests {
             let danger = button_palette(&theme, ButtonKind::Danger);
             assert_eq!(danger.fg, theme.danger.to_hsla());
             assert!(danger.bg.a > 0.0 && danger.bg.a < 0.25);
+            assert!(danger.border.a > 0.0 && danger.border.a <= 0.16);
 
             let secondary = button_palette(&theme, ButtonKind::Secondary);
             assert_eq!(secondary.fg, theme.fg.to_hsla());

@@ -1491,3 +1491,171 @@ fn pi_thinking_delta_advances_speed_clock() {
         "thinking_delta must advance the Pi speed clock"
     );
 }
+
+#[test]
+fn pi_session_stats_refresh_preserves_tps_and_reaches_view() {
+    let mut s = pi_session();
+    s.apply_record(&json!({
+        "type": "message_start",
+        "message": { "role": "assistant", "content": [] }
+    }));
+    s.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "hello" }
+    }));
+    s.apply_record(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "hello" }],
+            "usage": { "input": 10, "output": 40, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 50 },
+            "durationMs": 2000
+        }
+    }));
+    let tps = s.usage.as_ref().and_then(|u| u.tps).expect("pi tps");
+    assert!((tps - 20.0).abs() < 0.01, "expected 20 tps, got {tps}");
+    s.apply_record(&json!({
+        "type": "response",
+        "command": "get_session_stats",
+        "success": true,
+        "data": {
+            "tokens": { "input": 100, "output": 40, "cacheRead": 0, "cacheWrite": 0 },
+            "contextUsage": { "tokens": 140, "contextWindow": 200000, "percent": 0 }
+        }
+    }));
+    let kept = s.usage.as_ref().and_then(|u| u.tps).expect("tps kept after stats refresh");
+    assert!((kept - 20.0).abs() < 0.01);
+    assert_eq!(s.tps(), Some(kept));
+    let mut view = ChatState::new();
+    view.set_tps(s.tps());
+    assert_eq!(view.tps(), Some(kept));
+}
+
+fn seed_tps(s: &mut ChatSessionState) {
+    s.observe_usage(&json!({
+        "input": 10, "output": 10, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 20
+    }));
+    s.speed_started_ms = Some(1_000);
+    s.speed_first_ms = Some(1_000);
+    s.speed_last_ms = Some(2_000);
+    s.speed_apply(20.0, None);
+}
+
+#[test]
+fn usage_refreshes_preserve_tps_across_agents() {
+    let mut pi = pi_session();
+    seed_tps(&mut pi);
+    pi.observe_usage(&json!({
+        "input": 20, "output": 10, "cacheRead": 0, "cacheWrite": 4, "totalTokens": 34
+    }));
+    assert!((pi.tps().expect("pi tps") - 20.0).abs() < 0.01);
+
+    let mut claude = ChatSessionState::new("claude-tps", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    seed_tps(&mut claude);
+    claude.apply_record(&json!({
+        "type": "assistant",
+        "message": { "usage": { "input_tokens": 10, "output_tokens": 0 } }
+    }));
+    assert!((claude.tps().expect("claude tps") - 20.0).abs() < 0.01);
+
+    let mut codex = ChatSessionState::new("codex-tps", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    seed_tps(&mut codex);
+    codex.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": { "tokenUsage": { "last": {
+            "inputTokens": 10, "outputTokens": 0, "cachedInputTokens": 0, "totalTokens": 10
+        } } }
+    }));
+    assert!((codex.tps().expect("codex tps") - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn tps_survives_uninitialized_usage_and_later_refresh() {
+    let mut s = pi_session();
+    assert!(s.tps().is_none());
+    s.speed_started_ms = Some(1_000);
+    s.speed_first_ms = Some(1_000);
+    s.speed_last_ms = Some(2_000);
+    let tps = s.speed_apply(30.0, None).expect("tps without usage");
+    assert!((tps - 30.0).abs() < 0.01);
+    assert!(s.usage.is_none());
+    assert_eq!(s.tps(), Some(tps));
+
+    s.observe_usage(&json!({
+        "input": 10, "output": 30, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 40
+    }));
+    assert_eq!(s.usage.as_ref().and_then(|u| u.tps), Some(tps));
+
+    s.apply_record(&json!({
+        "type": "response",
+        "command": "get_session_stats",
+        "success": true,
+        "data": {
+            "tokens": { "input": 10, "output": 30, "cacheRead": 0, "cacheWrite": 0 },
+            "contextUsage": { "tokens": 40, "contextWindow": 200000, "percent": 0 }
+        }
+    }));
+    assert_eq!(s.usage.as_ref().and_then(|u| u.tps), Some(tps));
+}
+
+#[test]
+fn pi_streaming_update_reports_live_tps_before_usage() {
+    let mut s = pi_session();
+    s.apply_record(&json!({
+        "type": "message_start",
+        "message": { "role": "assistant", "content": [] }
+    }));
+    let now = ChatSessionState::now_ms_u64();
+    s.speed_started_ms = Some(now.saturating_sub(1_000));
+    s.speed_first_ms = Some(now.saturating_sub(1_000));
+    s.speed_last_ms = Some(now.saturating_sub(1_000));
+    s.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "x".repeat(400) }
+    }));
+    let live = s.tps().expect("live pi tps");
+    assert!(live.is_finite() && live > 0.0, "expected live tps, got {live}");
+    assert!(s.usage.is_none());
+    s.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "y".repeat(400) }
+    }));
+    assert!(s.tps().is_some_and(|v| v.is_finite() && v > 0.0));
+}
+
+#[test]
+fn clearing_or_switching_sessions_clears_tps() {
+    let mut pi = pi_session();
+    seed_tps(&mut pi);
+    assert!(pi.tps().is_some());
+    pi.apply_record(&json!({
+        "type": "response", "command": "new_session", "success": true, "data": {}
+    }));
+    assert!(pi.usage.is_none() && pi.tps().is_none());
+
+    seed_tps(&mut pi);
+    assert!(pi.tps().is_some());
+    assert!(pi.run_own_command("/clear", true).is_some());
+    assert!(pi.usage.is_none() && pi.tps().is_none());
+
+    seed_tps(&mut pi);
+    assert!(pi.tps().is_some());
+    pi.apply_resume_target("pi-session-2", Some("C:/sessions/2.jsonl"));
+    assert!(pi.usage.is_none() && pi.tps().is_none());
+
+    let mut claude = ChatSessionState::new("claude-reset", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    seed_tps(&mut claude);
+    assert!(claude.tps().is_some());
+    claude.apply_record(&json!({ "type": "system", "subtype": "conversation_reset" }));
+    assert!(claude.usage.is_none() && claude.tps().is_none());
+
+    let mut codex = ChatSessionState::new("codex-resume", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    seed_tps(&mut codex);
+    assert!(codex.tps().is_some());
+    codex.resume_codex_thread("thread-2");
+    assert!(codex.usage.is_none() && codex.tps().is_none());
+}

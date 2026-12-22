@@ -5,11 +5,15 @@ use gpui::{
     div, px, relative, AnyElement, CursorStyle, Div, ElementId, FontWeight, Hsla, SharedString,
     Stateful,
 };
-use mt_gpui_theme::gpui_compat::{colored_icon, ComponentIconName as IconName, Icon, Sizable};
+use mt_gpui_theme::gpui_compat::{colored_icon, ComponentIconName as IconName};
 use mt_gpui_theme::{Color, GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
     h_stack, v_stack, Button, Callout, EllipsisLine, IconButton, PillBadge, StatusDot, Tone,
 };
+/// Sized icon from the shared GPUI compat buffer, re-exported so every Workflows
+/// surface builds icons through one constructor.
+pub(crate) use mt_gpui_theme::gpui_compat::icon as icon_px;
+
 use mt_plugin_workflows::types::{
     WorkflowReviewVerdict, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
 };
@@ -44,9 +48,8 @@ pub fn compute_responsive_layout(
 }
 
 pub(crate) fn wash(color: Color, alpha: f32) -> Hsla { color.with_alpha(alpha).to_hsla() }
-pub(crate) fn icon_px(name: IconName, size: f32) -> Icon { Icon::new(name).with_size(px(size)) }
 pub(crate) fn btn(theme: GraphiteTheme, id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button { Button::new(theme, id, label).sm() }
-pub(crate) fn icon_btn(theme: GraphiteTheme, id: impl Into<ElementId>, icon: IconName) -> IconButton { IconButton::new(theme, id, icon_px(icon, 13.)).size(24.) }
+pub(crate) fn icon_btn(theme: GraphiteTheme, id: impl Into<ElementId>, icon: IconName, tooltip: impl Into<SharedString>) -> IconButton { IconButton::new(theme, id, icon_px(icon, 14.)).size(24.).tooltip(tooltip) }
 pub(crate) fn steps_label(steps: usize) -> String { if steps == 1 { "1 step".into() } else { format!("{steps} steps") } }
 
 pub(crate) fn tone_color(theme: &GraphiteTheme, tone: Tone) -> Color {

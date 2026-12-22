@@ -24,13 +24,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, px, size, AnyElement, Bounds, ClickEvent, Context, Entity, ExternalPaths, Hsla,
-    Focusable, IntoElement, Render, SharedString, Subscription, Window, WindowBounds,
+    div, point, px, size, Bounds, ClickEvent, Context, ElementId, Entity,
+    ExternalPaths, Focusable, IntoElement, Render, SharedString, Subscription, Window,
+    WindowBounds,
 };
-use mt_gpui_ui::{h_stack, Button};
+use mt_gpui_ui::{h_stack, Button, IconButton};
 use mt_gpui_theme::gpui_compat::{
-    colored_icon, new_input_state, open_root_window, run_app, titlebar_window_options,
-    tooltip_builder, InputEvent, InputState, KitIconName as IconName, TitlebarWindowSpec,
+    colored_icon, new_input_state, open_root_window, run_app, titlebar_window_options, InputEvent,
+    InputState, KitIconName as IconName, TitlebarWindowSpec,
 };
 use mt_core::pty_client::{PtyClient, PtyEvent};
 use mt_core::types::TranscriptRef;
@@ -41,7 +42,7 @@ use mt_gpui_terminal::{
     AgentStatusSnapshot, LinkOpenEditor,
     TerminalView,
 };
-use mt_gpui_theme::apply_theme;
+use mt_gpui_theme::{apply_theme, GraphiteTheme};
 use mt_gpui_visual::{VisualPreviewRequest, VisualTheme};
 use mt_gpui_chat::model::continuation::{
     ContinuationMode, ContinuationSource,
@@ -748,45 +749,25 @@ impl Render for DragPreviewView {
 /// the drop has a precise before/after index).
 type PendingDrop = Option<(String, String, isize)>;
 
+/// Quiet 24px icon-only action button: the shared [`IconButton`] primitive with
+/// the view's click handler and tooltip wired in.
 fn icon_button(
-    id: SharedString,
+    theme: &GraphiteTheme,
+    id: impl Into<ElementId>,
     icon: IconName,
     tooltip: impl Into<SharedString>,
-    color: Hsla,
-    hover_bg: Hsla,
     cx: &mut Context<AppView>,
-    handler: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
-) -> AnyElement {
-    icon_button_sized(id, icon, tooltip, color, hover_bg, 14., cx, handler)
-}
-
-fn icon_button_sized(
-    id: SharedString,
-    icon: IconName,
-    tooltip: impl Into<SharedString>,
-    color: Hsla,
-    hover_bg: Hsla,
-    icon_size: f32,
-    cx: &mut Context<AppView>,
-    handler: impl Fn(&mut AppView, &ClickEvent, &mut Window, &mut Context<AppView>) + 'static,
-) -> AnyElement {
-    let tooltip = tooltip_builder(tooltip);
-    div()
-        .id(id)
-        .flex_none()
-        .size(px(24.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover_bg))
+    handler: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+) -> IconButton {
+    let view = cx.entity().downgrade();
+    IconButton::new(*theme, id, colored_icon(icon, 14., theme.fg_dim.to_hsla()))
+        .size(24.)
         .tooltip(tooltip)
-        .child(colored_icon(icon, icon_size, color))
-        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-            handler(this, event, window, cx)
-        }))
-        .into_any_element()
+        .on_click(move |_: &ClickEvent, _, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| handler(this, cx));
+            }
+        })
 }
 
 /// The window's root view.

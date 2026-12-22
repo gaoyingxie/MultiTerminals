@@ -134,7 +134,7 @@ impl RenderOnce for ModalShell {
             .max_w(px(self.width))
             .flex()
             .flex_col()
-            .rounded(px(8.))
+            .rounded(px(self.theme.metrics.radius_lg))
             .bg(self.theme.surface.to_hsla())
             .border_1()
             .border_color(self.theme.rule_strong.to_hsla())
@@ -154,7 +154,7 @@ impl RenderOnce for ModalShell {
                     .min_h_0()
                     .min_w_0()
                     .px(px(16.))
-                    .py(px(14.))
+                    .py(px(16.))
                     .child(body),
             );
         }
@@ -165,7 +165,7 @@ impl RenderOnce for ModalShell {
                     .flex_none()
                     .justify_end()
                     .px(px(16.))
-                    .py(px(11.))
+                    .py(px(12.))
                     .children(self.footer_actions),
             );
         }
@@ -252,7 +252,7 @@ impl RenderOnce for PopoverShell {
             .w(px(self.width))
             .flex()
             .flex_col()
-            .rounded(px(7.))
+            .rounded(px(self.theme.metrics.radius_lg))
             .bg(self.theme.surface.to_hsla())
             .border_1()
             .border_color(self.theme.rule_strong.to_hsla())
@@ -264,7 +264,7 @@ impl RenderOnce for PopoverShell {
             let mut head = h_stack(8.)
                 .flex_none()
                 .justify_between()
-                .px(px(11.))
+                .px(px(12.))
                 .py(px(8.));
             if let Some(title) = self.title {
                 head = head.child(
@@ -299,7 +299,7 @@ impl RenderOnce for PopoverShell {
         if let Some(footer) = self.footer {
             root = root
                 .child(Hairline::new(self.theme))
-                .child(div().flex_none().px(px(10.)).py(px(7.)).child(footer));
+                .child(div().flex_none().px(px(12.)).py(px(8.)).child(footer));
         }
 
         root

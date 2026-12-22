@@ -1,5 +1,5 @@
 use super::catalog::{parse_codex_models_record, parse_models_record};
-use super::observer::{observe_record, RecordObservation};
+use super::observer::{apply_observation_to_status, observe_record, RecordObservation};
 use super::single_turn::{
     activity_line, clip_head, codex_activity, note_activity, single_turn_cli_session_id,
     single_turn_spec, MAX_ACTIVITY_LINES, MAX_ACTIVITY_LINE_CHARS,
@@ -7,7 +7,7 @@ use super::single_turn::{
 use super::spawn::apply_pi_cache_env;
 use super::spec::codex_policy;
 use super::threads::{
-    emit_worker_usage_for_single_turn, parse_record, track_codex_record,
+    emit_worker_usage_for_single_turn, note_codex_request, parse_record, track_codex_record,
     track_codex_record_for_surface, CodexRecord,
 };
 use super::wire::{claude_capability_env, codex_thread_request, codex_turn_request};
@@ -1225,4 +1225,67 @@ fn single_turn_usage_extraction_covers_pi_and_codex_with_cache() {
         }
         other => panic!("unexpected event for Codex: {other:?}"),
     }
+}
+
+#[test]
+fn pi_prompt_payload_requests_follow_up_streaming_behavior() {
+    let pi = super::wire::prompt_payload(Agent::Pi, "orch", "follow up", &[]);
+    assert_eq!(pi["type"], "prompt");
+    assert_eq!(pi["message"], "follow up");
+    assert_eq!(pi["streamingBehavior"], "followUp");
+    let claude = super::wire::prompt_payload(Agent::Claude, "orch", "hi", &[]);
+    assert!(claude.get("streamingBehavior").is_none());
+}
+
+#[test]
+fn busy_pi_prompt_rejection_keeps_active_worker_turn_running() {
+    let mut status = Status::default();
+    apply_observation_to_status(
+        &mut status,
+        observe_record(Agent::Pi, &serde_json::json!({ "type": "agent_start" })),
+    );
+    apply_observation_to_status(
+        &mut status,
+        observe_record(
+            Agent::Pi,
+            &serde_json::json!({
+                "type": "message_end",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Still running." }] }
+            }),
+        ),
+    );
+    let rejected = observe_record(
+        Agent::Pi,
+        &serde_json::json!({
+            "type": "response",
+            "command": "prompt",
+            "success": false,
+            "error": "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+        }),
+    );
+    assert_eq!(rejected, RecordObservation::None);
+    assert_eq!(apply_observation_to_status(&mut status, rejected), None);
+    assert!(status.working);
+    assert!(status.turn_active);
+    assert_eq!(status.last_assistant_text, "Still running.");
+    assert!(status.last_turn_error.is_none());
+}
+
+#[test]
+fn active_codex_turn_refusal_does_not_end_the_running_turn() {
+    let mut status = Status::default();
+    apply_observation_to_status(
+        &mut status,
+        observe_record(
+            Agent::Codex,
+            &serde_json::json!({ "method": "turn/started", "params": { "threadId": "th-1" } }),
+        ),
+    );
+    assert!(status.working && status.turn_active);
+    note_codex_request(&mut status, &serde_json::json!({ "id": 11, "method": "turn/start", "params": { "threadId": "th-1" } }));
+    assert_eq!(
+        track_codex_record(&mut status, &serde_json::json!({ "id": 11, "error": { "message": "turn already active" } })),
+        CodexRecord::Ours
+    );
+    assert!(status.working && status.turn_active, "active turn stays alive after a refused follow-up turn/start");
 }

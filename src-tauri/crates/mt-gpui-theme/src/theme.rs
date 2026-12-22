@@ -178,18 +178,17 @@ const DARK_SHADOW: [ShadowLayer; 1] =
     [ShadowLayer::drop(0.0, 10.0, 26.0, Color::rgba(0, 0, 0, 0.45))];
 const DARK_SHADOW_SM: [ShadowLayer; 1] =
     [ShadowLayer::drop(0.0, 6.0, 18.0, Color::rgba(0, 0, 0, 0.45))];
-const DARK_TAB_ACTIVE_SHADOW: [ShadowLayer; 1] =
-    [ShadowLayer::drop(0.0, 1.0, 3.0, Color::rgba(0, 0, 0, 0.35))];
+/// Dark tabs earn depth from the `tab_active` surface step and its hairline
+/// ring, never from a shadow.
+const NO_SHADOW: Shadow = Shadow { layers: &[] };
 const DARK_COMPOSE_SHADOW: [ShadowLayer; 3] = [
     ShadowLayer::drop(0.0, 1.0, 2.0, Color::rgba(0, 0, 0, 0.2)),
     ShadowLayer::drop(0.0, 4.0, 14.0, Color::rgba(0, 0, 0, 0.16)),
     ShadowLayer::inset(1.0, 0.0, Color::rgba(255, 255, 255, 0.04)),
 ];
-const DARK_COMPOSE_SHADOW_FOCUS: [ShadowLayer; 4] = [
+const DARK_COMPOSE_SHADOW_FOCUS: [ShadowLayer; 2] = [
     ShadowLayer::drop(0.0, 1.0, 3.0, Color::rgba(0, 0, 0, 0.24)),
     ShadowLayer::drop(0.0, 6.0, 18.0, Color::rgba(0, 0, 0, 0.2)),
-    ShadowLayer::ring(3.0, Color::rgba(134, 169, 237, 0.08)),
-    ShadowLayer::inset(1.0, 0.0, Color::rgba(255, 255, 255, 0.04)),
 ];
 
 // Light shadows are pulled well down rather than flipped: the same 45% black
@@ -265,9 +264,11 @@ pub struct GraphiteTheme {
     pub danger_wash: Color,
     pub danger_ring: Color,
 
-    // ---- brand marks (same in both themes) --------------------------------
+    // ---- brand marks (Claude/Pi/Git/PowerShell shared; Codex per-scheme) ----
     pub brand_claude: Color,
+    pub brand_codex: Color,
     pub brand_git: Color,
+    pub brand_pi: Color,
     pub brand_powershell: Color,
 
     // ---- terminal ---------------------------------------------------------
@@ -287,15 +288,15 @@ impl GraphiteTheme {
             row_hover: Color::rgba(255, 255, 255, 0.038),
             row_active: Color::rgba(255, 255, 255, 0.068),
             tab_active: Color::hex(0x22242b),
-            tab_active_ring: Color::rgba(255, 255, 255, 0.12),
-            tab_active_shadow: layers(&DARK_TAB_ACTIVE_SHADOW),
-            session_active: Color::hex(0x292e39),
+            tab_active_ring: Color::rgba(255, 255, 255, 0.1),
+            tab_active_shadow: NO_SHADOW,
+            session_active: Color::hex(0x22242b),
             row_solid: Color::rgba(255, 255, 255, 0.1),
             thumb: Color::rgba(255, 255, 255, 0.09),
             thumb_hover: Color::rgba(255, 255, 255, 0.16),
             rule: Color::rgba(255, 255, 255, 0.1),
-            rule_strong: Color::rgba(255, 255, 255, 0.11),
-            divider: Color::rgba(255, 255, 255, 0.16),
+            rule_strong: Color::rgba(255, 255, 255, 0.1),
+            divider: Color::rgba(255, 255, 255, 0.12),
             shadow: layers(&DARK_SHADOW),
             shadow_sm: layers(&DARK_SHADOW_SM),
             compose_shadow: layers(&DARK_COMPOSE_SHADOW),
@@ -317,7 +318,9 @@ impl GraphiteTheme {
             danger_wash: Color::rgba(224, 108, 108, 0.12),
             danger_ring: Color::rgba(224, 108, 108, 0.4),
             brand_claude: Color::hex(0xd97757),
+            brand_codex: Color::hex(0x7a9dff),
             brand_git: Color::hex(0xf05032),
+            brand_pi: Color::hex(0x4d9abf),
             brand_powershell: Color::hex(0x5391fe),
             term_fg: Color::hex(0xd4d4d8),
             type_scale: TYPE_SCALE,
@@ -364,7 +367,9 @@ impl GraphiteTheme {
             danger_wash: Color::rgba(192, 57, 47, 0.1),
             danger_ring: Color::rgba(192, 57, 47, 0.4),
             brand_claude: Color::hex(0xd97757),
+            brand_codex: Color::hex(0x4f5bff),
             brand_git: Color::hex(0xf05032),
+            brand_pi: Color::hex(0x4d9abf),
             brand_powershell: Color::hex(0x5391fe),
             term_fg: Color::hex(0x2e2e33),
             type_scale: TYPE_SCALE,
@@ -414,7 +419,9 @@ mod tests {
         assert_color(t.done, 0xe0, 0xa6, 0x3c, 1.0);
         assert_color(t.term_fg, 0xd4, 0xd4, 0xd8, 1.0);
         assert_color(t.brand_claude, 0xd9, 0x77, 0x57, 1.0);
+        assert_color(t.brand_codex, 0x7a, 0x9d, 0xff, 1.0);
         assert_color(t.brand_git, 0xf0, 0x50, 0x32, 1.0);
+        assert_color(t.brand_pi, 0x4d, 0x9a, 0xbf, 1.0);
         assert_color(t.brand_powershell, 0x53, 0x91, 0xfe, 1.0);
     }
 
@@ -424,14 +431,14 @@ mod tests {
         assert_color(t.row_hover, 255, 255, 255, 0.038);
         assert_color(t.row_active, 255, 255, 255, 0.068);
         assert_color(t.tab_active, 0x22, 0x24, 0x2b, 1.0);
-        assert_color(t.tab_active_ring, 255, 255, 255, 0.12);
-        assert_color(t.session_active, 0x29, 0x2e, 0x39, 1.0);
+        assert_color(t.tab_active_ring, 255, 255, 255, 0.1);
+        assert_color(t.session_active, 0x22, 0x24, 0x2b, 1.0);
         assert_color(t.row_solid, 255, 255, 255, 0.1);
         assert_color(t.thumb, 255, 255, 255, 0.09);
         assert_color(t.thumb_hover, 255, 255, 255, 0.16);
         assert_color(t.rule, 255, 255, 255, 0.1);
-        assert_color(t.rule_strong, 255, 255, 255, 0.11);
-        assert_color(t.divider, 255, 255, 255, 0.16);
+        assert_color(t.rule_strong, 255, 255, 255, 0.1);
+        assert_color(t.divider, 255, 255, 255, 0.12);
         assert_color(t.scrim, 0, 0, 0, 0.38);
         assert_color(t.accent_wash, 134, 169, 237, 0.08);
         assert_color(t.accent_wash_weak, 134, 169, 237, 0.06);
@@ -493,25 +500,18 @@ mod tests {
         assert_color(light.shadow.layers[0].color, 0, 0, 0, 0.13);
         assert_eq!(dark.shadow_sm.layers[0].blur, 18.0);
         assert_eq!(light.shadow_sm.layers[0].blur, 18.0);
-        // Focus shadows carry a 3px accent wash ring (the last of the three
-        // focus layers in both blocks after the inset is dropped in light).
-        assert_eq!(dark.compose_shadow_focus.layers.len(), 4);
-        assert!(dark.compose_shadow_focus.layers[2].spread == 3.0);
-        assert_color(
-            dark.compose_shadow_focus.layers[2].color,
-            134,
-            169,
-            237,
-            0.08,
-        );
+        // Dark chrome carries no coloured glow: the focus stack is two neutral
+        // drops, and a dark tab takes depth from its fill + hairline ring.
+        assert_eq!(dark.compose_shadow_focus.layers.len(), 2);
+        assert!(dark.compose_shadow_focus.layers.iter().all(|l| !l.inset));
         assert!(light.compose_shadow_focus.layers.iter().any(|l| l.spread == 3.0));
         assert_eq!(light.tab_active_shadow.layers[0].blur, 3.0);
-        assert_eq!(dark.tab_active_shadow.layers[0].blur, 3.0);
+        assert!(dark.tab_active_shadow.layers.is_empty());
         let gpui_shadows = dark.shadow.to_box_shadows();
         assert_eq!(gpui_shadows.len(), 1);
         assert!(!gpui_shadows[0].inset);
-        assert_eq!(dark.compose_shadow_focus.to_box_shadows().len(), 4);
-        assert!(dark.compose_shadow_focus.to_box_shadows()[3].inset);
+        assert_eq!(dark.compose_shadow_focus.to_box_shadows().len(), 2);
+        assert!(dark.tab_active_shadow.to_box_shadows().is_empty());
     }
 
     #[test]
@@ -588,12 +588,19 @@ mod tests {
     }
 
     #[test]
-    fn brand_marks_are_identical_across_themes() {
+    fn brand_marks_match_official_colors_in_both_themes() {
         let dark = GraphiteTheme::dark();
         let light = GraphiteTheme::light();
         assert_eq!(dark.brand_claude, light.brand_claude);
         assert_eq!(dark.brand_git, light.brand_git);
+        assert_eq!(dark.brand_pi, light.brand_pi);
         assert_eq!(dark.brand_powershell, light.brand_powershell);
+        assert_color(light.brand_codex, 0x4f, 0x5b, 0xff, 1.0);
+        for t in [dark, light] {
+            assert_ne!(t.brand_claude, t.brand_pi);
+            assert_ne!(t.brand_codex, t.brand_pi);
+            assert_ne!(t.brand_codex, t.brand_claude);
+        }
     }
 
     #[test]

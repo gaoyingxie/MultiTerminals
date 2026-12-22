@@ -6,7 +6,7 @@ use mt_gpui_chat::model::protocol::{codex_request_line, codex_thread_resume_para
 use mt_gpui_ui::{h_stack, v_stack};
 
 use super::engine::Effect;
-use super::workspace_render::{muted_line, pill_chip, popup_search_bar, status_dot_el};
+use super::workspace_render::{muted_line, pill_chip, popup_search_bar};
 use super::*;
 
 const RESUME_KEY_CONTEXT: &str = "ChatResumePicker";
@@ -20,7 +20,7 @@ impl ChatSessionState {
         self.session_file = session_path.map(str::to_string);
         self.messages.clear();
         self.task_dock = Default::default();
-        self.usage = None;
+        self.usage = None; self.pending_tps = None;
         self.approval = None;
         self.pending_history_replay = true;
     }
@@ -42,7 +42,7 @@ impl ChatSessionState {
         }
         self.messages.clear();
         self.task_dock = Default::default();
-        self.usage = None;
+        self.usage = None; self.pending_tps = None;
         self.approval = None;
         self.codex_turns.clear();
         let id = self.next_codex_request("thread/resume");
@@ -131,13 +131,6 @@ impl ChatWorkspace {
     }
 }
 
-fn agent_color(theme: &GraphiteTheme, agent: AgentKind) -> Hsla {
-    match agent {
-        AgentKind::Claude => theme.brand_claude.to_hsla(),
-        AgentKind::Pi => theme.accent.to_hsla(),
-        AgentKind::Codex => theme.ok.to_hsla(),
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 fn session_row(
@@ -145,7 +138,7 @@ fn session_row(
     agent: AgentKind, theme: &GraphiteTheme, now_ms: u64, tab_id: &str, cx: &mut Context<ChatWorkspace>,
 ) -> AnyElement {
     let (hover_bg, selected_bg, selected_ring) = (theme.row_hover.to_hsla(), theme.accent_wash_weak.to_hsla(), theme.accent_ring.to_hsla());
-    let mut head = h_stack(6.0).min_w_0().child(status_dot_el(agent_color(theme, agent))).child(
+    let mut head = h_stack(6.0).min_w_0().child(Icon::default().path(agent.icon()).with_size(px(12.)).text_color(agent.icon_color(theme).to_hsla())).child(
         div().flex_1().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::SEMIBOLD)
             .text_size(px(theme.type_scale.base_sm)).text_color(theme.fg.to_hsla()).child(session.title.clone()),
     );
@@ -170,12 +163,11 @@ pub(super) fn render_resume_picker(workspace: &ChatWorkspace, theme: GraphiteThe
     let visible = filter_resume_sessions(&workspace.resume_query, &picker.sessions);
     let selected = clamp_selection(workspace.resume_selected, visible.len());
     let now_ms = ChatSessionState::now_ms_u64();
-    let agent_hue = agent_color(&theme, agent);
 
     let header = h_stack(6.0).px(px(ROW_PAD_X)).pt(px(6.)).pb(px(4.))
         .child(Icon::new(IconName::Clock).with_size(px(13.)).text_color(theme.fg_dim.to_hsla()))
         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.fg.to_hsla()).child(if picker.bot_id.is_some() { "Bot history" } else { "Resume session" }))
-        .child(pill_chip(agent.label(), agent_hue, Hsla { a: 0.14, ..agent_hue }, &theme))
+        .child(pill_chip(agent.label(), theme.fg_dim.to_hsla(), theme.row_solid.to_hsla(), &theme))
         .child(div().flex_1())
         .child(pill_chip(resume_count_badge(&workspace.resume_query, total, visible.len()), theme.fg_faint.to_hsla(), theme.row_solid.to_hsla(), &theme))
         .child(

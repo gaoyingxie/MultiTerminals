@@ -18,6 +18,11 @@ impl AgentKind {
     pub const ALL: [AgentKind; 3] = [Self::Pi, Self::Claude, Self::Codex];
     pub fn command(self) -> &'static str { match self { Self::Pi => "pi", Self::Claude => "claude", Self::Codex => "codex" } }
     pub fn label(self) -> &'static str { match self { Self::Pi => "Pi", Self::Claude => "Claude", Self::Codex => "Codex" } }
+    pub fn icon(self) -> gpui::SharedString { match self { Self::Pi => "icons/agent-pi.svg", Self::Claude => "icons/agent-claude.svg", Self::Codex => "icons/agent-codex.svg" }.into() }
+    pub fn icon_color(self, theme: &mt_gpui_theme::GraphiteTheme) -> mt_gpui_theme::Color { match self { Self::Claude => theme.brand_claude, Self::Pi => theme.brand_pi, Self::Codex => theme.brand_codex } }
+    pub fn title_mentions(self, title: &str) -> bool {
+        title.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case(self.label()))
+    }
     pub fn from_command(command: &str) -> Option<Self> {
         match command.trim().to_ascii_lowercase().as_str() {
             "pi" => Some(Self::Pi), "claude" => Some(Self::Claude), "codex" => Some(Self::Codex), _ => None,

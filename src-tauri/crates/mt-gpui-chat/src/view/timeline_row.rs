@@ -18,9 +18,7 @@ use gpui_component::{Icon, IconName};
 use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{h_stack, v_stack};
 
-use super::chrome::{
-    disabled_icon_button, label, mono_box, quote_card, reply_quote_column, row_icon_button, IconColors,
-};
+use super::chrome::{disabled_icon_button, icon_button, label, mono_box, quote_card, reply_quote_column};
 use super::selection_model::{
     escape_plain_markdown, split_visual_parts, MessagePart, SelectionRowKind,
 };
@@ -456,23 +454,22 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let theme = self.theme;
-        let colors = IconColors(theme.fg_dim.to_hsla(), theme.fg.to_hsla(), theme.row_hover.to_hsla());
         let copy_text = item.tool.as_ref().map(ChatToolState::copy_text).unwrap_or_else(|| item.text.clone());
         let mut buttons = Vec::new();
         if !copy_text.trim().is_empty() {
             let tip = if item.tool.is_some() { "Copy output" } else { "Copy" };
-            buttons.push(row_icon_button(
-                format!("chat-copy-row-{ix}"), Icon::new(IconName::Copy), tip, colors, cx,
+            buttons.push(icon_button(
+                theme, format!("chat-copy-row-{ix}"), Icon::new(IconName::Copy), tip, false, cx,
                 move |_, _, _, cx| cx.emit(ChatViewEvent::CopyText(copy_text.clone())),
             ));
         }
         if is_user || is_assistant {
-            buttons.push(row_icon_button(
-                format!("chat-quote-{ix}"), Icon::empty().path("icons/quote.svg"), "Quote", colors, cx,
+            buttons.push(icon_button(
+                theme, format!("chat-quote-{ix}"), Icon::empty().path("icons/quote.svg"), "Quote", false, cx,
                 move |this, _, window, cx| this.quote_message(message_index, window, cx),
             ));
-            buttons.push(row_icon_button(
-                format!("chat-reply-{ix}"), Icon::empty().path("icons/reply.svg"), "Reply", colors, cx,
+            buttons.push(icon_button(
+                theme, format!("chat-reply-{ix}"), Icon::empty().path("icons/reply.svg"), "Reply", false, cx,
                 move |this, _, window, cx| this.reply_to_message(message_index, window, cx),
             ));
         }
@@ -481,23 +478,21 @@ impl ChatView {
             if interactive {
                 if self.state.is_busy() {
                     buttons.push(disabled_icon_button(
-                        format!("chat-rewind-{ix}"), Icon::new(IconName::Undo2),
-                        "This turn is still running; you can rewind once it ends", colors.0,
+                        theme, format!("chat-rewind-{ix}"), Icon::new(IconName::Undo2),
+                        "This turn is still running; you can rewind once it ends",
                     ));
                 } else {
-                    buttons.push(row_icon_button(
-                        format!("chat-rewind-{ix}"), Icon::new(IconName::Undo2), "Rewind to here", colors, cx,
+                    buttons.push(icon_button(
+                        theme, format!("chat-rewind-{ix}"), Icon::new(IconName::Undo2), "Rewind to here", false, cx,
                         move |_, _, _, cx| cx.emit(ChatViewEvent::Rewind { message_index }),
                     ));
                 }
             }
             let folded = self.state.is_turn_folded(message_index);
-            buttons.push(row_icon_button(
-                format!("chat-fold-turn-{ix}"),
+            buttons.push(icon_button(
+                theme, format!("chat-fold-turn-{ix}"),
                 Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }),
-                if folded { "Expand turn" } else { "Fold turn" },
-                colors,
-                cx,
+                if folded { "Expand turn" } else { "Fold turn" }, false, cx,
                 move |this, _, _, cx| {
                     this.state.toggle_turn_fold(message_index);
                     this.sync_timeline_list();
@@ -506,8 +501,8 @@ impl ChatView {
             ));
         }
         if is_assistant && interactive {
-            buttons.push(row_icon_button(
-                format!("chat-fork-{ix}"), Icon::empty().path("icons/git-fork.svg"), "Fork from here", colors, cx,
+            buttons.push(icon_button(
+                theme, format!("chat-fork-{ix}"), Icon::empty().path("icons/git-fork.svg"), "Fork from here", false, cx,
                 move |_, _, _, cx| cx.emit(ChatViewEvent::Fork { message_index }),
             ));
         }
