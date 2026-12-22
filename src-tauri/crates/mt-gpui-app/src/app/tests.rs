@@ -1,0 +1,762 @@
+use mt_core::types::{ProjectRecord, Session};
+use mt_gpui_chat::model::persist::PersistedChatSession;
+use mt_gpui_shell::update::UpdatePhase;
+use mt_gpui_shell::window::platform_capabilities;
+
+use crate::close_flow;
+
+use super::dialogs::capability_label;
+use super::sessions::{merge_chat_sessions, same_workspace_path, working_chat_keys};
+use super::render::{empty_project_actions, empty_project_description, session_has_chat_face, EmptyAction};
+use super::tabs::{project_scope_id, project_strip_entries};
+use super::{main_window_title, AgentEntry, AppMessage, AppView, MainTab};
+
+/// The empty project's stack is the primary action plus one shortcut per agent
+/// CLI — never a shell picker. That used to be a "Shells and agents ▾" button
+/// sitting next to the very agent buttons it duplicated; the shells now live in
+/// the corner `+` menu, where a pane's tab bar puts them.
+#[test]
+fn empty_project_offers_primary_then_agents_without_a_shell_picker() {
+    let agents = vec![
+        AgentEntry {
+            command: "claude".into(),
+            label: "Claude".into(),
+        },
+        AgentEntry {
+            command: "codex".into(),
+            label: "Codex".into(),
+        },
+        AgentEntry {
+            command: "pi".into(),
+            label: "Pi".into(),
+        },
+    ];
+    let actions = empty_project_actions(&agents);
+    assert_eq!(actions[0], EmptyAction::NewTerminal, "primary action first");
+    assert_eq!(actions.len(), 1 + agents.len(), "one row per agent, nothing else");
+    assert_eq!(
+        actions[1..],
+        [
+            EmptyAction::Agent {
+                command: "claude".into(),
+                label: "Claude".into()
+            },
+            EmptyAction::Agent {
+                command: "codex".into(),
+                label: "Codex".into()
+            },
+            EmptyAction::Agent {
+                command: "pi".into(),
+                label: "Pi".into()
+            },
+        ],
+        "agents keep the order the PATH probe found them in"
+    );
+}
+
+#[test]
+fn empty_project_without_agents_is_the_primary_action_alone() {
+    assert_eq!(empty_project_actions(&[]), vec![EmptyAction::NewTerminal]);
+}
+
+#[test]
+fn empty_project_description_only_points_at_agents_that_exist() {
+    let with_agents = empty_project_description(true);
+    let without_agents = empty_project_description(false);
+    assert!(with_agents.contains("agent"));
+    assert!(!without_agents.contains("agent"));
+    for text in [with_agents, without_agents] {
+        assert!(text.starts_with("No terminals yet."), "unexpected copy: {text}");
+        assert!(text.is_ascii(), "UI copy stays English: {text}");
+    }
+}
+#[test]
+fn main_tabs_expose_five_english_surfaces() {
+    assert_eq!(MainTab::ALL.len(), 5);
+    assert_eq!(
+        MainTab::ALL,
+        [
+            MainTab::Terminal,
+            MainTab::Chat,
+            MainTab::Bots,
+            MainTab::Groups,
+            MainTab::Workflows,
+        ]
+    );
+    assert_eq!(MainTab::Terminal.label(), "Terminal");
+    assert_eq!(MainTab::Chat.label(), "Chat");
+    assert_eq!(MainTab::Bots.label(), "Bots");
+    assert_eq!(MainTab::Groups.label(), "Groups");
+    assert_eq!(MainTab::Workflows.label(), "Workflows");
+    assert_eq!(MainTab::Workflows.key(), "workflows");
+    assert_eq!(MainTab::Workflows.tab_button_id(), "tab-workflows");
+    assert_eq!(
+        MainTab::Workflows.sidebar_nav_id(),
+        "sidebar-nav-workflows"
+    );
+    for tab in MainTab::ALL {
+        assert!(tab.label().is_ascii());
+        assert!(tab.placeholder_title().is_ascii());
+        assert!(tab.placeholder_body().is_ascii());
+        assert!(!tab.placeholder_body().is_empty());
+    }
+}
+
+#[test]
+fn sidebar_and_tab_nav_expose_plugin_surfaces() {
+    assert_eq!(
+        MainTab::PLUGIN_TABS,
+        [MainTab::Bots, MainTab::Groups, MainTab::Workflows]
+    );
+    assert_eq!(MainTab::Bots.sidebar_nav_id(), "sidebar-nav-bots");
+    assert_eq!(MainTab::Groups.sidebar_nav_id(), "sidebar-nav-groups");
+    assert_eq!(
+        MainTab::Workflows.sidebar_nav_id(),
+        "sidebar-nav-workflows"
+    );
+    assert_eq!(MainTab::Terminal.tab_button_id(), "tab-terminal");
+    assert_eq!(MainTab::Chat.tab_button_id(), "tab-chat");
+    assert_eq!(MainTab::Bots.tab_button_id(), "tab-bots");
+    assert_eq!(MainTab::Groups.tab_button_id(), "tab-groups");
+    assert_eq!(MainTab::Workflows.tab_button_id(), "tab-workflows");
+    assert_eq!(MainTab::Bots.key(), "bots");
+    assert_eq!(MainTab::Groups.key(), "groups");
+    assert_eq!(MainTab::Workflows.key(), "workflows");
+}
+
+#[test]
+fn status_message_variant_carries_text() {
+    let message = AppMessage::Status("done".into());
+    assert_eq!(message, AppMessage::Status("done".to_string()));
+}
+
+#[test]
+fn terminal_created_message_carries_pid_or_error() {
+    let ok = AppMessage::TerminalCreated(Ok(42));
+    assert_eq!(ok, AppMessage::TerminalCreated(Ok(42)));
+    let err = AppMessage::TerminalCreated(Err("no daemon".into()));
+    assert_eq!(
+        err,
+        AppMessage::TerminalCreated(Err("no daemon".to_string()))
+    );
+}
+
+#[test]
+fn notice_activation_message_carries_the_wire_key() {
+    let message = AppMessage::NoticeActivated("session:gpui_1".into());
+    assert_eq!(
+        message,
+        AppMessage::NoticeActivated("session:gpui_1".to_string())
+    );
+}
+
+#[test]
+fn update_phase_message_round_trips() {
+    let phase = UpdatePhase::Failed {
+        action: mt_gpui_shell::update::UpdateAction::Check,
+        message: "offline".into(),
+    };
+    let message = AppMessage::UpdatePhase(phase.clone());
+    assert_eq!(message, AppMessage::UpdatePhase(phase));
+}
+
+#[test]
+fn window_title_shows_project_and_tab() {
+    assert_eq!(
+        main_window_title(Some("Demo"), Some("PowerShell")),
+        "MultiTerminals — Demo — PowerShell"
+    );
+    assert_eq!(
+        main_window_title(Some("Demo"), Some("Terminal")),
+        "MultiTerminals — Demo — Terminal"
+    );
+}
+
+#[test]
+fn window_title_without_project_uses_tab_only() {
+    assert_eq!(
+        main_window_title(None, Some("Chat")),
+        "MultiTerminals — Chat"
+    );
+    assert_eq!(main_window_title(None, None), "MultiTerminals");
+}
+
+#[test]
+fn platform_capability_footer_values_are_english() {
+    assert_eq!(capability_label(true), "supported");
+    assert_eq!(capability_label(false), "unsupported");
+    let caps = platform_capabilities();
+    assert_eq!(caps.window_flash, cfg!(windows));
+    assert!(caps.bundled_sounds);
+}
+
+#[test]
+fn chat_session_record_round_trips_shell_fields() {
+    let session = Session {
+        id: "chat_abc".into(),
+        project_id: "proj_1".into(),
+        cwd: "C:/work".into(),
+        title: "Fix tests".into(),
+        shell: None,
+        command: Some("claude".into()),
+        conversation_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        handoff_doc: None,
+        surface: Some("chat".into()),
+        chat_permission: Some("plan".into()),
+        chat_model: Some("sonnet".into()),
+        chat_draft: Some("draft".into()),
+        chat_drafts: Some(vec!["draft".into()]),
+        chat_draft_index: Some(0),
+        title_auto: Some(true),
+        unread: None,
+        chat_provider: Some("anthropic".into()),
+        chat_effort: Some("high".into()),
+        chat_thinking: Some("medium".into()),
+        chat_delivery_ledger: Some(serde_json::json!({"seq": 3})),
+        side: Some(true),
+        side_ordinal: Some(2),
+    };
+    let record = AppView::chat_record_from_session(&session).expect("chat record");
+    assert_eq!(record.id, "chat_abc");
+    assert_eq!(record.agent, "claude");
+    assert_eq!(record.chat_provider.as_deref(), Some("anthropic"));
+    assert_eq!(record.chat_effort.as_deref(), Some("high"));
+    assert_eq!(record.chat_thinking.as_deref(), Some("medium"));
+    assert_eq!(record.side, Some(true));
+    assert_eq!(record.side_ordinal, Some(2));
+    assert_eq!(record.chat_delivery_ledger, session.chat_delivery_ledger);
+    let rebuilt = AppView::session_from_chat_record(record, "proj_1".into());
+    assert_eq!(rebuilt, session);
+}
+
+#[test]
+fn terminal_session_is_not_a_chat_record() {
+    let mut session = Session {
+        id: "s1".into(),
+        project_id: "p1".into(),
+        cwd: "C:/work".into(),
+        title: "Terminal".into(),
+        shell: None,
+        command: None,
+        conversation_id: None,
+        handoff_doc: None,
+        surface: None,
+        chat_permission: None,
+        chat_model: None,
+        chat_draft: None,
+        chat_drafts: None,
+        chat_draft_index: None,
+        title_auto: None,
+        unread: None,
+        chat_provider: None,
+        chat_effort: None,
+        chat_thinking: None,
+        chat_delivery_ledger: None,
+        side: None,
+        side_ordinal: None,
+    };
+    assert!(AppView::chat_record_from_session(&session).is_none());
+    session.surface = Some("tui".into());
+    assert!(AppView::chat_record_from_session(&session).is_none());
+}
+
+#[test]
+fn working_chat_keys_deduplicate_mounted_bot_threads() {
+    let mut bots = std::collections::HashSet::new();
+    bots.insert("bot_alpha:bsess_alpha".to_string());
+    let mounted = working_chat_keys(vec!["bsess_alpha".to_string()], &bots);
+    assert_eq!(mounted.len(), 1, "a mounted bot thread must count once");
+    let mixed = working_chat_keys(
+        vec!["bsess_alpha".to_string(), "gpui_1".to_string()],
+        &bots,
+    );
+    assert_eq!(mixed.len(), 2);
+    let background = working_chat_keys(Vec::new(), &bots);
+    assert_eq!(background.len(), 1);
+}
+
+#[test]
+fn close_prompt_reports_working_chat_answers() {
+    // P0-1 regression.
+    let chat_only = close_flow::close_prompt(0, 1).expect("prompt for working chat");
+    assert_eq!(chat_only.title, "Close while an answer is running?");
+    let mixed = close_flow::close_prompt(1, 2).expect("prompt for terminal + working chats");
+    assert!(
+        mixed.note.contains("2 chat answers are still being written"),
+        "unexpected note: {}",
+        mixed.note
+    );
+}
+
+#[test]
+fn pristine_chat_placeholder_detection_filters_only_untouched_defaults() {
+    // P0-2 regression.
+    let mut record = PersistedChatSession {
+        id: "s_blank".into(),
+        agent: "pi".into(),
+        title: "Pi".into(),
+        title_auto: Some(true),
+        cwd: "C:\\work".into(),
+        conversation_id: None,
+        surface: Some("chat".into()),
+        chat_permission: None,
+        chat_model: None,
+        chat_draft: None,
+        chat_drafts: None,
+        chat_draft_index: None,
+        chat_provider: None,
+        chat_effort: None,
+        chat_thinking: None,
+        chat_delivery_ledger: None,
+        side: None,
+        side_ordinal: None,
+    };
+    assert!(AppView::is_pristine_chat_placeholder(&record));
+    record.chat_draft = Some("hello".into());
+    assert!(!AppView::is_pristine_chat_placeholder(&record));
+    record.chat_draft = None;
+    record.conversation_id = Some("conv-1".into());
+    assert!(!AppView::is_pristine_chat_placeholder(&record));
+}
+
+#[test]
+fn positive_coord_drops_zero_and_negative_line_column_values() {
+    // P1-15 regression.
+    assert_eq!(AppView::positive_coord(None), None);
+    assert_eq!(AppView::positive_coord(Some(0)), None);
+    assert_eq!(AppView::positive_coord(Some(-5)), None);
+    assert_eq!(AppView::positive_coord(Some(42)), Some(42));
+}
+
+fn test_session(id: &str, project_id: &str, surface: Option<&str>) -> Session {
+    Session {
+        id: id.into(),
+        project_id: project_id.into(),
+        cwd: "C:/work".into(),
+        title: id.into(),
+        shell: None,
+        command: None,
+        conversation_id: None,
+        handoff_doc: None,
+        surface: surface.map(str::to_string),
+        chat_permission: None,
+        chat_model: None,
+        chat_draft: None,
+        chat_drafts: None,
+        chat_draft_index: None,
+        title_auto: None,
+        unread: None,
+        chat_provider: None,
+        chat_effort: None,
+        chat_thinking: None,
+        chat_delivery_ledger: None,
+        side: None,
+        side_ordinal: None,
+    }
+}
+
+
+#[test]
+fn titlebar_tabs_stay_scoped_to_the_current_project() {
+    let sessions = vec![
+        test_session("c1", "p1", Some("chat")),
+        test_session("t1", "p1", None),
+        test_session("c3", "p2", Some("chat")),
+    ];
+    let entries = project_strip_entries(&sessions, Some("p1"), &[]);
+    let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+    assert_eq!(ids, vec!["c1", "t1"], "both surfaces of p1, nothing of p2");
+    // A project opened before its layout settles still resolves through the
+    // active chat / terminal instead of rendering an empty strip.
+    assert_eq!(
+        project_scope_id(&sessions, None, Some("c3"), None).as_deref(),
+        Some("p2")
+    );
+    assert_eq!(
+        project_scope_id(&sessions, None, None, Some("t1")).as_deref(),
+        Some("p1")
+    );
+    assert!(project_strip_entries(&sessions, None, &[]).is_empty());
+}
+
+#[test]
+fn chat_only_project_defaults_to_its_active_chat() {
+    // Round-2 P1-6 regression: a project with several chats must not always fall
+    // back to the first chat when another one is active.
+    let sessions = vec![
+        test_session("c1", "p1", Some("chat")),
+        test_session("c2", "p1", Some("chat")),
+        test_session("c3", "p2", Some("chat")),
+    ];
+    let selected = super::actions::preferred_chat_session(&sessions, "p1", Some("c2"))
+        .expect("active chat selected");
+    assert_eq!(selected.id, "c2");
+    let fallback = super::actions::preferred_chat_session(&sessions, "p1", None)
+        .expect("first chat fallback");
+    assert_eq!(fallback.id, "c1");
+    let foreign = super::actions::preferred_chat_session(&sessions, "p1", Some("c3"))
+        .expect("foreign active session ignored");
+    assert_eq!(foreign.id, "c1");
+    let mut with_terminal = sessions.clone();
+    with_terminal.push(test_session("t1", "p1", None));
+    assert!(super::actions::preferred_chat_session(&with_terminal, "p1", Some("c2")).is_none());
+}
+
+#[test]
+fn titlebar_has_no_global_terminal_chat_mode_switch() {
+    let render = include_str!("render.rs");
+    let tabs = include_str!("tabs.rs");
+    assert!(!render.contains("MODE_SWITCH_TABS"));
+    assert!(!render.contains("render_mode_switch"));
+    assert!(!render.contains("titlebar-mode-switch"));
+    // The per-tab Terminal <-> Chat toggle stays, on the chip itself.
+    assert!(render.contains("tab-chat-{tab_id}"));
+    assert!(tabs.contains("titlebar-tab-chat-"));
+}
+
+#[test]
+fn chat_capable_tabs_follow_the_old_has_chat_rule() {
+    let mut agent = test_session("t1", "p1", None);
+    agent.command = Some("claude".into());
+    let mut codex = test_session("t2", "p1", None);
+    codex.command = Some("codex".into());
+    let mut pi = test_session("t3", "p1", None);
+    pi.command = Some("pi".into());
+    let shell = test_session("t4", "p1", None);
+    let chat = test_session("c1", "p1", Some("chat"));
+    assert!(session_has_chat_face(&agent));
+    assert!(session_has_chat_face(&codex));
+    assert!(session_has_chat_face(&pi));
+    assert!(!session_has_chat_face(&shell), "plain shells have no chat face");
+    assert!(!session_has_chat_face(&chat), "chat sessions are already chat");
+}
+
+#[test]
+fn titlebar_strip_shows_terminal_and_chat_tabs_of_the_project() {
+    let sessions = vec![
+        test_session("c1", "p1", Some("chat")),
+        test_session("t1", "p1", None),
+        test_session("c2", "p2", Some("chat")),
+    ];
+    let entries = project_strip_entries(&sessions, Some("p1"), &[]);
+    assert!(entries.iter().any(|entry| entry.id == "c1" && entry.is_chat));
+    assert!(entries.iter().any(|entry| entry.id == "t1" && !entry.is_chat));
+    assert!(!entries.iter().any(|entry| entry.id == "c2"));
+    assert_eq!(MainTab::Terminal.tab_button_id(), "tab-terminal");
+    assert_eq!(MainTab::Chat.tab_button_id(), "tab-chat");
+}
+
+#[test]
+fn global_attention_dots_are_not_rendered_in_shell_chrome() {
+    // The settings gear and title-bar dot were aggregate unread indicators
+    // that read as errors. Global attention stays notification-only; session
+    // rows keep their own NeedsInput/Done marks.
+    let sidebar = include_str!("sidebar.rs");
+    let render = include_str!("render.rs");
+    assert!(
+        !sidebar.contains("attention.unread_count"),
+        "settings gear must not draw the global attention dot"
+    );
+    assert!(
+        !render.contains("attention.unread_count"),
+        "title bar must not draw the global attention dot"
+    );
+    assert!(sidebar.contains("attention.unread_kind"));
+    assert!(sidebar.contains("render_session_mark"));
+}
+
+fn blank_chat_record(n: usize, cwd: &str) -> PersistedChatSession {
+    let mut state = crate::chat::engine::ChatSessionState::new(
+        format!("gpui_{n}"),
+        crate::chat::AgentKind::Pi,
+        cwd.to_string(),
+    );
+    state.title = format!("Chat {n}");
+    state.to_persisted()
+}
+
+#[test]
+fn workspace_paths_match_across_windows_separators_case_and_trailing_slashes() {
+    assert!(same_workspace_path(
+        "C:\\Users\\alice\\projects\\Demo",
+        "C:/Users/alice/projects/Demo"
+    ));
+    assert!(same_workspace_path(
+        "c:/USERS/alice/PROJECTS/DEMO/",
+        "C:\\Users\\alice\\projects\\Demo\\"
+    ));
+    assert!(!same_workspace_path(
+        "C:\\Users\\alice\\projects\\Demo",
+        "C:\\Users\\alice\\projects\\Demo2"
+    ));
+    assert!(!same_workspace_path("", "/"));
+}
+
+#[test]
+fn plus_creates_visible_chat_tabs_and_sidebar_rows_from_terminal_follow() {
+    // Screenshot-equivalent state: Demo has one terminal-follow session
+    // whose chat face is shown, and the project path uses `/` while the chat
+    // cwd uses `\` and mixed case.
+    let cwd = "c:\\users\\alice\\projects\\demo";
+    let projects = vec![
+        ProjectRecord {
+            id: "p_other".into(),
+            name: "Other".into(),
+            path: "C:\\Users\\alice\\projects\\Other".into(),
+            collapsed: false,
+            workspace_id: None,
+        },
+        ProjectRecord {
+            id: "p_demo".into(),
+            name: "Demo".into(),
+            path: "C:/Users/alice/projects/Demo/".into(),
+            collapsed: false,
+            workspace_id: None,
+        },
+    ];
+    let mut terminal = test_session("t_demo", "p_demo", None);
+    terminal.title = "帖子回复与视频页UI贴合官方".into();
+    terminal.command = Some("pi".into());
+    terminal.cwd = "C:\\Users\\alice\\projects\\Demo".into();
+    let mut existing = vec![terminal];
+    // ChatWorkspace::new creates `gpui_1` / `Chat 1`; the shell keeps it as the
+    // skipped startup placeholder. The terminal-follow face `t_demo` is
+    // ephemeral and never exported.
+    let mut placeholder_id = Some("gpui_1".to_string());
+    let mut hydrated = std::collections::HashSet::new();
+    let mut slots = vec!["t_demo".to_string(), "gpui_1".to_string()];
+    assert_eq!(
+        project_strip_entries(&existing, Some("p_demo"), &[]).len(),
+        1,
+        "before any + only the terminal-follow chip is visible"
+    );
+
+    for n in 2..=9 {
+        // Click `+`: add a standalone empty Chat n and make it active.
+        slots.push(format!("gpui_{n}"));
+        let active = format!("gpui_{n}");
+        // Production export_sessions returns the placeholder plus every
+        // standalone chat; follow faces are filtered out.
+        let mut records = vec![blank_chat_record(1, cwd)];
+        records.extend((2..=n).map(|k| blank_chat_record(k, cwd)));
+        // "p_other" is the wrong fallback: only normalized path matching can
+        // put the new chats under Demo.
+        let merged = merge_chat_sessions(
+            &projects,
+            &existing,
+            records,
+            "p_other",
+            &mut placeholder_id,
+            &mut hydrated,
+            |_| false,
+        );
+        existing.retain(|s| s.surface.as_deref() != Some("chat"));
+        existing.extend(merged);
+
+        assert_eq!(
+            placeholder_id.as_deref(),
+            Some("gpui_1"),
+            "startup placeholder stays skipped"
+        );
+        assert!(
+            !existing.iter().any(|s| s.id == "gpui_1"),
+            "the placeholder must not become a visible ghost chat"
+        );
+        for k in 2..=n {
+            let id = format!("gpui_{k}");
+            let chat = existing
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("Chat {k} missing from shell state"));
+            assert_eq!(chat.project_id, "p_demo");
+            assert_eq!(chat.cwd, cwd);
+            assert_eq!(chat.title, format!("Chat {k}"));
+            assert_eq!(chat.surface.as_deref(), Some("chat"));
+        }
+
+        let allowed: std::collections::HashSet<String> = project_strip_entries(
+            &existing,
+            Some("p_demo"),
+            &[],
+        )
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect();
+        let visible: Vec<&String> = slots
+            .iter()
+            .filter(|id| allowed.contains(id.as_str()))
+            .collect();
+        assert_eq!(visible.len(), n, "each + adds one visible chat chip");
+        assert_eq!(
+            visible.last().map(|id| id.as_str()),
+            Some(active.as_str()),
+            "the active Chat N is the selected visible tab"
+        );
+
+        let sidebar: Vec<&Session> = existing
+            .iter()
+            .filter(|s| s.project_id == "p_demo")
+            .collect();
+        assert_eq!(sidebar.len(), n, "each + grows the project session list");
+        assert!(sidebar
+            .iter()
+            .any(|s| s.id == active && s.title == format!("Chat {n}")));
+
+        // No invisible ghost chats: every persisted chat is in the allowed
+        // strip and in the workspace slot list.
+        for session in existing
+            .iter()
+            .filter(|s| s.surface.as_deref() == Some("chat"))
+        {
+            assert!(allowed.contains(&session.id));
+            assert!(slots.contains(&session.id));
+        }
+        assert_eq!(hydrated.len(), n - 1);
+    }
+
+    // Closing the active Chat 9 via its tab x removes it from shell state too.
+    let mut closed_records = vec![blank_chat_record(1, cwd)];
+    closed_records.extend((2..=8).map(|k| blank_chat_record(k, cwd)));
+    let merged = merge_chat_sessions(
+        &projects,
+        &existing,
+        closed_records,
+        "p_other",
+        &mut placeholder_id,
+        &mut hydrated,
+        |_| false,
+    );
+    existing.retain(|s| s.surface.as_deref() != Some("chat"));
+    existing.extend(merged);
+    assert!(existing.iter().all(|s| s.id != "gpui_9"));
+    let allowed: std::collections::HashSet<String> = project_strip_entries(
+        &existing,
+        Some("p_demo"),
+        &[],
+    )
+    .into_iter()
+    .map(|entry| entry.id)
+    .collect();
+    let mut slots_after = slots;
+    slots_after.retain(|id| id != "gpui_9");
+    let visible_after = slots_after
+        .iter()
+        .filter(|id| allowed.contains(id.as_str()))
+        .count();
+    assert_eq!(visible_after, 8, "closing Chat 9 leaves the other chips");
+}
+
+#[test]
+fn titlebar_strip_is_the_one_tab_bar_for_every_surface() {
+    let tabs = include_str!("tabs.rs");
+    let plugins = include_str!("plugin_surface.rs");
+    let render = include_str!("render.rs");
+    // Project surfaces (Terminal *and* Chat) and Bots all render their strip
+    // from the title bar, at the same place.
+    assert!(tabs.contains("MainTab::Terminal | MainTab::Chat"));
+    assert!(tabs.contains("render_titlebar_tabs"));
+    assert!(plugins.contains("PluginSurface::Bots") && plugins.contains("render_titlebar_threads"));
+    assert!(render.contains("self.render_titlebar_tabs(theme, cx)"));
+    // The title bar no longer renders a status line at all.
+    let title_bar = render
+        .split("pub(super) fn render_title_bar")
+        .nth(1)
+        .unwrap_or_default();
+    let title_bar = title_bar
+        .split("pub(super) fn render_main")
+        .next()
+        .unwrap_or_default();
+    assert!(!title_bar.is_empty(), "title bar source not found");
+    assert!(!title_bar.contains("self.status"));
+    assert!(!title_bar.contains("status_text"));
+}
+
+#[test]
+fn titlebar_never_shows_internal_refresh_noise() {
+    let events = include_str!("events.rs");
+    let render = include_str!("render.rs");
+    assert!(
+        !events.contains("Refreshed orchestration state"),
+        "internal orchestration refresh must not become user-facing text"
+    );
+    assert!(!render.contains("orch:workerChanged"));
+}
+
+#[test]
+fn titlebar_chips_close_with_middle_click_through_the_close_path() {
+    let tabs = include_str!("tabs.rs");
+    let sidebar = include_str!("sidebar.rs");
+    assert!(tabs.contains("MouseButton::Middle"));
+    assert!(tabs.contains("close_titlebar_tab"));
+    // Sidebar rows keep their own middle-click close.
+    assert!(sidebar.contains("MouseButton::Middle"));
+}
+
+#[test]
+fn titlebar_offers_a_single_plus_that_opens_the_shell_and_agent_picker() {
+    let tabs = include_str!("tabs.rs");
+    let strip = tabs
+        .split("fn render_project_tab_strip")
+        .nth(1)
+        .and_then(|rest| rest.split("fn render_titlebar_chip").next())
+        .unwrap_or_default();
+    assert!(!strip.is_empty(), "project strip source not found");
+    assert_eq!(
+        strip.matches("tab_chip_new_button").count(),
+        1,
+        "the strip has one + button, never + and ▾"
+    );
+    assert!(
+        !strip.contains("tab_chip_menu_button"),
+        "the separate dropdown button is removed from the titlebar strip"
+    );
+    assert!(
+        !strip.contains("open_new_chat_for_command"),
+        "the + button no longer bypasses the shell and agent picker"
+    );
+    assert!(
+        strip.contains("open_new_terminal_context"),
+        "the + button opens the shell and agent picker"
+    );
+    assert!(strip.contains("titlebar-tab-new"));
+    assert!(!tabs.contains("titlebar-tab-new-menu"));
+    assert!(!tabs.contains("titlebar-tab-new-chat"));
+
+    let shells: Vec<crate::context_menu::ShellEntry> =
+        ["PowerShell 7", "Windows PowerShell", "Git Bash", "Command Prompt"]
+            .into_iter()
+            .map(|label| crate::context_menu::ShellEntry {
+                path: format!("C:\\{label}.exe"),
+                label: label.to_string(),
+            })
+            .collect();
+    let agents: Vec<AgentEntry> = [("claude", "Claude"), ("codex", "Codex"), ("pi", "Pi")]
+        .into_iter()
+        .map(|(command, label)| AgentEntry {
+            command: command.to_string(),
+            label: label.to_string(),
+        })
+        .collect();
+    let items = crate::context_menu::items_for(&crate::context_menu::ContextTarget::NewTerminal {
+        project_id: Some("p1".into()),
+        pane_anchor: None,
+        shells,
+        agents,
+    });
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "PowerShell 7",
+            "Windows PowerShell",
+            "Git Bash",
+            "Command Prompt",
+            "Claude",
+            "Codex",
+            "Pi"
+        ]
+    );
+    assert_eq!(items[0].value.as_deref(), Some("Ctrl+T"));
+    assert!(!items[0].group_start);
+    assert!(items[4].group_start, "the separator groups shells apart from agents");
+}

@@ -1,0 +1,18 @@
+[package]
+name = "mt-host"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Shared host infrastructure and SPI for MultiTerminals and its workspace plugins"
+
+[dependencies]
+multiterminals-protocol = { path = "../../protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+] }

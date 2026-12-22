@@ -1,0 +1,678 @@
+//! Core Host Service Provider Interface (SPI) for inverting plugin dependencies.
+//!
+//! Core runtime modules (`chat_process`, `orchestration`, …) call into `host_spi`
+//! without importing feature plugins (e.g., the Bots subsystem). Feature plugins
+//! implement the traits defined here and register them during plugin initialization,
+//! while `chat_process` registers its headless [`SingleTurnRunner`] before
+//! plugins initialize.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::Value;
+
+use crate::execution_policy::SessionExecutionPolicy;
+use crate::lock::LockOrRecover;
+
+/// Agent runtime kind understood across the host/plugin boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAgentKind {
+    Pi,
+    Claude,
+    Codex,
+}
+
+/// Per-session MCP runtime configuration resolved by a [`ChatSessionHook`].
+///
+/// Built by feature hooks without touching user-global agent configs
+/// (`~/.claude*`, `~/.codex/config.toml`, `~/.pi/`).
+#[derive(Debug, Default, Clone)]
+pub struct SessionMcpConfig {
+    pub claude_mcp_config_path: Option<PathBuf>,
+    pub codex_mcp_config: serde_json::Map<String, Value>,
+    /// Optional `(env_key, json_payload)` passed once to Pi.
+    pub pi_mcp_env: Option<(String, String)>,
+}
+
+/// Lifecycle hooks for owner-scoped chat sessions (preamble, env, MCP, usage limits, turn end).
+pub trait ChatSessionHook: Send + Sync + 'static {
+    fn preamble_for_session(&self, owner_id: &str, extra_automation_rules: bool) -> Option<String>;
+
+    /// Tab-aware variant of [`Self::preamble_for_session`]. Allows plugins (such as
+    /// Bots) to specialize the system prompt per session role (e.g., Main coordinator
+    /// thread vs. normal chat thread vs. background task thread).
+    fn preamble_for_tab(
+        &self,
+        owner_id: &str,
+        tab_id: &str,
+        extra_automation_rules: bool,
+    ) -> Option<String> {
+        let _ = tab_id;
+        self.preamble_for_session(owner_id, extra_automation_rules)
+    }
+
+    fn env_for_session(&self, owner_id: &str, tab_id: &str) -> Vec<(String, String)>;
+
+    /// Extra environment variable keys that must be cleared when a session has no owner.
+    fn cleared_env_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn resolve_mcp(&self, owner_id: &str, agent: ChatAgentKind) -> Option<SessionMcpConfig>;
+
+    fn resolve_policy_home(&self, owner_id: &str) -> Option<PathBuf>;
+
+    /// Observe a parsed JSON line emitted on stdout; returns `true` if a usage/rate limit stop was recorded.
+    fn on_stdout_json(
+        &self,
+        agent: ChatAgentKind,
+        target_id: &str,
+        owner_id: Option<&str>,
+        record: &Value,
+    ) -> bool;
+
+    /// Observe stderr or final error output text; returns `true` if a usage/rate limit stop was recorded.
+    fn on_output_text(
+        &self,
+        agent: ChatAgentKind,
+        target_id: &str,
+        owner_id: Option<&str>,
+        text: &str,
+    ) -> bool;
+
+    fn on_turn_success(&self, target_id: &str);
+
+    fn on_turn_end(&self, orch_session_id: &str);
+}
+
+/// Loopback HTTP route extension and policy gate plugged into `orchestration`.
+pub trait HttpExtension: Send + Sync + 'static {
+    fn dispatch_http(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Option<(u16, String)>;
+
+    fn check_http_policy(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        path: &str,
+    ) -> Result<(), String>;
+}
+
+/// Snapshot of an orchestrated worker synchronized into a Bot's Task Thread tab.
+#[derive(Debug, Clone)]
+pub struct BotWorkerSessionSync {
+    pub worker_id: String,
+    pub parent_session_id: String,
+    pub tab_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub agent: String,
+    pub cwd: String,
+    pub status: String,
+    pub worktree_path: Option<String>,
+}
+/// Orchestration item-ownership and worker-linking hooks.
+pub trait OrchItemHook: Send + Sync + 'static {
+    fn resolve_owner_for_session(&self, session_id: &str) -> Option<String>;
+
+    fn validate_item_belongs_to_owner(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+    ) -> Result<(), (u16, String)>;
+
+    fn link_worker_to_item(
+        &self,
+        owner_id: &str,
+        item_id: &str,
+        worker_id: &str,
+        title: Option<&str>,
+    ) -> Result<(), String>;
+
+    /// Mirror an orchestrated worker into the owning bot's Task Thread tabs (if applicable).
+    fn sync_worker_session(&self, _owner_id: &str, _sync: &BotWorkerSessionSync) {}
+}
+
+/// Progress phases emitted during a headless single-turn execution.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleTurnPhase {
+    Starting,
+    Streaming,
+    Retrying,
+    Finished,
+    Failed,
+}
+
+/// Normalized streaming/transcript event emitted by a [`SingleTurnRunner`].
+#[derive(Debug, Clone)]
+pub enum SingleTurnEvent {
+    Progress {
+        phase: SingleTurnPhase,
+        status_line: Option<String>,
+        text_preview: Option<String>,
+    },
+    AssistantText {
+        text: String,
+    },
+    ToolCall {
+        tool: String,
+        input: Option<String>,
+    },
+    PolicyDenied {
+        tool: String,
+        reason: String,
+    },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_tokens: u64,
+        cost_usd: Option<f64>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Sink receiving normalized events from a single-turn headless run.
+pub trait SingleTurnSink: Send + Sync {
+    fn on_event(&self, event: SingleTurnEvent);
+}
+
+/// Request payload for executing a single headless agent turn.
+#[derive(Debug, Clone)]
+pub struct SingleTurnRequest {
+    pub agent: ChatAgentKind,
+    pub owner_id: String,
+    pub home_path: PathBuf,
+    #[allow(dead_code)]
+    pub run_id: String,
+    pub run_session_id: String,
+    pub execution_policy: SessionExecutionPolicy,
+    pub prompt: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub effort: Option<String>,
+    pub permission: String,
+}
+
+/// Output returned by [`SingleTurnRunner::run_single_turn`].
+#[derive(Debug, Clone)]
+pub struct SingleTurnResult {
+    pub reply_text: String,
+    pub session_id: Option<String>,
+    pub activity: Vec<String>,
+}
+
+/// Core runtime capability for running a single headless agent turn.
+pub trait SingleTurnRunner: Send + Sync + 'static {
+    fn run_single_turn(
+        &self,
+        req: SingleTurnRequest,
+        sink: &dyn SingleTurnSink,
+    ) -> Result<SingleTurnResult, String>;
+}
+
+
+/// Host capability allowing plugins to emit events onto the generic `plugin:event` channel.
+pub trait PluginEventEmitter: Send + Sync + 'static {
+    fn emit(&self, plugin_id: &str, event: &str, payload: Value);
+}
+
+
+/// Parent session execution state exposed across the host/plugin boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostSessionState {
+    RpcIdle { tab_id: String, agent: String },
+    RpcBusy { tab_id: String, agent: String },
+    TerminalOrOffline,
+}
+
+/// Worker execution status exposed across the host/plugin boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostWorkerStatus {
+    Running,
+    WaitingAnswer,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl HostWorkerStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::WaitingAnswer)
+    }
+}
+
+/// Lightweight worker DTO inspected by feature plugins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostWorkerRecord {
+    pub id: String,
+    pub title: String,
+    pub status: HostWorkerStatus,
+    pub parent_session_id: String,
+    pub bot_item_id: Option<String>,
+}
+
+/// Host capability allowing plugins to inspect and resume orchestration workers.
+pub trait WorkerHost: Send + Sync + 'static {
+    fn list_workers(&self, parent_session_id: Option<&str>) -> Vec<HostWorkerRecord>;
+    fn resume_worker(&self, worker_id: &str, message: Option<&str>) -> Result<(), String>;
+}
+
+/// Token usage counters reported for a managed workflow step session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostStepUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// Minimal project metadata exposed to plugins that launch runs against a workspace project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+}
+
+/// Parameters for launching or resuming a background workflow step RPC session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepSessionLaunch {
+    pub tab_id: String,
+    pub session_id: String,
+    pub agent: String,
+    pub cwd: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission: String,
+    pub resume: bool,
+}
+
+/// Core runtime capability for running persistent workflow step chat sessions.
+pub trait StepSessionHost: Send + Sync + 'static {
+    fn launch_step_session(&self, launch: &StepSessionLaunch) -> Result<(), String>;
+    fn send_step_prompt(&self, tab_id: &str, agent: &str, text: &str) -> Result<(), String>;
+    fn stop_step_session(&self, tab_id: &str, reason: &str) -> Result<(), String>;
+    fn list_models(&self, agent: Option<&str>) -> Value;
+    fn list_projects(&self) -> Vec<HostProjectSummary>;
+}
+
+/// Callback receiver notified by `chat_process` as workflow step sessions emit lifecycle events.
+pub trait StepSessionObserver: Send + Sync + 'static {
+    fn on_step_activity(
+        &self,
+        tab_id: &str,
+        usage: Option<HostStepUsage>,
+        total_cost_usd: Option<f64>,
+    );
+    fn on_step_approval_changed(&self, tab_id: &str, waiting: bool, tool: Option<String>);
+    fn on_step_turn_end(&self, tab_id: &str, final_text: &str, is_error: bool, hit_limit: bool);
+    fn on_step_exit(
+        &self,
+        tab_id: &str,
+        code: Option<i32>,
+        stderr_tail: &str,
+        reason: &str,
+        last_text: &str,
+    );
+}
+// ----------------------------------------------------------------- Registries
+
+fn chat_hook_slot() -> &'static Mutex<Option<Arc<dyn ChatSessionHook>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn ChatSessionHook>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn http_ext_slot() -> &'static Mutex<Option<Arc<dyn HttpExtension>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn HttpExtension>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn orch_item_hook_slot() -> &'static Mutex<Option<Arc<dyn OrchItemHook>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn OrchItemHook>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn single_turn_runner_slot() -> &'static Mutex<Option<Arc<dyn SingleTurnRunner>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn SingleTurnRunner>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+
+fn plugin_event_emitter_slot() -> &'static Mutex<Option<Arc<dyn PluginEventEmitter>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn PluginEventEmitter>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+type CloseChatSessionFn = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync + 'static>;
+
+fn close_chat_session_slot() -> &'static Mutex<Option<CloseChatSessionFn>> {
+    static SLOT: OnceLock<Mutex<Option<CloseChatSessionFn>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+type ParentSessionStateFn = Arc<dyn Fn(&str) -> HostSessionState + Send + Sync + 'static>;
+type SendPromptFn = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync + 'static>;
+
+fn parent_session_state_slot() -> &'static Mutex<Option<ParentSessionStateFn>> {
+    static SLOT: OnceLock<Mutex<Option<ParentSessionStateFn>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn send_prompt_slot() -> &'static Mutex<Option<SendPromptFn>> {
+    static SLOT: OnceLock<Mutex<Option<SendPromptFn>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn worker_host_slot() -> &'static Mutex<Option<Arc<dyn WorkerHost>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn WorkerHost>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn step_session_host_slot() -> &'static Mutex<Option<Arc<dyn StepSessionHost>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn StepSessionHost>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn step_session_observer_slot() -> &'static Mutex<Option<Arc<dyn StepSessionObserver>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<dyn StepSessionObserver>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn register_chat_hook(hook: Arc<dyn ChatSessionHook>) {
+    *chat_hook_slot().lock_or_recover() = Some(hook);
+}
+
+pub fn register_http_extension(ext: Arc<dyn HttpExtension>) {
+    *http_ext_slot().lock_or_recover() = Some(ext);
+}
+
+pub fn register_orch_item_hook(hook: Arc<dyn OrchItemHook>) {
+    *orch_item_hook_slot().lock_or_recover() = Some(hook);
+}
+
+pub fn register_single_turn_runner(runner: Arc<dyn SingleTurnRunner>) {
+    *single_turn_runner_slot().lock_or_recover() = Some(runner);
+}
+
+
+pub fn register_plugin_event_emitter(emitter: Arc<dyn PluginEventEmitter>) {
+    *plugin_event_emitter_slot().lock_or_recover() = Some(emitter);
+}
+
+pub fn register_close_chat_session<F>(f: F)
+where
+    F: Fn(&str, &str) -> Result<(), String> + Send + Sync + 'static,
+{
+    *close_chat_session_slot().lock_or_recover() = Some(Arc::new(f));
+}
+
+pub fn register_parent_session_state<F>(f: F)
+where
+    F: Fn(&str) -> HostSessionState + Send + Sync + 'static,
+{
+    *parent_session_state_slot().lock_or_recover() = Some(Arc::new(f));
+}
+
+pub fn register_send_prompt<F>(f: F)
+where
+    F: Fn(&str, &str, &str) -> Result<(), String> + Send + Sync + 'static,
+{
+    *send_prompt_slot().lock_or_recover() = Some(Arc::new(f));
+}
+
+pub fn register_worker_host(host: Arc<dyn WorkerHost>) {
+    *worker_host_slot().lock_or_recover() = Some(host);
+}
+
+pub fn register_step_session_host(host: Arc<dyn StepSessionHost>) {
+    *step_session_host_slot().lock_or_recover() = Some(host);
+}
+
+pub fn register_step_session_observer(observer: Arc<dyn StepSessionObserver>) {
+    *step_session_observer_slot().lock_or_recover() = Some(observer);
+}
+
+fn chat_hook() -> Option<Arc<dyn ChatSessionHook>> {
+    chat_hook_slot().lock_or_recover().clone()
+}
+
+fn http_extension() -> Option<Arc<dyn HttpExtension>> {
+    http_ext_slot().lock_or_recover().clone()
+}
+
+fn orch_item_hook() -> Option<Arc<dyn OrchItemHook>> {
+    orch_item_hook_slot().lock_or_recover().clone()
+}
+
+fn single_turn_runner() -> Option<Arc<dyn SingleTurnRunner>> {
+    single_turn_runner_slot().lock_or_recover().clone()
+}
+
+// ----------------------------------------------------------------- Dispatch helpers
+
+pub fn preamble_for_session(owner_id: &str, extra_automation_rules: bool) -> Option<String> {
+    chat_hook().and_then(|h| h.preamble_for_session(owner_id, extra_automation_rules))
+}
+
+pub fn preamble_for_tab(
+    owner_id: &str,
+    tab_id: &str,
+    extra_automation_rules: bool,
+) -> Option<String> {
+    chat_hook().and_then(|h| h.preamble_for_tab(owner_id, tab_id, extra_automation_rules))
+}
+
+pub fn env_for_session(owner_id: &str, tab_id: &str) -> Vec<(String, String)> {
+    chat_hook()
+        .map(|h| h.env_for_session(owner_id, tab_id))
+        .unwrap_or_default()
+}
+
+pub fn cleared_env_keys() -> Vec<String> {
+    chat_hook()
+        .map(|h| h.cleared_env_keys())
+        .unwrap_or_default()
+}
+
+pub fn resolve_mcp(owner_id: &str, agent: ChatAgentKind) -> Option<SessionMcpConfig> {
+    chat_hook().and_then(|h| h.resolve_mcp(owner_id, agent))
+}
+
+pub fn resolve_policy_home(owner_id: &str) -> Option<PathBuf> {
+    chat_hook().and_then(|h| h.resolve_policy_home(owner_id))
+}
+
+pub fn on_stdout_json(
+    agent: ChatAgentKind,
+    target_id: &str,
+    owner_id: Option<&str>,
+    record: &Value,
+) -> bool {
+    chat_hook()
+        .is_some_and(|h| h.on_stdout_json(agent, target_id, owner_id, record))
+}
+
+pub fn on_output_text(
+    agent: ChatAgentKind,
+    target_id: &str,
+    owner_id: Option<&str>,
+    text: &str,
+) -> bool {
+    chat_hook()
+        .is_some_and(|h| h.on_output_text(agent, target_id, owner_id, text))
+}
+
+pub fn on_turn_success(target_id: &str) {
+    if let Some(h) = chat_hook() {
+        h.on_turn_success(target_id);
+    }
+}
+
+pub fn on_turn_end(orch_session_id: &str) {
+    if let Some(h) = chat_hook() {
+        h.on_turn_end(orch_session_id);
+    }
+}
+
+pub fn dispatch_http(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<(u16, String)> {
+    http_extension().and_then(|ext| ext.dispatch_http(method, path, query, headers, body))
+}
+
+pub fn check_http_policy(
+    session_id: Option<&str>,
+    method: &str,
+    path: &str,
+) -> Result<(), String> {
+    match http_extension() {
+        Some(ext) => ext.check_http_policy(session_id, method, path),
+        None => Ok(()),
+    }
+}
+
+pub fn resolve_owner_for_session(session_id: &str) -> Option<String> {
+    orch_item_hook().and_then(|h| h.resolve_owner_for_session(session_id))
+}
+
+pub fn validate_item_belongs_to_owner(
+    owner_id: &str,
+    item_id: &str,
+) -> Result<(), (u16, String)> {
+    match orch_item_hook() {
+        Some(h) => h.validate_item_belongs_to_owner(owner_id, item_id),
+        None => Ok(()),
+    }
+}
+
+pub fn link_worker_to_item(
+    owner_id: &str,
+    item_id: &str,
+    worker_id: &str,
+    title: Option<&str>,
+) -> Result<(), String> {
+    match orch_item_hook() {
+        Some(h) => h.link_worker_to_item(owner_id, item_id, worker_id, title),
+        None => Ok(()),
+    }
+}
+
+pub fn sync_worker_session(owner_id: &str, sync: &BotWorkerSessionSync) {
+    if let Some(h) = orch_item_hook() {
+        h.sync_worker_session(owner_id, sync);
+    }
+}
+
+pub fn run_single_turn(
+    req: SingleTurnRequest,
+    sink: &dyn SingleTurnSink,
+) -> Result<SingleTurnResult, String> {
+    let runner = single_turn_runner()
+        .ok_or_else(|| "single-turn runner not registered".to_string())?;
+    runner.run_single_turn(req, sink)
+}
+
+
+pub fn emit_plugin_event(plugin_id: &str, event: &str, payload: Value) {
+    let emitter = plugin_event_emitter_slot().lock_or_recover().clone();
+    if let Some(emitter) = emitter {
+        emitter.emit(plugin_id, event, payload);
+    }
+}
+
+pub fn close_chat_session(session_id: &str, reason: &str) -> Result<(), String> {
+    let hook = close_chat_session_slot().lock_or_recover().clone();
+    match hook {
+        Some(f) => f(session_id, reason),
+        None => Err("close_chat_session hook not registered".to_string()),
+    }
+}
+
+pub fn parent_session_state(session_id: &str) -> HostSessionState {
+    let hook = parent_session_state_slot().lock_or_recover().clone();
+    match hook {
+        Some(f) => f(session_id),
+        None => HostSessionState::TerminalOrOffline,
+    }
+}
+
+pub fn send_prompt(tab_id: &str, agent: &str, text: &str) -> Result<(), String> {
+    let hook = send_prompt_slot().lock_or_recover().clone();
+    match hook {
+        Some(f) => f(tab_id, agent, text),
+        None => Err("send_prompt hook not registered".to_string()),
+    }
+}
+
+pub fn list_workers(parent_session_id: Option<&str>) -> Vec<HostWorkerRecord> {
+    let host = worker_host_slot().lock_or_recover().clone();
+    host.map(|h| h.list_workers(parent_session_id))
+        .unwrap_or_default()
+}
+
+pub fn resume_worker(worker_id: &str, message: Option<&str>) -> Result<(), String> {
+    let host = worker_host_slot().lock_or_recover().clone();
+    match host {
+        Some(h) => h.resume_worker(worker_id, message),
+        None => Err("worker host not registered".to_string()),
+    }
+}
+
+pub fn step_session_host() -> Option<Arc<dyn StepSessionHost>> {
+    step_session_host_slot().lock_or_recover().clone()
+}
+
+pub fn on_step_activity(
+    tab_id: &str,
+    usage: Option<HostStepUsage>,
+    total_cost_usd: Option<f64>,
+) {
+    let observer = step_session_observer_slot().lock_or_recover().clone();
+    if let Some(observer) = observer {
+        observer.on_step_activity(tab_id, usage, total_cost_usd);
+    }
+}
+
+pub fn on_step_approval_changed(tab_id: &str, waiting: bool, tool: Option<String>) {
+    let observer = step_session_observer_slot().lock_or_recover().clone();
+    if let Some(observer) = observer {
+        observer.on_step_approval_changed(tab_id, waiting, tool);
+    }
+}
+
+pub fn on_step_turn_end(tab_id: &str, final_text: &str, is_error: bool, hit_limit: bool) {
+    let observer = step_session_observer_slot().lock_or_recover().clone();
+    if let Some(observer) = observer {
+        observer.on_step_turn_end(tab_id, final_text, is_error, hit_limit);
+    }
+}
+
+pub fn on_step_exit(
+    tab_id: &str,
+    code: Option<i32>,
+    stderr_tail: &str,
+    reason: &str,
+    last_text: &str,
+) {
+    let observer = step_session_observer_slot().lock_or_recover().clone();
+    if let Some(observer) = observer {
+        observer.on_step_exit(tab_id, code, stderr_tail, reason, last_text);
+    }
+}

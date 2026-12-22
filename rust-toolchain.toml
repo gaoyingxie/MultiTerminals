@@ -1,0 +1,4 @@
+[toolchain]
+# gpui 0.3.0 (gpui-macros / gpui-pre-macros) needs Rust 1.100+ for
+# `str::trim_prefix_suffix` and `std::mem::DropGuard`.
+channel = "1.100.1"

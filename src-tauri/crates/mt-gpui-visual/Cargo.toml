@@ -1,0 +1,23 @@
+[package]
+name = "mt-gpui-visual"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "MultiTerminals' GPUI Plan B HTML visual preview window (single-instance modal WebView)"
+
+[lib]
+name = "mt_gpui_visual"
+path = "src/lib.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-kit = "1.0.0"
+gpui-component = "1.0.0"
+gpui-webview = "1.0.0"
+wry = "0.57.3"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mt-core = { path = "../mt-core" }
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-chat-model = { path = "../mt-gpui-chat-model" }

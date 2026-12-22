@@ -1,0 +1,51 @@
+[workspace]
+# The workspace root is also the thin `multiterminals` package: its binary is the
+# production GPUI entry point (src/main.rs -> mt-gpui-app::app::run), so
+# `cargo build -p multiterminals` produces target/release/multiterminals.exe —
+# the name the npm CLI and installer contract expect.
+#
+# daemon/ owns the ptys and must NOT link GPUI (see its own manifest);
+# protocol/ is the wire format shared by the app and the daemon.
+members = ["daemon", "protocol", "crates/mt-host", "crates/mt-core", "crates/mt-workspace-model", "crates/mt-gpui-theme", "crates/mt-gpui-ui", "crates/mt-gpui-chat-model", "crates/mt-gpui-chat", "crates/mt-gpui-terminal", "crates/mt-gpui-app", "crates/mt-gpui-shell", "crates/mt-gpui-workflows", "crates/mt-gpui-visual", "crates/mt-gpui-bots", "crates/mt-gpui-groups", "plugins/mt-plugin-bots", "plugins/mt-plugin-groups", "plugins/mt-plugin-workflows"]
+
+# One profile for the whole workspace, and `panic` is deliberately NOT set.
+#
+# `panic = "abort"` would shave a little off both binaries. It is wrong for the
+# daemon: with abort, a panic in one client's connection thread takes the whole
+# process down and with it every pty it owns — every running build, watcher and
+# agent. The daemon's entire reason to exist is that terminals outlive the things
+# talking to them, and the Node daemon this replaces survived uncaught exceptions
+# on purpose for that same reason (docs/tauri-migration-phase1.md).
+#
+# Cargo does not allow `panic` in a per-package profile override, so the choice is
+# workspace-wide. A few hundred KB off the app is not worth a daemon that dies
+# because one connection misbehaved.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = true
+
+# Keep terminal VT parsing / grid rendering hot paths at full speed (small
+# crates, ~0.4 MB combined) while UI / cold paths optimize aggressively for size.
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+[profile.release.package.vte]
+opt-level = 3
+
+[profile.release.package.mt-gpui-terminal]
+opt-level = 3
+
+[profile.release.package.multiterminals-daemon]
+opt-level = "s"
+
+[package]
+name = "multiterminals"
+version = "1.0.1"
+edition = "2021"
+publish = false
+description = "A Windows terminal workspace that keeps your shells alive — GPUI native shell (v1)"
+
+[dependencies]
+mt-gpui-app = { path = "crates/mt-gpui-app" }

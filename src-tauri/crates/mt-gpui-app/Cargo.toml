@@ -1,0 +1,59 @@
+[package]
+name = "mt-gpui-app"
+version = "1.0.1"
+edition = "2021"
+publish = false
+description = "MultiTerminals' GPUI application shell (Phase 1 skeleton)"
+
+[lib]
+name = "mt_gpui_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "multiterminals-gpui"
+path = "src/main.rs"
+
+[features]
+test-fixtures = ["mt-gpui-bots/test-fixtures", "mt-gpui-workflows/test-fixtures"]
+
+[dependencies]
+gpui = "0.3.0"
+gpui-kit = "1.0.0"
+gpui-component = "1.0.0"
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-ui = { path = "../mt-gpui-ui" }
+mt-workspace-model = { path = "../mt-workspace-model" }
+mt-core = { path = "../mt-core" }
+mt-gpui-terminal = { path = "../mt-gpui-terminal" }
+mt-gpui-chat = { path = "../mt-gpui-chat" }
+mt-gpui-visual = { path = "../mt-gpui-visual" }
+mt-gpui-bots = { path = "../mt-gpui-bots" }
+mt-gpui-groups = { path = "../mt-gpui-groups" }
+mt-gpui-workflows = { path = "../mt-gpui-workflows" }
+mt-gpui-shell = { path = "../mt-gpui-shell" }
+notify-rust = { version = "4", default-features = false }
+mt-plugin-bots = { path = "../../plugins/mt-plugin-bots" }
+mt-plugin-groups = { path = "../../plugins/mt-plugin-groups" }
+mt-plugin-workflows = { path = "../../plugins/mt-plugin-workflows" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Flume 0.12 is the version already resolved in the workspace lockfile; the
+# bridge only needs unbounded MPMC channels + async `recv_async` wakeups.
+flume = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+rfd = { version = "0.16", default-features = false }
+open = "5"
+arboard = "3"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Media_Audio",
+] }
+
+[dev-dependencies]
+mt-gpui-bots = { path = "../mt-gpui-bots", features = ["test-fixtures"] }
+mt-gpui-workflows = { path = "../mt-gpui-workflows", features = ["test-fixtures"] }

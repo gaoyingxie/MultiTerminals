@@ -1,0 +1,27 @@
+[package]
+name = "mt-gpui-workflows"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "GPUI Workflows workspace: templates, runs, DAG canvas, inspector and pure model"
+
+[features]
+test-fixtures = []
+
+[[example]]
+name = "headless_smoke"
+path = "examples/headless_smoke.rs"
+required-features = ["test-fixtures"]
+
+[dependencies]
+gpui = "0.3.0"
+gpui-component = "1.0.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flume = "0.12"
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-ui = { path = "../mt-gpui-ui" }
+mt-gpui-chat = { path = "../mt-gpui-chat" }
+mt-host = { path = "../mt-host" }
+# From crates/mt-gpui-workflows the plugin crate is two levels up.
+mt-plugin-workflows = { path = "../../plugins/mt-plugin-workflows" }

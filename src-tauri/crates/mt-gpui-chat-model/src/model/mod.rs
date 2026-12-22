@@ -1,0 +1,30 @@
+//! Protocol and model modules ported from `src/renderer/chat-*.ts`.
+
+pub mod approval;
+pub mod at_rest;
+pub mod capabilities;
+pub mod capabilities_panel;
+pub mod claude;
+pub mod codex;
+pub mod context;
+pub mod continuation;
+pub mod delivery;
+pub mod find;
+pub mod fork;
+pub mod journal;
+pub mod mcp_panel;
+pub mod persist;
+pub mod protocol;
+pub mod quote;
+pub mod reply;
+pub mod resources;
+pub mod startup;
+pub mod rewind;
+pub mod rpc;
+pub mod session;
+pub mod signin;
+pub mod task_dock;
+pub mod timeline;
+pub mod transcript_follow;
+pub mod types;
+pub(crate) mod util;

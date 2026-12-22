@@ -1,0 +1,19 @@
+[package]
+name = "mt-gpui-terminal"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "GPUI terminal core: alacritty_terminal VT emulation, theme colours, key encoding and grid element"
+
+[dependencies]
+gpui = "0.3.0"
+alacritty_terminal = "0.26.0"
+unicode-width = "0.2"
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-workspace-model = { path = "../mt-workspace-model" }
+mt-core = { path = "../mt-core" }
+# The core clipboard crate reads text, bitmaps and CF_HDROP/file lists. The shell
+# already compiles arboard (and its image-data default feature); pinning it here
+# keeps the terminal's paste path self-contained for any host embedding TerminalView.
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }

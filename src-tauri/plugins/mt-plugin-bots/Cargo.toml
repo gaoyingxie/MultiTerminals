@@ -1,0 +1,30 @@
+[package]
+name = "mt-plugin-bots"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Autonomous local Bots plugin for MultiTerminals"
+
+[dependencies]
+mt-host = { path = "../../crates/mt-host" }
+flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls",
+    "rustls-native-certs",
+    "system-proxy",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Time",
+] }

@@ -1,0 +1,20 @@
+[package]
+name = "multiterminals-protocol"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "The wire protocol, shared by the app and the daemon"
+
+# A workspace member rather than a module of either end, and that is the point.
+# Phase 1 gave the daemon its own copy because the app was still Electron and
+# TypeScript; now that both ends are Rust, a second copy would be two definitions
+# of one wire format drifting apart inside a single language — which is worse than
+# the cross-language case, because nothing about it LOOKS like a seam.
+#
+# Deliberately no dependencies beyond serde: no Tauri (the daemon must not link
+# it), no portable-pty (the app must not), no `windows-sys`. Anything that needs
+# any of those belongs in the end that owns it.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

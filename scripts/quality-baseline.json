@@ -1,0 +1,10 @@
+{
+  "unwrap_expect_max": 1,
+  "max_prod_lines": 139606,
+  "default_file_lines": 2500,
+  "max_oversized_files": 1,
+  "max_file_lines": 2728,
+  "file_lines": {
+    "src-tauri/plugins/mt-plugin-bots/src/tests.rs": 2728
+  }
+}

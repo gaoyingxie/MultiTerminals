@@ -1,0 +1,11 @@
+[package]
+name = "mt-plugin-workflows"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Reusable multi-agent workflow DAG plugin for MultiTerminals"
+
+[dependencies]
+mt-host = { path = "../../crates/mt-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

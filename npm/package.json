@@ -1,0 +1,35 @@
+{
+  "name": "multi-terminals",
+  "version": "1.0.1",
+  "description": "A lightweight Windows workspace for multiple terminal projects: closing the window does not end your terminals",
+  "keywords": [
+    "terminal",
+    "workspace",
+    "windows",
+    "gpui",
+    "shell",
+    "pty"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "multi-terminals": "bin/multi-terminals.mjs"
+  },
+  "files": [
+    "bin/",
+    "*.exe",
+    "CHANGELOG.md"
+  ],
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "prepack": "node ../scripts/sync-npm-package.mjs"
+  }
+}

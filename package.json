@@ -1,0 +1,49 @@
+{
+  "name": "multi-terminals",
+  "productName": "MultiTerminals",
+  "version": "1.0.1",
+  "description": "Lightweight multi-project terminal workspace",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "keywords": [
+    "terminal",
+    "workspace",
+    "windows",
+    "gpui",
+    "pty"
+  ],
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "npm run test:quality && npm run test:repo-invariants && npm run test:gpui-packaging && npm run test:readme-version && npm run test:doc-paths && npm run test:pi-chat && npm run test:pi-title && npm run test:pi-status && npm run test:pi-orch && npm run test:pi-readonly-gate && npm run test:pi-visuals && npm run test:eval-bots && npm run test:mt-bot-cli",
+    "verify": "npm test && npm run typecheck",
+    "build": "node scripts/package-gpui.mjs",
+    "release:collect": "node scripts/collect-release.mjs",
+    "release:npm": "node scripts/release-npm.mjs",
+    "release:npm:publish": "node scripts/release-npm.mjs --publish",
+    "build:gpui-installer": "node scripts/package-gpui.mjs",
+    "daemon:stop": "node scripts/daemon-stop.mjs",
+    "test:daemon-grid": "node tests/test-daemon-grid.mjs",
+    "test:quality": "node scripts/check-quality.mjs && node tests/test-quality.mjs",
+    "test:install": "node tests/test-install.mjs",
+    "test:gpui-packaging": "node tests/test-gpui-packaging.mjs",
+    "test:repo-invariants": "node tests/test-repo-invariants.mjs",
+    "test:readme-version": "node --experimental-strip-types tests/test-readme-version.ts",
+    "test:doc-paths": "node --experimental-strip-types tests/test-doc-paths.ts",
+    "test:eval-bots": "node --experimental-strip-types tests/test-eval-bots.ts",
+    "test:mt-bot-cli": "node --test tests/test-mt-bot-cli.mjs",
+    "test:pi-chat": "node --experimental-strip-types tests/test-pi-chat.ts",
+    "test:pi-title": "node --experimental-strip-types tests/test-pi-title.ts",
+    "test:pi-status": "node --experimental-strip-types tests/test-pi-status.ts",
+    "test:pi-orch": "node --experimental-strip-types tests/test-pi-orch.ts",
+    "test:pi-readonly-gate": "node --experimental-strip-types tests/test-pi-readonly-gate.ts",
+    "test:pi-visuals": "node --experimental-strip-types tests/test-pi-visuals.ts",
+    "typecheck": "tsc --noEmit -p tests/tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}

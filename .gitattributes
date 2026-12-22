@@ -1,0 +1,19 @@
+# Normalise line endings in the repository.
+#
+# Without this, Git on Windows stores LF but checks out CRLF (core.autocrlf),
+# which silently breaks any tool that matches text by "\n" — including the
+# patch-style edits used on the scripts in here.
+* text=auto eol=lf
+
+# Windows batch files must stay CRLF to run correctly.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# The NSIS language files stay CRLF (the BOM is added by Tauri, never committed).
+*.nsh text eol=crlf
+
+# Binary-ish assets: never touch these.
+*.png binary
+*.ico binary
+*.icns binary
+*.node binary

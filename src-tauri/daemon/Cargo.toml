@@ -1,0 +1,41 @@
+[package]
+name = "multiterminals-daemon"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Owns the ptys so they outlive the window — see docs/tauri-migration.md"
+
+# The wire protocol, defined in the `multiterminals-protocol` crate beside this one.
+# It speaks the same protocol the Node daemon did, which is what let the cutover be
+# verified against a running app instead of rewriting both ends at once; that app is
+# gone (901a2ba), so the acceptance test is `npm run test:daemon` against the real
+# shell.
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The wire protocol, shared with the app. It used to be a module of this package
+# (`src/protocol.rs`) — correct while the app was still Electron and TypeScript,
+# because then the copy was a translation. Now that both ends are Rust it is one
+# definition with two readers, and it lives in the workspace member that links
+# neither Tauri nor portable-pty.
+multiterminals-protocol = { path = "../protocol" }
+# Same choice the spike made: WezTerm's crate, MIT, and WezTerm drives ConPTY on
+# Windows through it.
+portable-pty = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+# Named pipes, directly. The iOS/Android/… features are Windows-only anyway, and
+# going straight to CreateNamedPipeW means the pipe path is exactly the string
+# Node's `net` server would have created — no crate's naming convention to
+# discover, and no dependency whose behaviour can drift.
+windows-sys = { version = "0.61", features = [
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Console",
+] }

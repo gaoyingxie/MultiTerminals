@@ -1,0 +1,19 @@
+[package]
+name = "mt-gpui-groups"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "GPUI Bot Groups views and pure model wired to mt-plugin-groups"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-component = "1.0.0"
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-ui = { path = "../mt-gpui-ui" }
+mt-gpui-chat = { path = "../mt-gpui-chat" }
+mt-host = { path = "../mt-host" }
+mt-plugin-groups = { path = "../../plugins/mt-plugin-groups" }
+mt-plugin-bots = { path = "../../plugins/mt-plugin-bots" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flume = "0.12"

@@ -1,0 +1,11 @@
+[package]
+name = "mt-gpui-theme"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Graphite design system for MultiTerminals' GPUI UI"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-component = "1.0.0"
+gpui-kit = "1.0.0"

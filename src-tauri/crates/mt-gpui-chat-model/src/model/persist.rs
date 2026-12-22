@@ -1,0 +1,526 @@
+//! Persisted chat session records and transcript replay.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::claude::claude_history_records;
+use super::codex::codex_rollout_records;
+use super::session::ChatDrafts;
+use super::timeline::{cap_tool_output, ChatToolState};
+use super::types::{ChatImage, ChatPermission, JournalRecord};
+use crate::message::{ChatMessage, MessageStatus, Role};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedChatSession {
+    pub id: String,
+    #[serde(default)] pub cwd: String,
+    #[serde(default)] pub agent: String,
+    #[serde(default)] pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub title_auto: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_permission: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_draft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_drafts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_draft_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chat_delivery_ledger: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub side: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub side_ordinal: Option<u32>,
+}
+
+impl PersistedChatSession {
+    pub fn surface_of(&self) -> &'static str { if self.surface.as_deref() == Some("chat") { "chat" } else { "tui" } }
+    pub fn permission(&self) -> ChatPermission { super::types::permission_of(self.chat_permission.as_deref()) }
+    pub fn drafts(&self) -> ChatDrafts {
+        ChatDrafts::restore(self.chat_drafts.as_deref().unwrap_or(&[]), self.chat_draft_index.unwrap_or(0), self.chat_draft.as_deref())
+    }
+    pub fn set_drafts(&mut self, drafts: &ChatDrafts) {
+        let active = drafts.current().to_string();
+        self.chat_drafts = Some(drafts.tabs().to_vec());
+        self.chat_draft_index = Some(drafts.index() as u32);
+        self.chat_draft = (!active.is_empty()).then_some(active);
+    }
+    pub fn set_model(&mut self, model: Option<&str>) {
+        self.chat_model = model.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+    }
+    pub fn set_title(&mut self, title: &str, auto: bool) {
+        if self.title_auto == Some(false) && auto { return; }
+        self.title = title.into();
+        self.title_auto = Some(auto);
+    }
+}
+
+pub fn pi_messages_records(messages: &[Value]) -> Vec<JournalRecord> {
+    messages.iter().filter(|m| m.is_object()).map(|m| JournalRecord::new("message").with("message", m.clone())).collect()
+}
+
+pub fn replay_records(agent: &str, transcript: &str) -> Vec<JournalRecord> {
+    match agent {
+        "claude" => claude_history_records(transcript),
+        "codex" => codex_rollout_records(transcript),
+        _ => replay_pi_records(transcript),
+    }
+}
+
+fn replay_pi_records(transcript: &str) -> Vec<JournalRecord> {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() { return Vec::new(); }
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(msgs)) = serde_json::from_str::<Value>(trimmed) { return pi_messages_records(&msgs); }
+    }
+    transcript.split('\n').filter_map(|line| {
+        let v = serde_json::from_str::<Value>(line.trim()).ok()?;
+        if v.get("type").and_then(Value::as_str) == Some("message") {
+            v.get("message").map(|m| JournalRecord::new("message").with("message", m.clone()))
+        } else if v.get("role").is_some() {
+            Some(JournalRecord::new("message").with("message", v))
+        } else {
+            None
+        }
+    }).collect()
+}
+
+fn extract_content_text(content: Option<&Value>, include_thinking: bool) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => blocks.iter().filter_map(|b| match b {
+            Value::String(s) => Some(s.as_str()),
+            _ => match b.get("type").and_then(Value::as_str) {
+                Some("text") => b.get("text").and_then(Value::as_str),
+                Some("thinking") if include_thinking => b.get("thinking").and_then(Value::as_str),
+                _ => None,
+            },
+        }).collect(),
+        Some(Value::Object(o)) if !include_thinking => o.get("text").and_then(Value::as_str).unwrap_or("").into(),
+        _ => String::new(),
+    }
+}
+
+pub fn content_text(content: Option<&Value>) -> String { extract_content_text(content, true) }
+
+fn content_images(content: Option<&Value>) -> Vec<ChatImage> {
+    let Some(Value::Array(blocks)) = content else { return Vec::new(); };
+    blocks.iter().filter_map(|b| {
+        if b.get("type").and_then(Value::as_str) != Some("image") { return None; }
+        let data = b.get("data").and_then(Value::as_str)?;
+        let mime = b.get("mimeType").or_else(|| b.pointer("/source/media_type")).and_then(Value::as_str).unwrap_or("image/png");
+        Some(ChatImage::new(data, mime))
+    }).collect()
+}
+
+fn ts_of(r: &JournalRecord) -> Option<i64> { r.num_field("ts").filter(|t| *t > 0.0).map(|t| t as i64) }
+
+pub fn content_thinking(content: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(blocks)) = content else { return Vec::new(); };
+    blocks.iter().filter_map(|b| {
+        if !matches!(b.get("type").and_then(Value::as_str), Some("thinking" | "reasoning")) { return None; }
+        b.get("thinking").or_else(|| b.get("text")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    }).collect()
+}
+
+fn content_tool_calls(content: Option<&Value>) -> Vec<(String, String, Option<Value>)> {
+    let Some(Value::Array(blocks)) = content else { return Vec::new(); };
+    blocks.iter().filter_map(|b| {
+        if b.get("type").and_then(Value::as_str) != Some("toolCall") { return None; }
+        Some((b.get("id").and_then(Value::as_str)?.into(), b.get("name").and_then(Value::as_str).unwrap_or("tool").into(), b.get("arguments").cloned()))
+    }).collect()
+}
+
+pub fn journal_result_diff(v: Option<&Value>) -> String {
+    v.and_then(|v| v.get("details").or_else(|| v.pointer("/result/details")))
+        .and_then(|d| d.get("diff")).and_then(Value::as_str).unwrap_or("").into()
+}
+
+fn push_tool_start(messages: &mut Vec<ChatMessage>, id: &str, name: &str, args: Option<&Value>, ts: Option<i64>) {
+    let name = if name.is_empty() { "tool" } else { name };
+    if let Some(existing) = messages.iter_mut().rev().find(|m| m.role == Role::Tool && m.tool.as_ref().is_some_and(|t| t.id == id)) {
+        if let Some(t) = existing.tool.as_mut() {
+            if t.name.is_empty() { t.name = name.into(); }
+            if let Some(a) = args { t.args = Some(a.clone()); }
+            t.running = true;
+        }
+        existing.status = MessageStatus::Streaming;
+        return;
+    }
+    let mut tool = ChatToolState::new(id, name);
+    tool.args = args.cloned();
+    let mut row = ChatMessage::new(Role::Tool, format!("Tool: {name}")).with_status(MessageStatus::Streaming).with_tool(tool);
+    if let Some(ts) = ts { row = row.with_timestamp_ms(ts); }
+    messages.push(row);
+}
+
+fn finish_tool_row(messages: &mut Vec<ChatMessage>, id: &str, name: &str, result_val: Option<&Value>, output: String, is_error: bool) {
+    let idx = (!id.is_empty())
+        .then(|| messages.iter().rposition(|m| m.role == Role::Tool && m.tool.as_ref().is_some_and(|t| t.id == id)))
+        .flatten()
+        .or_else(|| messages.iter().rposition(|m| m.role == Role::Tool && m.tool.as_ref().is_some_and(|t| t.running)))
+        .unwrap_or_else(|| { push_tool_start(messages, id, name, None, None); messages.len() - 1 });
+    let diff = journal_result_diff(result_val);
+    let details = result_val.and_then(|v| v.get("details").or_else(|| v.pointer("/result/details")))
+        .filter(|d| d.get("tasks").is_some_and(Value::is_array) || d.get("goal").is_some_and(Value::is_object)).cloned();
+    let msg = &mut messages[idx];
+    if let Some(t) = msg.tool.as_mut() {
+        t.running = false; t.is_error = is_error;
+        if !output.is_empty() { t.output = cap_tool_output(&output); }
+        if !diff.is_empty() { t.diff = diff; }
+        if details.is_some() { t.details = details; }
+    }
+    msg.status = if is_error { MessageStatus::Error } else { MessageStatus::Complete };
+    msg.text = if output.is_empty() { format!("Tool: {name}") } else { format!("Tool: {name} → {}", &output[..output.floor_char_boundary(output.len().min(400))]) };
+}
+
+fn build_row(role: Role, text: String, r: &JournalRecord, images: Vec<ChatImage>) -> ChatMessage {
+    let mut row = ChatMessage::new(role, text).with_status(MessageStatus::Complete);
+    if let Some(id) = r.get("messageId").and_then(Value::as_str) { row = row.with_id(id); }
+    if !images.is_empty() { row = row.with_images(images); }
+    if let Some(ts) = ts_of(r) { row = row.with_timestamp_ms(ts); }
+    row
+}
+
+pub fn records_to_messages(records: &[JournalRecord]) -> Vec<ChatMessage> {
+    let mut messages = Vec::new();
+    for r in records {
+        match r.kind.as_str() {
+            "message" => {
+                let Some(m) = r.get("message") else { continue; };
+                let (role, content) = (m.get("role").and_then(Value::as_str).unwrap_or("assistant"), m.get("content"));
+                let (text, imgs) = (content_text(content), content_images(content));
+                if text.trim().is_empty() && imgs.is_empty() { continue; }
+                match role {
+                    "user" if !text.contains("[Request interrupted by user]") => messages.push(build_row(Role::User, text, r, imgs)),
+                    "assistant" => {
+                        for th in content_thinking(content) { messages.push(ChatMessage::new(Role::Reasoning, th).with_status(MessageStatus::Complete)); }
+                        messages.push(build_row(Role::Assistant, extract_content_text(content, false), r, imgs));
+                        for (id, name, args) in content_tool_calls(content) { push_tool_start(&mut messages, &id, &name, args.as_ref(), ts_of(r)); }
+                    }
+                    "toolResult" => {
+                        let id = m.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                        if !id.is_empty() {
+                            finish_tool_row(&mut messages, id, m.get("toolName").and_then(Value::as_str).unwrap_or("tool"),
+                                Some(m), text, m.get("isError").and_then(Value::as_bool) == Some(true));
+                        }
+                    }
+                    "system" => messages.push(ChatMessage::new(Role::System, text).with_status(MessageStatus::Complete)),
+                    _ => {}
+                }
+            }
+            "text_delta" | "text_end" => {
+                let is_delta = r.kind == "text_delta";
+                let text = r.str_field(if is_delta { "delta" } else { "text" });
+                if text.is_empty() { continue; }
+                if matches!(r.str_field("channel"), "reasoning" | "thinking") {
+                    let (mid, block) = (r.str_field("messageId"), r.num_field("blockIndex").unwrap_or(0.0) as i64);
+                    let key = if mid.is_empty() { format!("reasoning:{block}") } else { format!("{mid}:reasoning:{block}") };
+                    let status = if is_delta { MessageStatus::Streaming } else { MessageStatus::Complete };
+                    if let Some(last) = messages.iter_mut().rev().find(|m| m.role == Role::Reasoning && m.id.as_deref() == Some(key.as_str())) {
+                        if is_delta { last.text.push_str(text); } else { last.text = text.into(); }
+                        last.status = status;
+                    } else {
+                        let mut row = ChatMessage::new(Role::Reasoning, text).with_id(key).with_status(status);
+                        if let Some(ts) = ts_of(r) { row = row.with_timestamp_ms(ts); }
+                        messages.push(row);
+                    }
+                    continue;
+                }
+                let last_asst = messages.last().is_some_and(|m| m.role == Role::Assistant && m.status == MessageStatus::Complete);
+                if last_asst && is_delta { if let Some(last) = messages.last_mut() { last.text.push_str(text); } }
+                else if !is_delta && !last_asst { messages.push(ChatMessage::new(Role::Assistant, text)); }
+            }
+            "tool_start" => {
+                let id = match r.str_field("toolCallId") { "" => "tool", s => s };
+                let name = match r.str_field("toolName") { "" => "tool", s => s };
+                push_tool_start(&mut messages, id, name, r.get("args"), ts_of(r));
+            }
+            "tool_update" => {
+                let id = r.str_field("toolCallId");
+                let partial = r.get("partialResult").map(content_text_nonempty).unwrap_or_default();
+                if !id.is_empty() && !partial.is_empty() {
+                    if let Some(last) = messages.iter_mut().rev().find(|m| m.role == Role::Tool && m.tool.as_ref().is_some_and(|t| t.id == id)) {
+                        if let Some(t) = last.tool.as_mut() { t.output = cap_tool_output(&partial); }
+                        last.text = format!("Tool: {}", &partial[..partial.floor_char_boundary(partial.len().min(400))]);
+                    }
+                }
+            }
+            "tool_end" => {
+                let id = r.str_field("toolCallId");
+                let name = match r.str_field("toolName") { "" => "tool", s => s };
+                if !id.is_empty() && !messages.iter().any(|m| m.role == Role::Tool && m.tool.as_ref().is_some_and(|t| t.id == id)) {
+                    push_tool_start(&mut messages, id, name, r.get("args"), ts_of(r));
+                }
+                let rv = r.get("result").or_else(|| r.get("output"));
+                finish_tool_row(&mut messages, id, name, rv, rv.map(content_text_nonempty).unwrap_or_default(), r.bool_field("isError") == Some(true));
+            }
+            "error" => {
+                let msg = match r.str_field("message") { "" => r.str_field("text"), s => s };
+                let text = if msg.is_empty() { "The agent reported an error." } else { msg };
+                messages.push(ChatMessage::new(Role::System, format!("Error: {text}")).with_status(MessageStatus::Error));
+            }
+            "notice" | "compaction_end" => {
+                let text = match r.str_field("text") { "" => r.str_field("summary"), s => s };
+                if !text.is_empty() { messages.push(ChatMessage::new(Role::System, text)); }
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
+fn content_text_nonempty(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => o.get("content").map(|c| content_text(Some(c)))
+            .unwrap_or_else(|| o.get("output").or_else(|| o.get("text")).and_then(Value::as_str).unwrap_or("").into()),
+        Value::Array(_) => content_text(Some(value)),
+        _ => String::new(),
+    }
+}
+
+pub fn replay_messages(agent: &str, transcript: &str) -> Vec<ChatMessage> { records_to_messages(&replay_records(agent, transcript)) }
+pub fn replay_pi_messages(messages: &[Value]) -> Vec<ChatMessage> { records_to_messages(&pi_messages_records(messages)) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn persisted_session_round_trips_and_defaults_permission() {
+        let json = json!({
+            "id": "tab1",
+            "cwd": "C:/work",
+            "agent": "claude",
+            "title": "Hello",
+            "titleAuto": true,
+            "conversationId": "uuid",
+            "surface": "chat",
+            "chatModel": "sonnet",
+            "chatPermission": "plan",
+            "chatDraft": "draft text",
+            "chatDrafts": ["draft text", ""],
+            "chatDraftIndex": 0,
+            "chatEffort": "high"
+        });
+        let record: PersistedChatSession = serde_json::from_value(json).unwrap();
+        assert_eq!(record.surface_of(), "chat");
+        assert_eq!(record.permission(), ChatPermission::Plan);
+        assert_eq!(record.chat_model.as_deref(), Some("sonnet"));
+        let back = serde_json::to_value(&record).unwrap();
+        assert_eq!(back["conversationId"], "uuid");
+        assert_eq!(back["chatDraftIndex"], 0);
+        assert_eq!(back["titleAuto"], true);
+
+        let legacy = PersistedChatSession {
+            id: "tab2".into(),
+            chat_draft: Some("legacy".into()),
+            surface: Some("weird".into()),
+            ..Default::default()
+        };
+        assert_eq!(legacy.surface_of(), "tui");
+        assert_eq!(legacy.permission(), ChatPermission::BypassPermissions);
+        assert_eq!(legacy.drafts().current(), "legacy");
+        let invalid = PersistedChatSession {
+            chat_permission: Some("nope".into()),
+            ..Default::default()
+        };
+        assert_eq!(invalid.permission(), ChatPermission::AcceptEdits);
+    }
+
+    #[test]
+    fn persisted_session_draft_and_title_mutations() {
+        let mut record = PersistedChatSession::default();
+        let mut drafts = ChatDrafts::new();
+        drafts.set_current("first");
+        drafts.add();
+        drafts.set_current("second");
+        record.set_drafts(&drafts);
+        assert_eq!(record.chat_draft.as_deref(), Some("second"));
+        assert_eq!(record.chat_drafts.as_ref().unwrap().len(), 2);
+        assert_eq!(record.chat_draft_index, Some(1));
+        let restored = record.drafts();
+        assert_eq!(restored.tabs(), drafts.tabs());
+        assert_eq!(restored.index(), drafts.index());
+
+        record.set_model(Some(" sonnet "));
+        assert_eq!(record.chat_model.as_deref(), Some("sonnet"));
+        record.set_model(Some("  "));
+        assert!(record.chat_model.is_none());
+
+        record.set_title("First prompt", true);
+        assert_eq!(record.title_auto, Some(true));
+        // A seed never replaces a generated title.
+        record.set_title("Generated", true);
+        assert_eq!(record.title, "Generated");
+        // A rename by hand blocks auto titles.
+        record.set_title("My name", false);
+        assert_eq!(record.title, "My name");
+        record.set_title("Late seed", true);
+        assert_eq!(record.title, "My name");
+        assert_eq!(record.title_auto, Some(false));
+    }
+
+    #[test]
+    fn replay_pi_messages_builds_user_and_assistant_rows() {
+        let messages = vec![
+            json!({"role": "user", "content": "hello"}),
+            json!({"role": "assistant", "content": [{"type": "text", "text": "hi there"}]}),
+            json!({"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image", "data": "QUJD", "mimeType": "image/png"}]}),
+        ];
+        let rows = replay_pi_messages(&messages);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].role, Role::User);
+        assert_eq!(rows[0].text, "hello");
+        assert_eq!(rows[1].role, Role::Assistant);
+        assert_eq!(rows[1].text, "hi there");
+        assert_eq!(rows[2].images.len(), 1);
+        assert_eq!(rows[2].images[0].mime_type, "image/png");
+    }
+
+    #[test]
+    fn replay_pi_jsonl_accepts_entries_and_array() {
+        let jsonl = [
+            r#"{"type":"message","message":{"role":"user","content":"q1"}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a1"}]}}"#,
+            r#"{"role":"user","content":"q2"}"#,
+            "not json",
+        ]
+        .join("\n");
+        let rows = replay_messages("pi", &jsonl);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text, "q1");
+        assert_eq!(rows[1].text, "a1");
+        assert_eq!(rows[2].text, "q2");
+        let array = serde_json::to_string(&vec![json!({"role": "user", "content": "q"})]).unwrap();
+        assert_eq!(replay_messages("pi", &array).len(), 1);
+        assert!(replay_messages("pi", "").is_empty());
+    }
+
+    #[test]
+    fn replay_claude_transcript_into_messages() {
+        let lines = [
+            json!({"type":"user","uuid":"u1","timestamp":"2026-11-25T01:00:00.000Z","message":{"role":"user","content":"fix it"}}),
+            json!({"type":"assistant","timestamp":"2026-11-25T01:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"on it"}]}}),
+            json!({"type":"assistant","timestamp":"2026-11-25T01:00:02.000Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+            json!({"type":"user","timestamp":"2026-11-25T01:00:03.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let rows = replay_messages("claude", &lines);
+        // user prompt, assistant text, tool start, tool_end merged into the open tool row
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].role, Role::User);
+        assert_eq!(rows[0].text, "fix it");
+        assert_eq!(rows[0].id.as_deref(), Some("u1"));
+        assert_eq!(rows[1].role, Role::Assistant);
+        assert_eq!(rows[1].text, "on it");
+        assert_eq!(rows[2].role, Role::Tool);
+        assert_eq!(rows[2].status, MessageStatus::Complete);
+        assert!(rows[2].text.contains("Bash"));
+        assert!(rows[2].text.contains("ok"));
+    }
+
+    #[test]
+    fn replay_codex_rollout_into_messages() {
+        let lines = [
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":1000,"item":{"type":"UserMessage","client_id":"c1","content":[{"type":"text","text":"run tests"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:01.000Z","type":"event_msg","payload":{"type":"item_completed","completed_at_ms":2000,"item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"all green"}]}}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let records = replay_records("codex", &lines);
+        assert!(!records.is_empty());
+        let rows = records_to_messages(&records);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "run tests");
+        assert_eq!(rows[1].text, "all green");
+    }
+
+    #[test]
+    fn records_to_messages_handles_error_notice_and_tools() {
+        let records = vec![
+            JournalRecord::new("tool_start")
+                .with("toolName", "Read")
+                .with("ts", 1000.0),
+            JournalRecord::new("tool_end")
+                .with("toolName", "Read")
+                .with("result", json!({"content": "file body"}))
+                .with("isError", false),
+            JournalRecord::new("error").with("message", "boom"),
+            JournalRecord::new("notice").with("text", "hello"),
+            JournalRecord::new("message").with(
+                "message",
+                json!({"role": "user", "content": "[Request interrupted by user]"}),
+            ),
+        ];
+        let rows = records_to_messages(&records);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].role, Role::Tool);
+        assert_eq!(rows[0].status, MessageStatus::Complete);
+        assert!(rows[0].text.contains("file body"));
+        assert_eq!(rows[1].status, MessageStatus::Error);
+        assert!(rows[1].text.contains("boom"));
+        assert_eq!(rows[2].text, "hello");
+        assert_eq!(rows[0].timestamp_ms, Some(1000));
+    }
+
+    #[test]
+    fn persisted_record_round_trips_thinking_and_delivery_ledger() {
+        let mut record = PersistedChatSession {
+            id: "s_1".into(),
+            cwd: "C:/w".into(),
+            agent: "pi".into(),
+            title: "T".into(),
+            title_auto: Some(true),
+            conversation_id: Some("conv".into()),
+            surface: Some("chat".into()),
+            chat_model: Some("m".into()),
+            chat_permission: Some("acceptEdits".into()),
+            chat_provider: Some("p".into()),
+            chat_effort: Some("high".into()),
+            chat_thinking: Some("max".into()),
+            chat_delivery_ledger: Some(serde_json::json!({"version": 1, "agent": "pi"})),
+            side: Some(true),
+            side_ordinal: Some(2),
+            ..Default::default()
+        };
+        record.set_drafts(&ChatDrafts::restore(&["a".into(), "b".into()], 1, None));
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["chatThinking"], "max");
+        assert_eq!(json["chatDeliveryLedger"]["version"], 1);
+        let back: PersistedChatSession = serde_json::from_value(json).unwrap();
+        assert_eq!(back.chat_thinking.as_deref(), Some("max"));
+        assert_eq!(back.chat_delivery_ledger, record.chat_delivery_ledger);
+        assert_eq!(back.drafts().current(), "b");
+        // Missing new fields decode as None (older workspace.json stays valid).
+        let old: PersistedChatSession = serde_json::from_value(serde_json::json!({"id": "s"})).unwrap();
+        assert!(old.chat_thinking.is_none() && old.chat_delivery_ledger.is_none());
+    }
+
+    #[test]
+    fn replay_pi_thinking_stays_out_of_assistant_text() {
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "secret plan" },
+                { "type": "text", "text": "public answer" },
+                { "type": "toolCall", "id": "t1", "name": "read", "arguments": { "path": "a.rs" } }
+            ]
+        })];
+        let rows = replay_pi_messages(&messages);
+        assert_eq!(rows[0].role, Role::Reasoning);
+        assert_eq!(rows[0].text, "secret plan");
+        assert_eq!(rows[1].role, Role::Assistant);
+        assert_eq!(rows[1].text, "public answer");
+        assert_eq!(rows[2].role, Role::Tool);
+        assert_eq!(rows[2].tool.as_ref().unwrap().argument_summary(), "a.rs");
+    }
+
+}

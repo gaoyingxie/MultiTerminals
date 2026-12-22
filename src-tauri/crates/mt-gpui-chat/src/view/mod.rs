@@ -1,0 +1,908 @@
+//! GPUI chat view layer.
+//!
+//! [`ChatView`] is a GPUI entity rendering a virtualized message timeline
+//! (`gpui::list` + pure estimated layout metrics), streaming assistant markdown,
+//! the composer, panels and approval bar. It owns no protocol rules: host actions
+//! surface as [`ChatViewEvent`]s.
+
+pub mod attachment;
+pub mod links;
+pub mod markdown_view;
+pub mod paths;
+pub mod question_rail;
+pub mod selection_model;
+pub mod state;
+pub mod timeline_scroll;
+
+pub use mt_gpui_chat_model::subagent;
+pub use mt_gpui_chat_model::visual;
+
+mod chrome;
+mod composer;
+mod find_bar;
+mod image_preview;
+mod panels;
+mod run_cards;
+mod startup_card;
+mod subagent_sheet;
+mod thinking;
+mod timeline_row;
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, px, AnyElement, App, Context, Entity, EventEmitter, Image, ImageFormat,
+    KeyDownEvent, Render, Subscription, Window,
+};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::text::TextViewState;
+use mt_gpui_theme::GraphiteTheme;
+
+use crate::model::approval::TuiPermissionPrompt;
+use crate::model::quote::compose_quoted_prompt;
+use crate::model::reply::ChatReplyRef;
+use crate::model::task_dock::TaskSnapshot;
+use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatImage};
+use crate::view::attachment::AttachmentError;
+use crate::view::selection_model::{compose_row_selection, SelectionQuoteModel};
+use crate::view::visual::VisualDirective;
+
+pub use crate::model::task_dock::{TaskGoal, TaskItem, TaskSource, TaskStatus};
+pub use markdown_view::render_blocks;
+pub use state::{
+    build_display_rows, build_timeline, estimate_item_height, estimate_text_lines,
+    format_timestamp, ApprovalAction, ChatHintBar, ChatMessage, ChatState, ChatViewEvent,
+    ComposerPickerKind, DisplayRow, MessageStatus, Role, SubagentDetail, SubagentTarget,
+    TimelineItem, TimelineMetrics,
+};
+
+/// Bot persona shown in the chat header and empty state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatPersona {
+    pub name: String,
+    pub role: String,
+    pub avatar: String,
+    pub accent_color: String,
+    pub subtitle: Option<String>,
+}
+
+/// Compact picker metadata rendered inside the floating composer card footer.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComposerControls {
+    pub model_label: Option<String>,
+    pub thinking_label: Option<String>,
+    pub effort_label: Option<String>,
+    pub permission_label: Option<String>,
+}
+
+pub type AttachmentPicker = Rc<dyn Fn(&mut Window, &mut App) -> Vec<String>>;
+/// Host-rendered queue strip, positioned directly above the composer.
+pub type QueuePanelFactory = Rc<dyn Fn() -> AnyElement>;
+
+/// GPUI chat surface: timeline + composer + approval bar + overlays.
+pub struct ChatView {
+    pub(super) state: ChatState,
+    pub(super) theme: GraphiteTheme,
+    image_cache: HashMap<u64, Option<Arc<Image>>>,
+    pub(super) image_preview: Option<ChatImage>,
+    pub(super) code_cache: Arc<Mutex<HashMap<u64, crate::markdown::CodeBlock>>>,
+    pub(super) row_text_sig: HashMap<(usize, usize), u64>,
+    pub(super) session_generation: u64,
+    pub(super) composer_input: Entity<TextareaState>,
+    pub(super) approval_input: Entity<TextareaState>,
+    pub(super) approval_prompt_sig: Option<String>,
+    pub(super) timeline_scroll: timeline_scroll::TimelineScroll,
+    pub(super) cwd: String,
+    pub(super) home: Option<String>,
+    pub(super) subagent_stop_enabled: bool,
+    pub(super) find_input: Entity<InputState>,
+    file_index: Vec<String>,
+    commands: Vec<ChatCommand>,
+    live_commands: bool,
+    pub(super) selection: SelectionQuoteModel,
+    pub(super) row_text_views: HashMap<usize, Vec<Entity<TextViewState>>>,
+    pub(super) row_highlight_sig: HashMap<(usize, usize), u64>,
+    cached_questions_rev: u64,
+    cached_questions: Vec<question_rail::QuestionRow>,
+    pub(super) timeline_height: Rc<Cell<f32>>,
+    pub(super) rail_active: Option<usize>,
+    pub(super) rail_hover: Option<usize>,
+    pub(super) visible_range: Range<usize>,
+    scroll_handler_installed: bool,
+    pub(super) draft_tabs: Vec<String>,
+    pub(super) draft_index: usize,
+    pub(super) attachment_picker: Option<AttachmentPicker>,
+    pub(super) persona: Option<ChatPersona>,
+    pending_reset_inputs: bool,
+    pub(super) loading_history: bool,
+    show_header: bool,
+    pub(super) chat_width: Option<f32>,
+    pub(super) zoom: f32,
+    pub(super) composer_controls: ComposerControls,
+    queue_panel: Option<QueuePanelFactory>,
+    queue_panel_sig: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<ChatViewEvent> for ChatView {}
+
+impl ChatView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Message… (Enter to send, Shift+Enter for a new line)")
+                .submit_on_enter(true)
+                .auto_grow(1, 6)
+        });
+        let approval_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Custom answer…")
+                .submit_on_enter(true)
+                .auto_grow(1, 3)
+        });
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the transcript"));
+
+        let subscriptions = vec![
+            cx.subscribe_in(&composer_input, window, |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.state.set_composer_text(text.clone());
+                    this.state.reset_history_cursor();
+                    let files = (!this.file_index.is_empty()).then(|| this.file_index.clone());
+                    let (commands, live) = (this.commands.clone(), this.live_commands);
+                    this.state.refresh_completion(&text, text.len(), files.as_deref(), Some(&commands), live);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    if this.state.completion().is_some() {
+                        this.accept_completion(window, cx);
+                    } else if !*shift {
+                        this.submit(window, cx);
+                    }
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&find_input, window, |this: &mut ChatView, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.state.set_find_query(&query);
+                    if let Some(row) = this.state.find().current_row() { this.reveal_find_row(row); }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    let delta = if *shift { -1 } else { 1 };
+                    if let Some(row) = this.state.step_find(delta) { this.reveal_find_row(row); }
+                    cx.notify();
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&approval_input, window, |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().to_string();
+                    this.state.set_approval_custom_text(text);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } if !*shift => this.submit_approval_custom(window, cx),
+                _ => {}
+            }),
+        ];
+
+        Self {
+            state: ChatState::new(),
+            theme: GraphiteTheme::dark(),
+            image_cache: HashMap::new(),
+            image_preview: None,
+            code_cache: Arc::new(Mutex::new(HashMap::new())),
+            row_text_sig: HashMap::new(),
+            session_generation: 0,
+            composer_input,
+            approval_input,
+            approval_prompt_sig: None,
+            timeline_scroll: timeline_scroll::TimelineScroll::new(),
+            cwd: String::new(),
+            home: None,
+            subagent_stop_enabled: false,
+            find_input,
+            file_index: Vec::new(),
+            commands: Vec::new(),
+            live_commands: false,
+            selection: SelectionQuoteModel::new(),
+            row_text_views: HashMap::new(),
+            row_highlight_sig: HashMap::new(),
+            cached_questions_rev: 0,
+            cached_questions: Vec::new(),
+            timeline_height: Rc::new(Cell::new(0.0)),
+            rail_active: None,
+            rail_hover: None,
+            visible_range: 0..0,
+            scroll_handler_installed: false,
+            draft_tabs: vec![String::new()],
+            draft_index: 0,
+            attachment_picker: None,
+            persona: None,
+            pending_reset_inputs: false,
+            loading_history: false,
+            show_header: true,
+            chat_width: None,
+            zoom: 1.0,
+            composer_controls: ComposerControls::default(),
+            queue_panel: None,
+            queue_panel_sig: 0,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn state(&self) -> &ChatState { &self.state }
+    pub fn queue_panel_sig(&self) -> u64 { self.queue_panel_sig }
+    pub fn messages(&self) -> &[ChatMessage] { self.state.messages() }
+    pub fn composer_value(&self, cx: &App) -> String { self.composer_input.read(cx).value().to_string() }
+    pub fn theme(&self) -> &GraphiteTheme { &self.theme }
+    pub fn is_busy(&self) -> bool { self.state.is_busy() }
+    pub fn composer_input(&self) -> &Entity<TextareaState> { &self.composer_input }
+    pub fn cwd(&self) -> &str { &self.cwd }
+    pub fn notice(&self) -> Option<&str> { self.state.notice() }
+    pub fn persona(&self) -> Option<&ChatPersona> { self.persona.as_ref() }
+    pub fn background_tasks(&self) -> &[ChatBackgroundTask] { self.state.background_tasks() }
+    pub fn task_dock(&self) -> Option<&TaskSnapshot> { self.state.task_dock() }
+    pub fn task_dock_open(&self) -> bool { self.state.task_dock_open() }
+    pub fn subagent_sheet(&self) -> Option<&SubagentTarget> { self.state.subagent_sheet() }
+    pub fn subagent_detail(&self) -> Option<SubagentDetail> { self.state.subagent_detail() }
+    pub fn is_loading_history(&self) -> bool { self.loading_history }
+    pub fn chat_width(&self) -> Option<f32> { self.chat_width }
+    pub fn zoom(&self) -> f32 { self.zoom }
+    pub fn code_wrap(&self) -> bool { self.state.code_wrap() }
+    pub fn show_visual_source(&self) -> bool { self.state.show_visual_source() }
+
+    pub fn set_cwd(&mut self, cwd: impl Into<String>, cx: &mut Context<Self>) { self.cwd = cwd.into(); cx.notify(); }
+    pub fn set_home(&mut self, home: Option<String>, cx: &mut Context<Self>) { self.home = home; cx.notify(); }
+    pub fn set_persona(&mut self, persona: Option<ChatPersona>, cx: &mut Context<Self>) { self.persona = persona; cx.notify(); }
+    pub fn set_attachment_picker(&mut self, picker: Option<AttachmentPicker>) { self.attachment_picker = picker; }
+    pub fn set_background_tasks(&mut self, tasks: Vec<ChatBackgroundTask>, cx: &mut Context<Self>) { self.state.set_background_tasks(tasks); cx.notify(); }
+    pub fn set_task_dock(&mut self, dock: Option<TaskSnapshot>, cx: &mut Context<Self>) { self.state.set_task_dock(dock); cx.notify(); }
+    pub fn toggle_task_dock(&mut self, cx: &mut Context<Self>) { self.state.toggle_task_dock(); cx.notify(); }
+    pub fn close_subagent_sheet(&mut self, cx: &mut Context<Self>) { self.state.close_subagent_sheet(); cx.notify(); }
+    pub fn set_theme(&mut self, theme: GraphiteTheme, cx: &mut Context<Self>) { self.theme = theme; cx.notify(); }
+    pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) { self.state.toggle_code_wrap(); cx.notify(); }
+    pub fn toggle_visual_source(&mut self, cx: &mut Context<Self>) { self.state.toggle_visual_source(); cx.notify(); }
+    pub fn set_read_only(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_read_only(on); cx.notify(); }
+    pub fn set_approval(&mut self, prompt: Option<TuiPermissionPrompt>, cx: &mut Context<Self>) { self.state.set_approval(prompt); cx.notify(); }
+    pub fn clear_approval(&mut self, cx: &mut Context<Self>) { self.state.set_approval(None); cx.notify(); }
+    pub fn set_commands(&mut self, commands: Vec<ChatCommand>, live: bool) { self.commands = commands; self.live_commands = live; }
+    pub fn set_file_index(&mut self, files: Vec<String>) { self.file_index = files; }
+    pub fn set_reply_target(&mut self, reference: Option<ChatReplyRef>, cx: &mut Context<Self>) { self.state.set_reply_target(reference); cx.notify(); }
+    pub fn set_tps(&mut self, tps: Option<f64>, cx: &mut Context<Self>) { self.state.set_tps(tps); cx.notify(); }
+    pub fn set_following_terminal(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_following_terminal(on); cx.notify(); }
+    pub fn set_connection_closed(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_connection_closed(on); cx.notify(); }
+    pub fn set_notice(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) { self.state.set_notice(notice); cx.notify(); }
+    pub fn set_hint_bar(&mut self, hint: Option<ChatHintBar>, cx: &mut Context<Self>) { self.state.set_hint_bar(hint); cx.notify(); }
+    pub fn set_jump_target(&mut self, index: Option<usize>, cx: &mut Context<Self>) { self.state.set_jump_target(index); cx.notify(); }
+    pub fn set_read_only_messages(&mut self, messages: Vec<ChatMessage>, cx: &mut Context<Self>) { self.set_messages(messages, cx); }
+    pub fn set_selection_quote(&mut self, text: Option<String>, cx: &mut Context<Self>) { self.state.set_selection_quote(text); cx.notify(); }
+
+    pub fn set_context_meter(
+        &mut self,
+        tokens: u64,
+        window: u64,
+        percent: u64,
+        measured: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_context_meter(tokens, window, percent, measured);
+        cx.notify();
+    }
+
+    pub fn set_queue_panel(&mut self, sig: u64, panel: Option<QueuePanelFactory>, cx: &mut Context<Self>) {
+        if self.queue_panel_sig != sig || self.queue_panel.is_some() != panel.is_some() {
+            self.queue_panel_sig = sig;
+            self.queue_panel = panel;
+            cx.notify();
+        }
+    }
+
+    pub fn reset_session_view(&mut self, cx: &mut Context<Self>) {
+        self.state = ChatState::new();
+        self.clear_row_caches();
+        self.image_cache.clear();
+        self.image_preview = None;
+        self.draft_tabs = vec![String::new()];
+        self.draft_index = 0;
+        self.persona = None;
+        self.pending_reset_inputs = true;
+        self.loading_history = false;
+        self.queue_panel = None;
+        self.queue_panel_sig = 0;
+        self.timeline_scroll.reset_session();
+        cx.notify();
+    }
+
+    fn clear_row_caches(&mut self) {
+        self.cached_questions_rev = 0;
+        self.cached_questions.clear();
+        self.selection.clear();
+        self.row_text_views.clear();
+        self.row_highlight_sig.clear();
+        self.row_text_sig.clear();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.rail_active = None;
+        self.rail_hover = None;
+    }
+
+    fn finish_attach<E>(&mut self, result: Result<(), E>, msg: impl FnOnce(&E) -> String, cx: &mut Context<Self>) -> Result<(), E> {
+        match &result {
+            Ok(()) => self.state.clear_notice(),
+            Err(e) => self.state.set_notice(msg(e)),
+        }
+        cx.notify();
+        result
+    }
+
+    pub fn attach_image_bytes(
+        &mut self,
+        name: impl Into<String>,
+        mime_hint: Option<&str>,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) -> Result<(), AttachmentError> {
+        let res = self.state.attach_image_bytes(name, mime_hint, bytes);
+        self.finish_attach(res, |e| e.message().to_string(), cx)
+    }
+
+    pub fn attach_image_path(&mut self, path: &str, bytes: &[u8], cx: &mut Context<Self>) -> Result<(), AttachmentError> {
+        let res = self.state.attach_image_path(path, bytes);
+        self.finish_attach(res, |e| e.message().to_string(), cx)
+    }
+
+    pub fn attach_text_path(&mut self, path: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let res = self.state.attach_text_path(path);
+        self.finish_attach(res, Clone::clone, cx)
+    }
+
+    pub fn remove_image(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let removed = self.state.remove_image(index).is_some();
+        if removed { cx.notify(); }
+        removed
+    }
+
+    pub fn remove_text_attachment(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let removed = self.state.remove_text_attachment(index).is_some();
+        if removed { cx.notify(); }
+        removed
+    }
+
+    pub fn set_drafts(&mut self, tabs: Vec<String>, index: usize, cx: &mut Context<Self>) {
+        let tabs = if tabs.is_empty() { vec![String::new()] } else { tabs };
+        let index = index.min(tabs.len().saturating_sub(1));
+        if self.draft_tabs != tabs || self.draft_index != index {
+            self.draft_tabs = tabs;
+            self.draft_index = index;
+            cx.notify();
+        }
+    }
+
+    pub fn paste_file_paths(&mut self, paths: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.handle_pasted_paths(paths, cx) {
+            self.composer_input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    pub(super) fn handle_pasted_paths(&mut self, paths: &[String], cx: &mut Context<Self>) -> Option<String> {
+        if paths.is_empty() { return None; }
+        let mut text_paths = Vec::new();
+        for path in paths {
+            if attachment::mime_for_extension(path).is_some() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    match self.state.attach_image_path(path, &bytes) {
+                        Ok(()) => self.state.clear_notice(),
+                        Err(e) => self.state.set_notice(e.message()),
+                    }
+                    continue;
+                }
+            }
+            if std::path::Path::new(path).is_file() {
+                match self.state.attach_text_path(path) {
+                    Ok(()) => { self.state.clear_notice(); continue; }
+                    Err(msg) => self.state.set_notice(msg),
+                }
+            }
+            text_paths.push(path.clone());
+        }
+        let next = (!text_paths.is_empty()).then(|| {
+            let joined = attachment::format_pasted_paths(&text_paths);
+            let existing = self.composer_input.read(cx).value().to_string();
+            let text = attachment::join_pasted_text(&existing, &joined);
+            self.state.set_composer_text(text.clone());
+            text
+        });
+        cx.notify();
+        next
+    }
+
+    pub(super) fn gpui_image(&mut self, image: &ChatImage) -> Option<Arc<Image>> {
+        let key = image.content_hash();
+        if let Some(cached) = self.image_cache.get(&key) {
+            return cached.clone();
+        }
+        if self.image_cache.len() >= 128 { self.image_cache.clear(); }
+        let decoded = decode_gpui_image(image);
+        self.image_cache.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn display_questions(&mut self) -> &[question_rail::QuestionRow] {
+        let rev = self.state.timeline_revision();
+        if self.cached_questions_rev != rev {
+            self.cached_questions =
+                question_rail::collect_display_questions(self.state.timeline(), self.state.display_rows());
+            self.cached_questions_rev = rev;
+        }
+        &self.cached_questions
+    }
+
+    pub fn set_subagent_stop_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.subagent_stop_enabled != enabled { self.subagent_stop_enabled = enabled; cx.notify(); }
+    }
+
+    pub fn open_subagent_message(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let opened = self.state.open_subagent_message(index);
+        if opened { cx.notify(); }
+        opened
+    }
+
+    pub fn open_background_subagent(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let opened = self.state.open_background_subagent(id);
+        if opened { cx.notify(); }
+        opened
+    }
+
+    pub fn set_messages(&mut self, messages: Vec<ChatMessage>, cx: &mut Context<Self>) {
+        self.state.set_messages(messages);
+        self.image_preview = None;
+        self.clear_row_caches();
+        self.state.set_selection_quote(None);
+        let outcome = self.timeline_scroll.sync_replace(&self.state);
+        self.apply_scroll_outcome(outcome);
+        cx.notify();
+    }
+
+    pub fn patch_messages(&mut self, prefix_len: usize, tail: Vec<ChatMessage>, cx: &mut Context<Self>) {
+        if prefix_len == 0 {
+            self.set_messages(tail, cx);
+            return;
+        }
+        let preserved = self
+            .state
+            .timeline()
+            .iter()
+            .take_while(|item| item.indices.iter().all(|&i| i < prefix_len))
+            .count()
+            .saturating_sub(1);
+        self.state.patch_messages(prefix_len, tail);
+        self.row_text_views.retain(|&ix, _| ix < preserved);
+        self.row_highlight_sig.retain(|&(ix, _), _| ix < preserved);
+        self.row_text_sig.retain(|&(ix, _), _| ix < preserved);
+        let outcome = self.timeline_scroll.sync_patch(&self.state, prefix_len);
+        self.apply_scroll_outcome(outcome);
+        cx.notify();
+    }
+
+    pub fn scroll_timeline_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if delta.is_finite() && delta != 0.0 {
+            self.timeline_scroll.scroll_by(delta);
+            cx.notify();
+        }
+    }
+
+    pub fn push_text(&mut self, delta: &str, cx: &mut Context<Self>) {
+        self.state.push_text(delta);
+        let outcome = self.timeline_scroll.sync_streaming(&self.state);
+        self.apply_scroll_outcome(outcome);
+        cx.notify();
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.state.set_busy(busy);
+        self.sync_timeline_list();
+        cx.notify();
+    }
+
+    pub fn set_loading_history(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if self.loading_history != loading { self.loading_history = loading; cx.notify(); }
+    }
+
+    pub fn set_show_header(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_header != show { self.show_header = show; cx.notify(); }
+    }
+
+    pub fn set_chat_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let normalized = width.filter(|w| w.is_finite() && *w > 0.0);
+        if self.chat_width != normalized { self.chat_width = normalized; cx.notify(); }
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        if !zoom.is_finite() || zoom <= 0.0 { return; }
+        let clamped = zoom.clamp(0.6, 2.5);
+        if (self.zoom - clamped).abs() >= 0.001 { self.zoom = clamped; cx.notify(); }
+    }
+
+    pub fn set_composer_controls(&mut self, controls: ComposerControls, cx: &mut Context<Self>) {
+        if self.composer_controls != controls { self.composer_controls = controls; cx.notify(); }
+    }
+
+    pub fn choose_approval(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(action) = self.state.choose_approval(index) {
+            cx.emit(ChatViewEvent::Approval(action));
+            cx.notify();
+        }
+    }
+
+    pub fn submit_approval_custom_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        self.state.set_approval_custom_text(text);
+        if let Some(action) = self.state.submit_approval_custom() {
+            cx.emit(ChatViewEvent::Approval(action));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn cancel_approval(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.state.cancel_approval() {
+            cx.emit(ChatViewEvent::Approval(action));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_timeline_list(&mut self) {
+        let outcome = self.timeline_scroll.sync_general(&self.state);
+        self.apply_scroll_outcome(outcome);
+    }
+
+    fn apply_scroll_outcome(&mut self, outcome: timeline_scroll::SyncOutcome) {
+        if outcome.reset_to_bottom() || (outcome.following() && !self.state.is_pinned_to_bottom()) {
+            self.state.back_to_bottom();
+        }
+    }
+
+    pub(super) fn emit_open_visual(&mut self, visual: &VisualDirective, cx: &mut Context<Self>) {
+        cx.emit(ChatViewEvent::OpenVisual { file: visual.file.clone(), title: visual.title.clone() });
+    }
+
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer_input.read(cx).value().to_string();
+        self.state.set_composer_text(text);
+        if let Some(submission) = self.state.take_submission() {
+            self.composer_input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.emit(submission.into_event());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_approval_custom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.approval_input.read(cx).value().to_string();
+        self.state.set_approval_custom_text(text);
+        if let Some(action) = self.state.submit_approval_custom() {
+            self.approval_input.update(cx, |input, cx| input.set_value("", window, cx));
+            cx.emit(ChatViewEvent::Approval(action));
+            cx.notify();
+        }
+    }
+
+    pub fn set_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_composer_text(text);
+        self.composer_input.update(cx, |input, cx| input.set_value(text, window, cx));
+        self.state.close_completion();
+        cx.notify();
+    }
+
+    pub fn set_composer_draft(&mut self, draft: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.state.load_draft(draft);
+        self.composer_input.update(cx, |input, cx| input.set_value(&body, window, cx));
+        self.state.close_completion();
+        cx.notify();
+    }
+
+    pub fn draft_storage_text(&self, cx: &App) -> String {
+        let body = self.composer_input.read(cx).value();
+        compose_quoted_prompt(&body, self.state.pending_quotes())
+    }
+    pub fn insert_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.composer_input.read(cx).value().to_string();
+        if !next.is_empty() && !next.ends_with(char::is_whitespace) && !next.ends_with('\n') {
+            next.push(' ');
+        }
+        next.push_str(text);
+        self.set_composer_text(&next, window, cx);
+    }
+
+    pub fn quote_selection(&mut self, text: &str, label: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
+        if self.state.quote_selection(text, label).is_some() {
+            self.composer_input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<Entity<TextViewState>> =
+            self.row_text_views.values().flat_map(|v| v.iter().cloned()).collect();
+        for view in views {
+            view.update(cx, |state, cx| state.clear_selection(cx));
+        }
+        self.selection.clear();
+        self.state.set_selection_quote(None);
+        cx.notify();
+    }
+
+    fn schedule_selection_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        window.defer(cx, move |_, cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |this, cx| this.sync_selection_from_views(cx));
+            }
+        });
+    }
+
+    fn sync_selection_from_views(&mut self, cx: &mut Context<Self>) {
+        let mut rows: Vec<(usize, Vec<Entity<TextViewState>>)> =
+            self.row_text_views.iter().map(|(ix, v)| (*ix, v.clone())).collect();
+        rows.sort_by_key(|(ix, _)| *ix);
+        let mut model = SelectionQuoteModel::new();
+        for (ix, views) in rows {
+            let Some(item) = self.state.timeline().get(ix).cloned() else { continue };
+            let kind = self.selection_kind(&item);
+            let parts: Vec<String> = views.iter().map(|v| v.read_with(cx, |s, _| s.selected_text())).collect();
+            let text = compose_row_selection(parts.iter().map(String::as_str));
+            model.set_row(ix, kind, item.timestamp_ms, text.as_deref());
+        }
+        match model.quote() {
+            Some(q) => self.state.set_selection_quote_with_source(Some(q.text), Some(q.source)),
+            None => self.state.set_selection_quote(None),
+        }
+        self.selection = model;
+        cx.notify();
+    }
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.open_find();
+        self.find_input.update(cx, |i, cx| { i.set_value("", window, cx); i.focus(window, cx); });
+        cx.notify();
+    }
+
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.close_find();
+        self.find_input.update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub fn set_find_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.state.set_find_query(query);
+        if let Some(row) = self.state.find().current_row() { self.reveal_find_row(row); }
+        cx.notify();
+    }
+
+    pub fn step_find(&mut self, delta: i64, cx: &mut Context<Self>) {
+        if let Some(row) = self.state.step_find(delta) { self.reveal_find_row(row); }
+        cx.notify();
+    }
+
+    pub(super) fn reveal_find_row(&mut self, message_row: usize) {
+        if let Some(row) = self.state.display_row_for_message(message_row) {
+            self.state.set_pinned_to_bottom(false);
+            self.timeline_scroll.jump_to_row(row);
+        }
+    }
+
+    pub fn reply_to_message(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.reply_to_message(index) {
+            self.composer_input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn quote_message(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.quote_message(index).is_some() {
+            self.composer_input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.state.accept_completion() {
+            self.composer_input.update(cx, |i, cx| i.set_value(&text, window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn accept_completion_item(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.set_completion_index(index);
+        self.accept_completion(window, cx);
+    }
+
+    fn recall_history(&mut self, step: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.state.recall_history(step) {
+            self.composer_input.update(cx, |i, cx| i.set_value(&text, window, cx));
+            cx.notify();
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if self.image_preview.is_some() && key == "escape" {
+            cx.stop_propagation();
+            self.close_image_preview(cx);
+            return;
+        }
+        if ctrl && key.eq_ignore_ascii_case("f") {
+            cx.stop_propagation();
+            self.open_find(window, cx);
+            return;
+        }
+        if self.state.find().is_open() && key == "escape" {
+            cx.stop_propagation();
+            self.close_find(window, cx);
+            return;
+        }
+        if self.state.completion().is_some() {
+            match key {
+                "down" => { cx.stop_propagation(); self.state.move_completion(1); cx.notify(); return; }
+                "up" => { cx.stop_propagation(); self.state.move_completion(-1); cx.notify(); return; }
+                "tab" => { cx.stop_propagation(); self.accept_completion(window, cx); return; }
+                "escape" => { cx.stop_propagation(); self.state.close_completion(); cx.notify(); return; }
+                _ => {}
+            }
+        }
+        if key == "escape" && (self.state.selection_quote().is_some() || !self.selection.is_empty()) {
+            cx.stop_propagation();
+            self.clear_selection(cx);
+            return;
+        }
+        if matches!(key, "up" | "down")
+            && (self.state.composer().trim().is_empty() || self.state.history().index() >= 0)
+        {
+            cx.stop_propagation();
+            self.recall_history(if key == "up" { -1 } else { 1 }, window, cx);
+        }
+    }
+}
+
+fn decode_gpui_image(image: &ChatImage) -> Option<Arc<Image>> {
+    let format = match image.mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/gif" => ImageFormat::Gif,
+        "image/webp" => ImageFormat::Webp,
+        _ => return None,
+    };
+    let bytes = attachment::decode_base64(&image.data)?;
+    (!bytes.is_empty()).then(|| Arc::new(Image::from_bytes(format, bytes)))
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_reset_inputs {
+            self.pending_reset_inputs = false;
+            self.composer_input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.find_input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.approval_input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        let theme = self.theme;
+        let view = cx.entity().downgrade();
+        let list_state = self.timeline_scroll.handle();
+        let empty = self.state.timeline().is_empty();
+        if !self.scroll_handler_installed {
+            self.scroll_handler_installed = true;
+            let weak_scroll = view.clone();
+            list_state.set_scroll_handler(move |event, _window, cx| {
+                let Some(entity) = weak_scroll.upgrade() else { return };
+                let (visible, pinned) = (event.visible_range.clone(), event.is_following_tail);
+                entity.update(cx, |this, cx| {
+                    // Never borrow ListState inside this handler (re-entrant borrow panic).
+                    this.visible_range = visible.clone();
+                    if this.state.is_pinned_to_bottom() != pinned {
+                        if pinned { this.state.back_to_bottom(); } else { this.state.set_pinned_to_bottom(false); }
+                    }
+                    let height = this.timeline_height.get();
+                    let model = question_rail::rail_model(this.display_questions(), height);
+                    this.rail_active = question_rail::active_mark(&model.marks, &visible, pinned);
+                    if !this.selection.is_empty() || this.state.selection_quote().is_some() {
+                        this.selection.clear();
+                        this.state.set_selection_quote(None);
+                    }
+                    cx.notify();
+                });
+            });
+        }
+
+        let following = self.timeline_scroll.is_following();
+        if self.state.is_pinned_to_bottom() != following {
+            if following { self.state.back_to_bottom(); } else { self.state.set_pinned_to_bottom(false); }
+        }
+
+        let timeline: AnyElement = if empty {
+            startup_card::render_empty_chat_state(self, &theme, cx)
+        } else {
+            let weak = view.clone();
+            let list = gpui::list(list_state, move |ix, window, cx| {
+                weak.upgrade()
+                    .map(|e| e.update(cx, |this, cx| this.render_display_row(ix, window, cx)))
+                    .unwrap_or_else(|| div().into_any_element())
+            })
+            .flex_1()
+            .min_h_0();
+            let height = self.timeline_height.get();
+            let model = question_rail::rail_model(self.display_questions(), height);
+            let computed = question_rail::active_mark(&model.marks, &self.visible_range, self.state.is_pinned_to_bottom());
+            let rail = self.render_question_rail(&model.marks, self.rail_active.or(computed), cx);
+            let (height_store, weak_height) = (self.timeline_height.clone(), view.clone());
+            div()
+                .relative().flex_1().min_h_0().flex().flex_col()
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let h = f32::from(bounds.size.height);
+                            if (height_store.get() - h).abs() > 0.5 {
+                                height_store.set(h);
+                                let weak = weak_height.clone();
+                                window.defer(cx, move |_, cx| {
+                                    if let Some(e) = weak.upgrade() { e.update(cx, |_, cx| cx.notify()); }
+                                });
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute().top(px(0.)).left(px(0.)).size_full(),
+                )
+                .child(list)
+                .children(rail)
+                .into_any_element()
+        };
+
+        let (chat_width, zoom) = (self.chat_width, self.zoom);
+        let wrap_centered = move |el: AnyElement| -> AnyElement {
+            let mut inner = div().w_full().min_w_0().mx_auto().child(el);
+            if let Some(cap) = chat_width { inner = inner.max_w(px(cap)); }
+            div().flex_none().w_full().px(px(20.0 * zoom)).child(inner).into_any_element()
+        };
+        let header = self.show_header.then(|| self.render_header(cx).into_any_element());
+        let approval = self.render_approval_bar(window, cx).map(&wrap_centered);
+        let queue_panel = self.queue_panel.as_ref().map(|render| {
+            let cap = chat_width.map(|w| w.min(880.0)).unwrap_or(880.0);
+            div()
+                .flex_none().w_full().px(px(20.0 * zoom))
+                .child(div().w_full().min_w_0().mx_auto().max_w(px(cap)).child(render()))
+                .into_any_element()
+        });
+        let background = self.render_background_strip(cx).map(&wrap_centered);
+        let task_dock = self.render_task_dock(cx).map(&wrap_centered);
+        let composer = self.render_composer(cx);
+        let sheet = self.state.subagent_detail().map(|d| self.render_subagent_sheet(d, cx));
+        let find_bar = self.state.find().is_open().then(|| wrap_centered(self.render_find_bar(cx)));
+        let status_bars = wrap_centered(self.render_status_bars(cx));
+
+        let mut root = div()
+            .relative().size_full().flex().flex_col()
+            .bg(theme.canvas.to_hsla()).text_color(theme.fg.to_hsla())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.handle_key_down(ev, w, cx)))
+            .on_key_up(cx.listener(|this, _: &gpui::KeyUpEvent, w, cx| this.schedule_selection_sync(w, cx)))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, w, cx| this.schedule_selection_sync(w, cx)))
+            .children(header)
+            .children(find_bar)
+            .child(status_bars)
+            .child(timeline)
+            .children(approval)
+            .children(queue_panel)
+            .children(background)
+            .children(task_dock)
+            .child(composer);
+        if let Some(sheet) = sheet { root = root.child(sheet); }
+        if let Some(preview) = image_preview::render_for_view(self, theme, cx) { root = root.child(preview); }
+        root
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "mt-gpui-chat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Pi/Claude/Codex chat protocol, model and GPUI view layer for the GPUI migration"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-component = "1.0.0"
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-ui = { path = "../mt-gpui-ui" }
+mt-gpui-chat-model = { path = "../mt-gpui-chat-model" }
+mt-workspace-model = { path = "../mt-workspace-model" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "dump-load", "regex-fancy"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
