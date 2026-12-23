@@ -4,7 +4,7 @@ mod outcome;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use mt_plugin_bots::home_fs::{BotHomeEntry, BotHomeFileContent};
@@ -195,6 +195,7 @@ pub struct BotsUiState {
     pub create_draft: CreateBotDraft,
     pub known_projects: Vec<BotLinkedProject>,
     pub available_agents: Vec<BotAgent>,
+    pub model_catalogs: HashMap<BotAgent, Vec<mt_gpui_chat::model::types::ModelChoice>>, pub model_catalog_loading: HashSet<BotAgent>, pub profile_avatar_open: bool,
     pub create_avatar_status: Option<String>,
     pub create_avatar_error: bool,
     pub create_avatar_undo: Option<String>,
@@ -255,6 +256,7 @@ impl BotsUiState {
         self.skills.clear();
         self.trigger_eval = None;
         self.selected_item_id = None;
+        self.profile_avatar_open = false;
     }
 
     pub fn chat_slot_visible(&self, active_bot_id: Option<&str>) -> bool {
@@ -295,6 +297,7 @@ impl BotsUiState {
             known_needs_you: HashSet::new(), workspaces_dirty: false, workers: Vec::new(),
             create_open: false, create_draft: CreateBotDraft::default(), known_projects: Vec::new(),
             available_agents: vec![BotAgent::Pi, BotAgent::Claude, BotAgent::Codex],
+            model_catalogs: HashMap::new(), model_catalog_loading: HashSet::new(), profile_avatar_open: false,
             create_avatar_status: None, create_avatar_error: false, create_avatar_undo: None,
             edit_open: false,
             edit_draft: ProfileDraft {
@@ -360,6 +363,7 @@ impl BotsUiState {
     pub fn select_tab(&mut self, tab: RightTab) { self.right_tab = tab; }
     pub fn select_workspace_tab(&mut self, tab: BotWorkspaceTab) { self.workspace_tab = tab; self.center_ops_open = false; }
     pub fn select_profile_section(&mut self, section: ProfileSection) { self.profile_section = section; }
+    pub fn toggle_profile_avatar_popover(&mut self) { self.profile_avatar_open = !self.profile_avatar_open; } pub fn close_profile_avatar_popover(&mut self) -> bool { std::mem::take(&mut self.profile_avatar_open) }
     pub fn toggle_right_panel_card(&mut self, card: RightPanelCardKey) {
         if !self.right_panel_collapsed.remove(&card) { self.right_panel_collapsed.insert(card); }
     }
@@ -526,6 +530,17 @@ impl BotsUiState {
         let trimmed = text.trim();
         if trimmed.is_empty() { return Err("Memory note cannot be empty.".into()); }
         Ok(BotsAction::AppendMemory { bot_id: bot.id.clone(), text: trimmed.into() })
+    }
+
+    pub fn undo_memory_snapshot_action(&self, snapshot_id: &str) -> Result<BotsAction, String> {
+        let bot = self.selected_bot().ok_or("No bot selected.")?;
+        self.undo_memory_snapshot_action_with_bot(&bot.id, snapshot_id)
+    }
+
+    pub fn undo_memory_snapshot_action_with_bot(&self, bot_id: &str, snapshot_id: &str) -> Result<BotsAction, String> {
+        if !self.snapshot.bots.iter().any(|b| b.id == bot_id) { return Err(format!("bot not found: {bot_id}")); }
+        if snapshot_id.trim().is_empty() { return Err("Memory snapshot id is required.".into()); }
+        Ok(BotsAction::UndoMemorySnapshot { bot_id: bot_id.to_string(), snapshot_id: snapshot_id.to_string() })
     }
 
     pub fn item_create_action(&self, title: &str, description: &str, priority: Option<BotItemPriority>) -> Result<BotsAction, String> {

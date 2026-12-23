@@ -15,6 +15,7 @@ pub mod http;
 pub mod import_sources;
 pub mod local_tools;
 pub mod look_around;
+pub mod memory_history;
 pub mod mcp_tools;
 pub mod observability;
 pub mod preamble;
@@ -39,6 +40,8 @@ pub use api::*;
 #[cfg(test)] mod perf_guard;
 #[cfg(test)] mod coordinator_tests;
 
+#[cfg(test)] mod answer_delivery_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +61,7 @@ use self::store::BotStore;
 use self::types::{
     BotAccentColor, BotAgent, BotArchiveExportResult, BotArchiveImportResult,
     BotArchiveInspectResult, BotArchiveScanResult, BotAttachmentKind, BotAutomation,
+    AnswerDeliveryState, AnswerDeliveryStatus,
     BotAutomationCreateInput, BotAutomationKind, BotAutomationProgressEvent, BotAutomationProgressPhase, BotAutomationRun,
     BotAutomationTrigger, BotAutomationUpdateInput, BotAutomationsFile, BotChangedEvent, BotCreateInput,
     BotExternalImportResult, BotHandoffCreateInput, BotHandoffKind,
@@ -65,7 +69,7 @@ use self::types::{
     BotItemAuthor, BotItemCreateInput, BotItemKind, BotItemLink, BotItemLinkInput,
     BotItemLinkKind, BotItemPriority, BotItemQuestion, BotItemStatus, BotItemUpdate,
     BotItemUpdateInput, BotItemsFile, BotLookAroundUpdateInput, BotMcpServerUpsertInput,
-    BotProfileFiles, BotRecord, BotRegistryFile, BotRunContinueInChatResult,
+    BotMemoryUndoResult, BotProfileFiles, BotRecord, BotRegistryFile, BotRunContinueInChatResult,
     BotScheduleKind, BotSessionRecord, BotSessionSource, BotSnapshot, BotStatus,
     BotSuggestionStartResult, BotTakeoverInput, BotTakeoverResult, BotUpdateInput, BotWakeEvent,
     BotTrigger, BotTriggerAction, BotTriggerCreateInput, BotTriggerEvaluateResult,
@@ -194,6 +198,8 @@ pub(crate) struct BotsInner {
     pub in_flight: HashSet<String>,
     pub delivery_queue: DeliveryQueue,
     pub usage_limits: UsageLimitRegistry,
+    pub waiting_check_back_last_by_bot: HashMap<String, u64>,
+    pub pending_tidy_before: HashMap<String, String>,
 }
 
 /// Core runtime service backing all Tauri IPC commands, `/v1/bots/*` HTTP routes,
@@ -321,6 +327,8 @@ impl BotsService {
                 in_flight: HashSet::new(),
                 delivery_queue: DeliveryQueue::new(runtime_state.queued_deliveries),
                 usage_limits: UsageLimitRegistry::new(runtime_state.usage_limits),
+                waiting_check_back_last_by_bot: HashMap::new(),
+                pending_tidy_before: HashMap::new(),
             }),
             scheduler: Mutex::new(None),
             shutdown_flag: Arc::new(AtomicBool::new(!enabled)),
@@ -484,7 +492,7 @@ fn escalate_exhausted_items_locked(inner: &mut BotsInner, stop: &UsageLimitStop,
         if !targeted { continue; }
         let msg = format!("Auto-resume failed after {MAX_AUTO_RESUME_ATTEMPTS} attempts due to provider usage limit ({}). Please verify quota or resume manually.", stop.reason);
         item.status = BotItemStatus::NeedsYou;
-        item.wait_kind = None; item.wait_reason = None; item.resume_at = None;
+        item.wait_kind = None; item.wait_reason = None; item.resume_at = None; item.waiting_check_back_at = None;
         item.question = Some(BotItemQuestion { prompt: msg.clone(), options: vec!["Retry now".into(), "Keep waiting".into()] });
         item.updated_at = now;
         item.updates.push(BotItemUpdate {
@@ -496,6 +504,8 @@ fn escalate_exhausted_items_locked(inner: &mut BotsInner, stop: &UsageLimitStop,
     dirty
 }
 
+pub const WAITING_CHECK_BACK_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+pub const WAITING_CHECK_BACK_THROTTLE_MS: u64 = 15 * 60 * 1000;
 pub const MAX_ITEM_ATTACHMENTS: usize = 8;
 pub const MAX_ITEM_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 

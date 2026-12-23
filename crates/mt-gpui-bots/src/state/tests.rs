@@ -80,6 +80,7 @@ fn item(bot_id: &str, status: BotItemStatus, title: &str) -> BotItem {
         priority: BotItemPriority::Normal,
         question: None,
         owner_answer: None,
+        answer_delivery: None,
         artifacts: vec![],
         updates: vec![],
         created_at: 1,
@@ -93,6 +94,7 @@ fn item(bot_id: &str, status: BotItemStatus, title: &str) -> BotItem {
         links: vec![],
         kind: Default::default(),
         snoozed_until: None,
+        waiting_check_back_at: None,
         extra: Default::default(),
     }
 }
@@ -273,6 +275,7 @@ fn apply_outcome_surfaces_errors_and_notices_and_triggers_followups() {
         suggestions: vec![],
         groups: vec![],
         triggers: vec![],
+        memory_history: Default::default(),
         needs_you_count: 0,
     });
     let backend = crate::headless::fixture_service();
@@ -750,4 +753,38 @@ fn working_on_dedupes_legacy_item_worker_link_without_bot_item_id() {
     let open = state.open_items_for_bot("bot_alpha", &active, 1000);
     assert_eq!(active.len(), 1);
     assert!(open.is_empty());
+}
+
+#[test]
+fn profile_avatar_popover_toggles_closes_on_select_and_switches_avatar() {
+    let mut state = BotsUiState::new(fixture_snapshot());
+    assert!(!state.profile_avatar_open);
+    state.toggle_profile_avatar_popover();
+    assert!(state.profile_avatar_open);
+    state.toggle_profile_avatar_popover();
+    assert!(!state.profile_avatar_open);
+    state.toggle_profile_avatar_popover();
+    assert!(state.close_profile_avatar_popover());
+    assert!(!state.profile_avatar_open);
+    assert!(!state.close_profile_avatar_popover());
+    state.toggle_profile_avatar_popover();
+    let other = state.snapshot.bots.iter().find(|b| Some(&b.id) != state.selected_bot_id.as_ref()).map(|b| b.id.clone()).expect("second bot");
+    assert!(state.select_bot(&other));
+    assert!(!state.profile_avatar_open);
+    let action = state.set_bot_avatar_action(&other, "🦊").expect("avatar action");
+    assert!(matches!(action, crate::actions::BotsAction::UpdateBot(_)));
+}
+
+#[test]
+fn model_catalog_event_caches_agent_models_and_clears_loading() {
+    let mut state = BotsUiState::new(fixture_snapshot());
+    state.model_catalog_loading.insert(BotAgent::Pi);
+    let models = vec![mt_gpui_chat::model::types::ModelChoice {
+        provider: "anthropic".into(), id: "sonnet".into(), name: "Claude Sonnet".into(),
+        context_window: None, effort_levels: None,
+    }];
+    let follow = state.apply_external_event(crate::events::BotsExternalEvent::ModelCatalog { agent: BotAgent::Pi, models: models.clone() }, 0);
+    assert!(follow.is_empty());
+    assert!(!state.model_catalog_loading.contains(&BotAgent::Pi));
+    assert_eq!(state.model_catalogs.get(&BotAgent::Pi), Some(&models));
 }

@@ -7,11 +7,13 @@ use gpui::{
     MouseDownEvent, SharedString, Stateful, Window,
 };
 use gpui_kit::assets::IconName;
-use mt_gpui_theme::GraphiteTheme;
+use mt_gpui_theme::gpui_compat::tooltip_builder;
+use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
     h_stack, v_stack, Callout, Card, EllipsisLine, EmptyState, FormField, Hairline, PageBody,
     PageHeader, PillBadge, SectionHead, StatTile, Tone,
 };
+use mt_plugin_bots::memory_history::{diff_changes, MemoryDiffKind, MemorySnapshot};
 use mt_plugin_bots::types::{BotAgent, BotMemoryNote};
 
 use crate::actions::BotsAction;
@@ -24,8 +26,9 @@ use crate::forms::{
     validate_effort_for_agent, validate_permission, PERMISSION_OPTIONS,
 };
 use crate::model::{
-    bot_initials, extract_soul_description, format_bytes, format_relative_time, mascot_avatar,
-    pickable_mascot_ids, workspace_rows,
+    apply_profile_agent_choice, apply_profile_model_choice, bot_initials, extract_soul_description,
+    format_bytes, format_relative_time, mascot_avatar, pickable_mascot_ids, profile_model_is_selected,
+    profile_model_label, profile_model_options, workspace_rows,
 };
 use crate::view::{render_markdown, text_block, BotsView, ProfileSelectKind};
 
@@ -35,8 +38,23 @@ fn agent_label(agent: BotAgent) -> &'static str {
     match agent { BotAgent::Pi => "Pi", BotAgent::Claude => "Claude", BotAgent::Codex => "Codex" }
 }
 
+fn next_avatar_mascot(avatar: &str) -> Option<String> { let ids = pickable_mascot_ids(); (!ids.is_empty()).then(|| { let i = ids.iter().position(|m| avatar == mascot_avatar(m)).unwrap_or(0); mascot_avatar(ids[(i + 1) % ids.len()]) }) }
+fn next_avatar_emoji(avatar: &str) -> &'static str { AVATAR_EMOJIS.iter().position(|e| avatar == *e).map(|i| AVATAR_EMOJIS[(i + 1) % AVATAR_EMOJIS.len()]).unwrap_or(AVATAR_EMOJIS[0]) }
+
 fn note_rel_path(note: &BotMemoryNote) -> String {
     if note.path.starts_with("memory/") { note.path.clone() } else { format!("memory/{}", note.path) }
+}
+
+const MAX_HISTORY_DIFF_LINES: usize = 40;
+
+fn history_diff_preview(before: &str, after: &str) -> (Vec<(bool, String)>, usize) {
+    let changes = diff_changes(before, after);
+    let total = changes.len();
+    let rows = changes.into_iter().take(MAX_HISTORY_DIFF_LINES).map(|line| {
+        let added = line.kind == MemoryDiffKind::Added;
+        (added, format!("{} {}", if added { '+' } else { '-' }, line.text))
+    }).collect();
+    (rows, total)
 }
 
 fn knowledge_row(
@@ -66,30 +84,17 @@ impl BotsView {
     pub(crate) fn save_profile_form(&mut self, cx: &mut Context<Self>) {
         let name = self.inputs.profile_name.read(cx).value().to_string();
         let role = self.inputs.profile_role.read(cx).value().to_string();
-        let model = self.inputs.profile_model.read(cx).value().to_string();
         let purpose_text = self.inputs.purpose_text.read(cx).value().to_string();
-        let draft = self.state.profile.as_ref().map(|b| b.draft.clone());
-        let provider = draft.as_ref().map(|d| d.provider.clone()).unwrap_or_default();
-        let effort = draft.as_ref().map(|d| d.effort.clone()).unwrap_or_default();
-        let profile_agent = draft.as_ref().map(|d| d.agent)
-            .or_else(|| self.state.selected_bot().map(|b| b.agent)).unwrap_or(BotAgent::Pi);
-        let permission = draft.as_ref().map(|d| d.permission.clone()).unwrap_or_else(|| "acceptEdits".into());
-
-        if let Err(err) = validate_permission(&permission) { self.fail(err, cx); return; }
-        if let Err(err) = validate_effort_for_agent(profile_agent, &effort) { self.fail(err, cx); return; }
+        let Some(draft) = self.state.profile.as_ref().map(|b| b.draft.clone()) else { self.fail("Profile is still loading.".into(), cx); return; };
+        if let Err(err) = validate_permission(&draft.permission) { self.fail(err, cx); return; }
+        if let Err(err) = validate_effort_for_agent(draft.agent, &draft.effort) { self.fail(err, cx); return; }
         let selected_purpose = self.selected_purpose;
         let purpose_id = self.state.selected_bot().and_then(|bot| {
-            self.state.profile.as_ref().and_then(|b| {
-                workspace_rows(bot, &b.purposes, &b.purpose_drafts).get(selected_purpose).map(|r| r.project_id.clone())
-            })
+            self.state.profile.as_ref().and_then(|b| workspace_rows(bot, &b.purposes, &b.purpose_drafts).get(selected_purpose).map(|r| r.project_id.clone()))
         });
         if let Some(bundle) = self.state.profile.as_mut() {
             bundle.draft.name = name;
             bundle.draft.role = role;
-            bundle.draft.model = model;
-            bundle.draft.provider = provider;
-            bundle.draft.effort = effort;
-            bundle.draft.permission = permission;
             if let Some(pid) = purpose_id { bundle.purpose_drafts.set(&pid, purpose_text); }
         }
         match self.state.profile_save_actions() {
@@ -108,7 +113,7 @@ impl BotsView {
         label: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = match kind { ProfileSelectKind::Agent => "agent", ProfileSelectKind::Effort => "effort", ProfileSelectKind::Permission => "permission" };
+        let key = match kind { ProfileSelectKind::Agent => "agent", ProfileSelectKind::Model => "model", ProfileSelectKind::Effort => "effort", ProfileSelectKind::Permission => "permission" };
         h_stack(6.)
             .id(format!("profile-select-{key}"))
             .h(px(30.)).w_full().px(px(8.)).justify_between().rounded(px(4.))
@@ -123,63 +128,96 @@ impl BotsView {
                     Some((open, _, _)) if open == kind => None,
                     _ => Some((kind, x, y)),
                 };
+                if kind == ProfileSelectKind::Model { if let Some(agent) = this.state.profile.as_ref().map(|b| b.draft.agent) { this.ensure_model_catalog(agent); } }
+                this.state.close_profile_avatar_popover();
                 cx.notify();
             }))
             .into_any_element()
     }
 
     pub(crate) fn render_profile_select_popup(
-        &mut self,
-        theme: GraphiteTheme,
-        kind: ProfileSelectKind,
-        x: i32,
-        y: i32,
-        cx: &mut Context<Self>,
+        &mut self, theme: GraphiteTheme, kind: ProfileSelectKind, x: i32, y: i32, cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(bundle) = self.state.profile.as_ref() else { return div().into_any_element(); };
-        let selected_val = match kind {
-            ProfileSelectKind::Agent => bundle.draft.agent.as_str().to_string(),
-            ProfileSelectKind::Effort => bundle.draft.effort.clone(),
-            ProfileSelectKind::Permission => bundle.draft.permission.clone(),
+        let Some(draft) = self.state.profile.as_ref().map(|b| b.draft.clone()) else { return div().into_any_element(); };
+        let selected_val = match kind { ProfileSelectKind::Agent => draft.agent.as_str().to_string(), ProfileSelectKind::Model => draft.model.clone(), ProfileSelectKind::Effort => draft.effort.clone(), ProfileSelectKind::Permission => draft.permission.clone() };
+        let models = self.state.model_catalogs.get(&draft.agent).cloned().unwrap_or_default();
+        let mut options: Vec<(String, String, Option<String>, Option<crate::model::ProfileModelOption>)> = match kind {
+            ProfileSelectKind::Agent => vec![("pi".into(), "Pi".into(), None, None), ("claude".into(), "Claude".into(), None, None), ("codex".into(), "Codex".into(), None, None)],
+            ProfileSelectKind::Model => profile_model_options(draft.agent, &models, &draft.model, &draft.provider).into_iter().enumerate().map(|(i, o)| (i.to_string(), o.label.clone(), o.detail.clone(), Some(o))).collect(),
+            ProfileSelectKind::Effort => effort_options_for_agent(draft.agent).into_iter().map(|(v, l)| (v.into(), l.into(), None, None)).collect(),
+            ProfileSelectKind::Permission => PERMISSION_OPTIONS.iter().map(|(v, l)| ((*v).into(), (*l).into(), None, None)).collect(),
         };
-        let mut options: Vec<(String, String)> = match kind {
-            ProfileSelectKind::Agent => vec![("pi".into(), "Pi".into()), ("claude".into(), "Claude".into()), ("codex".into(), "Codex".into())],
-            ProfileSelectKind::Effort => effort_options_for_agent(bundle.draft.agent).into_iter().map(|(v, l)| (v.into(), l.into())).collect(),
-            ProfileSelectKind::Permission => PERMISSION_OPTIONS.iter().map(|(v, l)| ((*v).into(), (*l).into())).collect(),
-        };
-        if !options.iter().any(|(v, _)| *v == selected_val) { options.push((selected_val.clone(), selected_val.clone())); }
-        let prefix = match kind { ProfileSelectKind::Agent => "agent", ProfileSelectKind::Effort => "effort", ProfileSelectKind::Permission => "permission" };
+        if kind != ProfileSelectKind::Model && !options.iter().any(|(v, _, _, _)| *v == selected_val) { options.push((selected_val.clone(), selected_val.clone(), None, None)); }
+        let prefix = match kind { ProfileSelectKind::Agent => "agent", ProfileSelectKind::Model => "model", ProfileSelectKind::Effort => "effort", ProfileSelectKind::Permission => "permission" };
         let hover_bg = theme.row_hover.to_hsla();
-
         let mut panel = v_stack(2.)
-            .id("bots-profile-select-popup").w(px(210.)).max_h(px(260.)).overflow_y_scroll().p(px(4.))
+            .id("bots-profile-select-popup").w(px(if kind == ProfileSelectKind::Model { 280. } else { 210. })).max_h(px(260.)).overflow_y_scroll().p(px(4.))
             .rounded(px(6.)).bg(theme.surface.to_hsla()).border_1().border_color(theme.rule_strong.to_hsla())
             .shadow(theme.shadow_sm.to_box_shadows()).occlude()
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| { this.profile_select = None; cx.notify(); }));
-        for (value, label) in options {
-            let selected = value == selected_val;
-            let val = value.clone();
+        for (value, label, detail, model_opt) in options {
+            let selected = model_opt.as_ref().map_or_else(|| value == selected_val, |o| profile_model_is_selected(o, draft.agent, &draft.model, &draft.provider));
             panel = panel.child(
                 h_stack(6.)
                     .id(format!("profile-option-{prefix}-{value}"))
-                    .h(px(26.)).px(px(8.)).rounded(px(4.)).justify_between().cursor_pointer()
+                    .min_h(px(26.)).px(px(8.)).py(px(3.)).rounded(px(4.)).justify_between().cursor_pointer()
                     .when(selected, |d| d.bg(theme.row_active.to_hsla()))
                     .hover(move |s| s.bg(hover_bg))
-                    .child(div().text_size(px(theme.type_scale.small)).text_color(theme.fg.to_hsla()).child(label))
+                    .child(
+                        v_stack(1.).flex_1().min_w_0()
+                            .child(EllipsisLine::new(label, theme.type_scale.small, theme.fg.to_hsla()))
+                            .when_some(detail, |d, sub| d.child(EllipsisLine::new(sub, theme.type_scale.micro, theme.fg_faint.to_hsla()))),
+                    )
                     .when(selected, |d| d.child(icon_px(IconName::Check, 12.).text_color(theme.accent.to_hsla())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(b) = this.state.profile.as_mut() {
-                            match kind {
-                                ProfileSelectKind::Agent => b.draft.agent = match val.as_str() { "claude" => BotAgent::Claude, "codex" => BotAgent::Codex, _ => BotAgent::Pi },
-                                ProfileSelectKind::Effort => b.draft.effort = val.clone(),
-                                ProfileSelectKind::Permission => b.draft.permission = val.clone(),
-                            }
+                        if let Some(opt) = &model_opt {
+                            if let Some(b) = this.state.profile.as_mut() { apply_profile_model_choice(&mut b.draft, opt); }
+                        } else if kind == ProfileSelectKind::Agent {
+                            let next = match value.as_str() { "claude" => BotAgent::Claude, "codex" => BotAgent::Codex, _ => BotAgent::Pi };
+                            let models = this.state.model_catalogs.get(&next).cloned().unwrap_or_default();
+                            if let Some(b) = this.state.profile.as_mut() { apply_profile_agent_choice(&mut b.draft, next, &models); }
+                        } else if let Some(b) = this.state.profile.as_mut() {
+                            match kind { ProfileSelectKind::Effort => b.draft.effort = value.clone(), ProfileSelectKind::Permission => b.draft.permission = value.clone(), _ => {} }
                         }
                         this.profile_select = None;
                         cx.notify();
                     })),
             );
         }
+        deferred(anchored().anchor(Anchor::TopLeft).position(point(px(x as f32), px(y as f32 + 4.0))).snap_to_window_with_margin(px(8.)).child(panel))
+            .with_priority(2).into_any_element()
+    }
+
+    pub(crate) fn apply_profile_avatar(&mut self, bot_id: &str, value: &str, cx: &mut Context<Self>) {
+        match self.state.set_bot_avatar_action(bot_id, value) { Ok(a) => { self.state.close_profile_avatar_popover(); self.dispatch(a, cx); } Err(e) => self.fail(e, cx) }
+    }
+
+    pub(crate) fn render_profile_avatar_popover(&mut self, theme: GraphiteTheme, x: i32, y: i32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(bot) = self.state.selected_bot().cloned() else { return div().into_any_element(); };
+        let (next_emoji, initials) = (next_avatar_emoji(&bot.avatar), format!("text:{}", bot_initials(&bot.name)));
+        let (bid_m, bid_e, bid_i, bid_a) = (bot.id.clone(), bot.id.clone(), bot.id.clone(), bot.id.clone());
+        let (v_m, v_e, v_i, v_a) = (cx.entity().clone(), cx.entity().clone(), cx.entity().clone(), cx.entity().clone());
+        let mut actions = h_stack(6.).flex_wrap();
+        if let Some(next) = next_avatar_mascot(&bot.avatar) {
+            actions = actions.child(btn(theme, "profile-avatar-mascot", "Next mascot").ghost().sm().on_click(move |_, _, cx| { let (bid, next) = (bid_m.clone(), next.clone()); v_m.update(cx, |this, cx| this.apply_profile_avatar(&bid, &next, cx)); }));
+        }
+        actions = actions
+            .child(btn(theme, "profile-avatar-emoji", format!("Emoji {next_emoji}")).ghost().sm().on_click(move |_, _, cx| { let bid = bid_e.clone(); v_e.update(cx, |this, cx| this.apply_profile_avatar(&bid, next_emoji, cx)); }))
+            .child(btn(theme, "profile-avatar-initials", "Initials").ghost().sm().on_click(move |_, _, cx| { let (bid, val) = (bid_i.clone(), initials.clone()); v_i.update(cx, |this, cx| this.apply_profile_avatar(&bid, &val, cx)); }));
+        let panel = v_stack(8.)
+            .id("profile-avatar-popover").w(px(300.)).p(px(8.)).rounded(px(4.))
+            .bg(theme.surface.to_hsla()).border_1().border_color(theme.rule_strong.to_hsla()).shadow(theme.shadow_sm.to_box_shadows()).occlude()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| { this.state.close_profile_avatar_popover(); cx.notify(); }))
+            .child(actions)
+            .child(h_stack(6.).items_center()
+                .child(div().flex_1().min_w_0().child(text_input(theme, &self.inputs.create_avatar_custom)))
+                .child(btn(theme, "profile-avatar-apply", "Apply").secondary().sm().on_click(move |_, _, cx| {
+                    let bid = bid_a.clone();
+                    v_a.update(cx, |this, cx| {
+                        let raw = this.inputs.create_avatar_custom.read(cx).value().to_string();
+                        match resolve_avatar_input(&raw) { Ok(v) => this.apply_profile_avatar(&bid, &v, cx), Err(e) => this.fail(e, cx) }
+                    });
+                })));
         deferred(anchored().anchor(Anchor::TopLeft).position(point(px(x as f32), px(y as f32 + 4.0))).snap_to_window_with_margin(px(8.)).child(panel))
             .with_priority(2).into_any_element()
     }
@@ -197,18 +235,23 @@ impl BotsView {
         let rows = workspace_rows(&bot, &bundle.purposes, &bundle.purpose_drafts);
         let soul_preview = bundle.files.soul.clone();
         let memory_notes = bundle.files.memory_notes.len();
-        let (draft_agent, effort_val, perm_val) = (bundle.draft.agent, bundle.draft.effort.clone(), bundle.draft.permission.clone());
+        let (draft_agent, model_val, provider_val, effort_val, perm_val) = (bundle.draft.agent, bundle.draft.model.clone(), bundle.draft.provider.clone(), bundle.draft.effort.clone(), bundle.draft.permission.clone());
+        let models = self.state.model_catalogs.get(&draft_agent).cloned().unwrap_or_default(); self.ensure_model_catalog(draft_agent);
+        let model_choice_label = profile_model_label(draft_agent, &models, &model_val, &provider_val);
         let agent = agent_label(draft_agent);
         let role_line = if bot.role.trim().is_empty() { "No role set".into() } else { bot.role.clone() };
         let model_label = bot.model.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or("default").to_string();
         let provider_label = bot.provider.as_deref().filter(|p| !p.trim().is_empty()).unwrap_or("default").to_string();
-        let mascots = pickable_mascot_ids();
-        let next_mascot = (!mascots.is_empty()).then(|| {
-            let idx = mascots.iter().position(|m| bot.avatar == mascot_avatar(m)).unwrap_or(0);
-            mascot_avatar(mascots[(idx + 1) % mascots.len()])
-        });
-        let next_emoji = AVATAR_EMOJIS.iter().position(|e| bot.avatar == *e).map(|i| AVATAR_EMOJIS[(i + 1) % AVATAR_EMOJIS.len()]).unwrap_or(AVATAR_EMOJIS[0]);
         let avatar = self.avatar(&bot.name, &bot.avatar, bot.accent_color, 48.);
+        let avatar_open = self.state.profile_avatar_open;
+        let avatar_btn = div().id("profile-avatar-button").flex_none().rounded_full().cursor_pointer()
+            .border_1().border_color(if avatar_open { theme.accent_ring.to_hsla() } else { gpui::transparent_black() })
+            .hover(move |s| s.border_color(theme.rule_strong.to_hsla())).tooltip(tooltip_builder("Change avatar"))
+            .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                let pos = w.mouse_position(); this.profile_avatar_anchor = (pos.x.as_f32().round() as i32, pos.y.as_f32().round() as i32);
+                this.state.toggle_profile_avatar_popover(); this.profile_select = None; cx.notify();
+            }))
+            .child(avatar);
         let tidy_enabled = self.state.tidy_up_automation().is_some_and(|a| a.enabled);
         let tidy_configured = self.state.tidy_up_automation().is_some();
 
@@ -228,7 +271,7 @@ impl BotsView {
             .gap(12.)
             .child(
                 h_stack(12.)
-                    .child(avatar)
+                    .child(avatar_btn)
                     .child(
                         v_stack(3.).flex_1().min_w_0()
                             .child(
@@ -262,6 +305,7 @@ impl BotsView {
 
         // Identity & runtime card
         let agent_btn = self.render_profile_select_button(theme, ProfileSelectKind::Agent, agent, cx);
+        let model_btn = self.render_profile_select_button(theme, ProfileSelectKind::Model, &model_choice_label, cx);
         let effort_btn = self.render_profile_select_button(theme, ProfileSelectKind::Effort, effort_label(&effort_val), cx);
         let perm_btn = self.render_profile_select_button(theme, ProfileSelectKind::Permission, permission_label(&perm_val), cx);
         let runtime_card = Card::new(theme)
@@ -275,7 +319,7 @@ impl BotsView {
             .child(
                 h_stack(10.).flex_wrap().items_start()
                     .child(div().w(px(160.)).flex_none().child(FormField::new(theme, "AGENT").child(agent_btn)))
-                    .child(div().flex_1().min_w(px(200.)).child(FormField::new(theme, "MODEL").child(text_input(theme, &self.inputs.profile_model)))),
+                    .child(div().flex_1().min_w(px(200.)).child(FormField::new(theme, "MODEL").child(model_btn))),
             )
             .child(
                 h_stack(10.).flex_wrap().items_start()
@@ -283,43 +327,6 @@ impl BotsView {
                     .child(div().w(px(160.)).flex_none().child(FormField::new(theme, "PERMISSION").child(perm_btn))),
             );
 
-        // Avatar quick picker card
-        let mut av_actions = h_stack(6.).flex_wrap();
-        if let Some(next) = next_mascot {
-            let (bid, v_m) = (bot.id.clone(), cx.entity().clone());
-            av_actions = av_actions.child(btn(theme, "profile-avatar-mascot", "Next mascot").ghost().sm().on_click(move |_, _, cx| {
-                let (bid, next) = (bid.clone(), next.clone());
-                v_m.update(cx, |this, cx| match this.state.set_bot_avatar_action(&bid, &next) { Ok(a) => this.dispatch(a, cx), Err(e) => this.fail(e, cx) });
-            }));
-        }
-        let (bid_e, bid_i, bid_a, name_i) = (bot.id.clone(), bot.id.clone(), bot.id.clone(), bot.name.clone());
-        let (v_e, v_i, v_a) = (cx.entity().clone(), cx.entity().clone(), cx.entity().clone());
-        av_actions = av_actions
-            .child(btn(theme, "profile-avatar-emoji", format!("Emoji {next_emoji}")).ghost().sm().on_click(move |_, _, cx| {
-                let bid = bid_e.clone();
-                v_e.update(cx, |this, cx| match this.state.set_bot_avatar_action(&bid, next_emoji) { Ok(a) => this.dispatch(a, cx), Err(e) => this.fail(e, cx) });
-            }))
-            .child(btn(theme, "profile-avatar-initials", "Initials").ghost().sm().on_click(move |_, _, cx| {
-                let (bid, val) = (bid_i.clone(), format!("text:{}", bot_initials(&name_i)));
-                v_i.update(cx, |this, cx| match this.state.set_bot_avatar_action(&bid, &val) { Ok(a) => this.dispatch(a, cx), Err(e) => this.fail(e, cx) });
-            }));
-        let avatar_card = Card::new(theme)
-            .gap(10.)
-            .child(SectionHead::new(theme, "Avatar").icon(icon_px(IconName::Bot, 14.)))
-            .child(av_actions)
-            .child(FormField::new(theme, "CUSTOM AVATAR").child(text_input(theme, &self.inputs.create_avatar_custom)))
-            .child(
-                h_stack(6.).justify_end().child(btn(theme, "profile-avatar-apply", "Apply avatar input").primary().sm().on_click(move |_, _, cx| {
-                    let bid = bid_a.clone();
-                    v_a.update(cx, |this, cx| {
-                        let raw = this.inputs.create_avatar_custom.read(cx).value().to_string();
-                        match resolve_avatar_input(&raw).and_then(|v| this.state.set_bot_avatar_action(&bid, &v)) {
-                            Ok(a) => this.dispatch(a, cx),
-                            Err(e) => this.fail(e, cx),
-                        }
-                    });
-                })),
-            );
 
         // Workspace & SOUL card
         let mut ws_card = Card::new(theme)
@@ -363,12 +370,12 @@ impl BotsView {
             );
         }
 
-        // Nightly Memory Tidy-up + Archive & Insights + Danger Zone
-        let (v_tt, v_tr, v_exp, v_imp, v_ins, v_rst, v_del) = (
+        // Nightly Memory Tidy-up + Archive & Insights
+        let (v_tt, v_tr, v_exp, v_imp, v_ins) = (
             cx.entity().clone(), cx.entity().clone(), cx.entity().clone(),
-            cx.entity().clone(), cx.entity().clone(), cx.entity().clone(), cx.entity().clone(),
+            cx.entity().clone(), cx.entity().clone(),
         );
-        let (bid_ins, bid_rst, bid_del) = (bot.id.clone(), bot.id.clone(), bot.id.clone());
+        let bid_ins = bot.id.clone();
         let tidy_card = Card::new(theme)
             .gap(10.)
             .child(SectionHead::new(theme, "Memory tidy-up").icon(icon_px(IconName::Sparkles, 14.)))
@@ -398,41 +405,92 @@ impl BotsView {
                         });
                     })),
             );
-        let danger_card = Card::new(theme)
-            .gap(10.)
-            .child(SectionHead::new(theme, "Danger zone").icon(icon_px(IconName::TriangleAlert, 14.)))
-            .child(clamp_text("Resetting archives the Main thread and starts a fresh one. Deleting removes the bot from this workspace.", theme.type_scale.small, theme.fg_dim.to_hsla(), 2))
-            .child(
-                h_stack(6.).flex_wrap()
-                    .child(btn(theme, "profile-reset-main", "Reset Main context").ghost().sm().on_click(move |_, _, cx| {
-                        let id = bid_rst.clone();
-                        v_rst.update(cx, |this, cx| this.reset_main_session(&id, cx));
-                    }))
-                    .child(btn(theme, "profile-delete-bot", "Delete bot…").danger().sm().on_click(move |_, _, cx| {
-                        let id = bid_del.clone();
-                        v_del.update(cx, |this, cx| { this.state.open_delete_modal(&id); cx.notify(); });
-                    })),
-            );
 
         let memory_section = self.render_memory_page(window, cx);
         let body = PageBody::new("bots-profile-scroll").children(vec![
             overview_card.into_any_element(),
             runtime_card.into_any_element(),
-            avatar_card.into_any_element(),
             ws_card.into_any_element(),
             tidy_card.into_any_element(),
             ops_card.into_any_element(),
-            danger_card.into_any_element(),
             memory_section,
         ]);
 
         let mut root = v_stack(0.).relative().flex_1().min_h_0().min_w_0().child(header).child(body);
-        if let Some((kind, x, y)) = self.profile_select {
-            root = root.child(self.render_profile_select_popup(theme, kind, x, y, cx));
-        }
+        if let Some((kind, x, y)) = self.profile_select { root = root.child(self.render_profile_select_popup(theme, kind, x, y, cx)); }
+        if self.state.profile_avatar_open { let (x, y) = self.profile_avatar_anchor; root = root.child(self.render_profile_avatar_popover(theme, x, y, cx)); }
         root.into_any_element()
     }
 
+
+    fn render_memory_snapshot_row(
+        &mut self, theme: GraphiteTheme, bot_id: &str, snap: MemorySnapshot, now: u64, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = self.expanded_memory_snapshots.contains(&snap.id);
+        let (v_toggle, sid_toggle) = (cx.entity().clone(), snap.id.clone());
+        let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
+        let header = h_stack(8.)
+            .justify_between().items_center()
+            .child(
+                h_stack(6.).id(SharedString::from(format!("memory-snapshot-toggle-{}", snap.id))).flex_1().min_w_0().cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        v_toggle.update(cx, |this, cx| {
+                            if !this.expanded_memory_snapshots.remove(&sid_toggle) {
+                                this.expanded_memory_snapshots.insert(sid_toggle.clone());
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(icon_px(chevron, 12.).text_color(theme.fg_faint.to_hsla()))
+                    .child(EllipsisLine::new(
+                        format!("{} · {}", format_relative_time(Some(snap.created_at), now), snap.summary),
+                        theme.type_scale.small, theme.fg.to_hsla(),
+                    )),
+            );
+        let header = if snap.undone {
+            header.child(
+                div().flex_none().font_family(MONO_FONT_FAMILY).text_size(px(theme.type_scale.micro))
+                    .text_color(theme.fg_faint.to_hsla()).child("Undone"),
+            )
+        } else {
+            let (v_undo, sid_undo, bot_id_undo) = (cx.entity().clone(), snap.id.clone(), bot_id.to_string());
+            header.child(
+                btn(theme, SharedString::from(format!("memory-undo-{}", snap.id)), "Undo").ghost().sm()
+                    .on_click(move |_, _, cx| {
+                        let (sid, bid) = (sid_undo.clone(), bot_id_undo.clone());
+                        v_undo.update(cx, |this, cx| {
+                            match this.state.undo_memory_snapshot_action_with_bot(&bid, &sid) {
+                                Ok(a) => this.dispatch(a, cx),
+                                Err(e) => this.fail(e, cx),
+                            }
+                        });
+                    }),
+            )
+        };
+        let mut entry = v_stack(4.).w_full().child(header);
+        if expanded {
+            let (rows, total) = history_diff_preview(&snap.before_content, &snap.after_content);
+            let mut diff_box = v_stack(2.).w_full().p(px(8.)).rounded(px(4.))
+                .border_1().border_color(theme.rule.to_hsla())
+                .bg(theme.canvas.to_hsla().opacity(0.55))
+                .font_family(MONO_FONT_FAMILY).text_size(px(theme.type_scale.micro));
+            if rows.is_empty() {
+                diff_box = diff_box.child(div().text_color(theme.fg_faint.to_hsla()).child("No line-level changes."));
+            }
+            for (added, text) in rows {
+                let color = if added { theme.ok } else { theme.danger };
+                diff_box = diff_box.child(div().text_color(color.to_hsla()).child(text));
+            }
+            if total > MAX_HISTORY_DIFF_LINES {
+                diff_box = diff_box.child(
+                    div().text_color(theme.fg_faint.to_hsla())
+                        .child(format!("… {} more changed line(s)", total - MAX_HISTORY_DIFF_LINES)),
+                );
+            }
+            entry = entry.child(diff_box);
+        }
+        entry.into_any_element()
+    }
     pub(crate) fn render_memory_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let Some(bot) = self.state.selected_bot().cloned() else {
@@ -583,7 +641,24 @@ impl BotsView {
                 })),
             );
 
-        v_stack(18.).child(files_card).child(editor).child(memory_card).into_any_element()
+        let history = self.state.snapshot.memory_history.get(&bot.id).cloned().unwrap_or_default();
+        let now = mt_plugin_bots::now_ms();
+        let mut history_card = Card::new(theme)
+            .gap(8.)
+            .child(SectionHead::new(theme, "Tidy-up history").icon(icon_px(IconName::Clock, 14.)));
+        if history.is_empty() {
+            history_card = history_card.child(text_block(
+                "No tidy-up snapshots yet. Runs that change MEMORY.md are kept here for preview and undo.",
+                theme.type_scale.small, theme.fg_faint.to_hsla(),
+            ));
+        } else {
+            history_card = history_card.child(Hairline::new(theme));
+            for snap in history {
+                history_card = history_card.child(self.render_memory_snapshot_row(theme, &bot.id, snap, now, cx));
+            }
+        }
+
+        v_stack(18.).child(files_card).child(editor).child(memory_card).child(history_card).into_any_element()
     }
 }
 
@@ -612,6 +687,18 @@ mod tests {
     }
 
     #[test]
+    fn history_diff_preview_formats_and_caps_rows() {
+        let (rows, total) = history_diff_preview("old\n", "new\n");
+        assert_eq!(total, 2);
+        assert_eq!(rows, vec![(false, "- old".to_string()), (true, "+ new".to_string())]);
+        let after = (0..60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let (rows, total) = history_diff_preview("", &after);
+        assert_eq!(total, 60);
+        assert_eq!(rows.len(), MAX_HISTORY_DIFF_LINES);
+        assert!(rows[0].1.starts_with("+ "));
+    }
+
+    #[test]
     fn note_rel_path_agrees_with_knowledge_files() {
         let backend = fixture_service();
         let mut state = BotsUiState::new(backend.snapshot());
@@ -627,5 +714,19 @@ mod tests {
             let rel = note_rel_path(note);
             assert!(files.iter().any(|(path, _)| *path == rel), "knowledge_files() is missing {rel}");
         }
+    }
+
+    #[test]
+    fn avatar_popover_helpers_cycle_mascot_and_emoji() {
+        let next = next_avatar_mascot("mascot:A1").expect("next mascot");
+        assert_ne!(next, "mascot:A1");
+        assert!(next.starts_with("mascot:"));
+        assert_eq!(next_avatar_emoji("🤖"), "🦊");
+        assert_eq!(next_avatar_emoji("not-an-emoji"), AVATAR_EMOJIS[0]);
+        let backend = fixture_service();
+        let state = BotsUiState::new(backend.snapshot());
+        let bot_id = state.selected_bot_id.clone().expect("selected bot");
+        let action = state.set_bot_avatar_action(&bot_id, &next).expect("avatar action");
+        assert!(matches!(action, BotsAction::UpdateBot(_)));
     }
 }

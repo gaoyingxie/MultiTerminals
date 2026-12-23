@@ -9,7 +9,7 @@ use mt_gpui_bots::{BotsView, BotsViewEvent};
 use mt_gpui_groups::{GroupsBackend, GroupsView, GroupsViewEvent};
 use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_workflows::{WorkflowsBackend, WorkflowsViewEvent, WorkflowsWorkspace};
-use mt_plugin_bots::BotsService;
+use mt_plugin_bots::{types::BotAgent, BotsService};
 
 use crate::chat::ChatWorkspace;
 use crate::plugins::PluginBackends;
@@ -232,6 +232,7 @@ impl AppView {
         let graphite = *self.settings.theme.graphite();
         let view = cx.new(|cx| BotsView::new(window, cx, backend, graphite));
         install_bots_event_handler(&view, self.bridge.sender(), cx);
+        if self.live_plugins { view.update(cx, |v, cx| v.set_model_catalog_loader(Arc::new(|agent| crate::chat::load_agent_models_cached(match agent { BotAgent::Pi => crate::chat::AgentKind::Pi, BotAgent::Claude => crate::chat::AgentKind::Claude, BotAgent::Codex => crate::chat::AgentKind::Codex })), cx)); }
         self.chat.update(cx, |chat, cx| chat.set_bots_view(view.downgrade(), cx));
         let sub = cx.observe(&view, |_, _, cx| cx.notify());
         self.plugins.bots.mount(view, sub);

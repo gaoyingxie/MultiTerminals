@@ -32,6 +32,21 @@ pub(crate) fn record_cached_agent_models(
         .insert(agent.command(), models.to_vec());
 }
 
+pub(crate) fn load_agent_models(agent: AgentKind) -> Vec<ModelChoice> {
+    use mt_core::chat_process::{list_codex_models, parse_pi_models, pi_models};
+    match agent {
+        AgentKind::Claude => mt_gpui_chat::model::claude::claude_models(),
+        AgentKind::Pi => pi_models().map(|raw| parse_pi_models(&raw).into_iter().map(|m| ModelChoice { provider: m.provider, id: m.id, name: m.name, context_window: m.context_window, effort_levels: None }).collect()).unwrap_or_default(),
+        AgentKind::Codex => list_codex_models().unwrap_or_default().into_iter().map(|m| ModelChoice { provider: "codex".into(), id: m.id.clone(), name: if m.name.is_empty() { m.id } else { m.name }, context_window: m.context_window, effort_levels: None }).collect(),
+    }
+}
+
+
+pub(crate) fn load_agent_models_cached(agent: AgentKind) -> Vec<ModelChoice> {
+    if let Some(models) = cached_agent_models(agent) { return models; }
+    let models = load_agent_models(agent); record_cached_agent_models(agent, &models); models
+}
+
 /// Immediately pre-populate `target.models` from an already-loaded peer session
 /// of the same agent or a previously cached agent catalog so newly created or
 /// attached slots (such as a running Pi worker) never degrade to raw model ids
@@ -803,55 +818,14 @@ impl ChatWorkspace {
         match slot.state.agent {
             AgentKind::Claude => slot.state.load_claude_follower_models(),
             AgentKind::Pi => {
-                if smoke {
-                    return;
-                }
+                if smoke { return; }
                 let Some(handle) = handle else { return; };
-                handle.spawn_blocking(move || {
-                    let models: Vec<ModelChoice> = mt_core::chat_process::pi_models()
-                        .map(|raw| {
-                            mt_core::chat_process::parse_pi_models(&raw)
-                                .into_iter()
-                                .map(|m| ModelChoice {
-                                    provider: m.provider,
-                                    id: m.id,
-                                    name: m.name,
-                                    context_window: m.context_window,
-                                    effort_levels: None,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    record_cached_agent_models(AgentKind::Pi, &models);
-                    let _ = tx.send(BackendMessage::Models {
-                        agent: "pi".into(),
-                        models,
-                    });
-                });
+                handle.spawn_blocking(move || { let models = load_agent_models(AgentKind::Pi); record_cached_agent_models(AgentKind::Pi, &models); let _ = tx.send(BackendMessage::Models { agent: "pi".into(), models }); });
             }
             AgentKind::Codex => {
-                if smoke {
-                    return;
-                }
+                if smoke { return; }
                 let Some(handle) = handle else { return; };
-                handle.spawn_blocking(move || {
-                    let models: Vec<ModelChoice> = mt_core::chat_process::list_codex_models()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|m| ModelChoice {
-                            provider: "codex".into(),
-                            id: m.id.clone(),
-                            name: if m.name.is_empty() { m.id } else { m.name },
-                            context_window: m.context_window,
-                            effort_levels: None,
-                        })
-                        .collect();
-                    record_cached_agent_models(AgentKind::Codex, &models);
-                    let _ = tx.send(BackendMessage::Models {
-                        agent: "codex".into(),
-                        models,
-                    });
-                });
+                handle.spawn_blocking(move || { let models = load_agent_models(AgentKind::Codex); record_cached_agent_models(AgentKind::Codex, &models); let _ = tx.send(BackendMessage::Models { agent: "codex".into(), models }); });
             }
         }
     }

@@ -1,7 +1,7 @@
 //! GPUI Bots plugin view: construction, background action pump, input state,
 //! external event subscription, host chat bindings, and root layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use gpui_component::input::{InputEvent, InputState, TextareaState};
 use mt_gpui_chat::markdown::MarkdownDoc;
 use mt_gpui_chat::view::markdown_view::render_blocks;
 use mt_gpui_chat::view::visual::VisualDirective;
+use mt_gpui_chat::model::types::ModelChoice;
 use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::avatar::AvatarCircle;
 use mt_plugin_bots::mcp_tools::BotMcpTransport;
@@ -38,6 +39,7 @@ pub type BotsViewEventHandler = Arc<dyn Fn(&BotsViewEvent) + Send + Sync>;
 /// Host callback mounting a live Bot Thread chat view inside `BotsView`'s center column.
 pub type BotChatSlotRenderer =
     Rc<dyn Fn(&str, &str, &mut Window, &mut App) -> Option<AnyElement>>;
+pub type BotModelCatalogLoader = Arc<dyn Fn(BotAgent) -> Vec<ModelChoice> + Send + Sync>;
 
 pub(crate) struct Inputs {
     pub create_name: Entity<InputState>,
@@ -48,10 +50,6 @@ pub(crate) struct Inputs {
     pub create_avatar_custom: Entity<InputState>,
     pub profile_name: Entity<InputState>,
     pub profile_role: Entity<InputState>,
-    pub profile_model: Entity<InputState>,
-    pub profile_provider: Entity<InputState>,
-    pub profile_effort: Entity<InputState>,
-    pub profile_permission: Entity<InputState>,
     pub purpose_text: Entity<TextareaState>,
     pub edit_name: Entity<InputState>,
     pub edit_role: Entity<InputState>,
@@ -104,7 +102,7 @@ pub(crate) struct Inputs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ProfileSelectKind { Agent, Effort, Permission }
+pub(crate) enum ProfileSelectKind { Agent, Model, Effort, Permission }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TopBarMenu { NewThreadAgent(i32, i32), BotActions(i32, i32) }
@@ -128,11 +126,14 @@ pub struct BotsView {
     pub(crate) avatar_cache: HashMap<String, Arc<Image>>,
     pub(crate) synced_knowledge_key: Option<String>,
     pub(crate) knowledge_query: String,
+    pub(crate) expanded_memory_snapshots: HashSet<String>,
     pub(crate) groups_sidebar: Option<Entity<mt_gpui_groups::GroupsView>>,
     pub(crate) chat_slot_renderer: Option<BotChatSlotRenderer>,
     pub(crate) chat_body: Option<AnyView>,
     pub(crate) host_collapsed: bool,
     pub(crate) profile_select: Option<(ProfileSelectKind, i32, i32)>,
+    pub(crate) model_catalog_loader: Option<BotModelCatalogLoader>,
+    pub(crate) profile_avatar_anchor: (i32, i32),
     pub(crate) topbar_menu: Option<TopBarMenu>,
     pub(crate) e2e_pending_item: Option<String>,
     pub(crate) synced_item_edit_key: Option<String>,
@@ -144,7 +145,7 @@ fn empty_snapshot() -> BotSnapshot {
     BotSnapshot {
         bots: vec![], items: vec![], automations: vec![], runs: vec![], templates: vec![],
         handoffs: vec![], queued_deliveries: vec![], usage_limits: vec![], suggestions: vec![],
-        groups: vec![], triggers: vec![], needs_you_count: 0,
+        groups: vec![], triggers: vec![], memory_history: Default::default(), needs_you_count: 0,
     }
 }
 
@@ -251,10 +252,6 @@ impl BotsView {
             create_avatar_custom: inp("Emoji, initials, or image path / data URL", window, cx),
             profile_name: inp("Name", window, cx),
             profile_role: inp("Role", window, cx),
-            profile_model: inp("Model", window, cx),
-            profile_provider: inp("Provider", window, cx),
-            profile_effort: inp("Effort", window, cx),
-            profile_permission: inp("Permission mode", window, cx),
             purpose_text: area("What is this workspace for?", window, cx),
             edit_name: inp("Name", window, cx),
             edit_role: inp("Role", window, cx),
@@ -351,9 +348,9 @@ impl BotsView {
             pending_post_create_tidy_up: false, pending_post_create_automations: Vec::new(),
             create_inputs_dirty: false, takeover_inputs_dirty: false, view_event_handler: None,
             event_handle, avatar_cache: HashMap::new(), synced_knowledge_key: None,
-            knowledge_query: String::new(), groups_sidebar: None, chat_slot_renderer: None,
+            knowledge_query: String::new(), expanded_memory_snapshots: HashSet::new(), groups_sidebar: None, chat_slot_renderer: None,
             chat_body: None, host_collapsed: false,
-            host_sidebar_width: 260.0, profile_select: None, topbar_menu: None,
+            host_sidebar_width: 260.0, profile_select: None, topbar_menu: None, model_catalog_loader: None, profile_avatar_anchor: (0, 0),
             e2e_pending_item, synced_item_edit_key: None, _subscriptions: subs,
         }
     }
@@ -411,6 +408,14 @@ impl BotsView {
     pub fn set_chat_body(&mut self, view: Option<AnyView>, cx: &mut Context<Self>) { self.chat_body = view; cx.notify(); }
     pub fn set_known_projects(&mut self, projects: Vec<BotLinkedProject>, cx: &mut Context<Self>) { self.state.set_known_projects(projects); cx.notify(); }
     pub fn set_available_agents(&mut self, agents: Vec<BotAgent>, cx: &mut Context<Self>) { self.state.set_available_agents(agents); cx.notify(); }
+    pub fn set_model_catalog_loader(&mut self, loader: BotModelCatalogLoader, cx: &mut Context<Self>) { self.model_catalog_loader = Some(loader); cx.notify(); }
+    pub(crate) fn ensure_model_catalog(&mut self, agent: BotAgent) {
+        let Some(loader) = self.model_catalog_loader.clone() else { return; };
+        if self.state.model_catalogs.contains_key(&agent) || !self.state.model_catalog_loading.insert(agent) { return; }
+        let sender = self.event_handle.sender();
+        let spawned = self.bridge.spawn(async move { let models = tokio::task::spawn_blocking(move || loader(agent)).await.unwrap_or_default(); let _ = sender.send(BotsExternalEvent::ModelCatalog { agent, models }); });
+        if spawned.is_err() { self.state.model_catalog_loading.remove(&agent); }
+    }
     pub fn open_create_draft_with_projects(&mut self, projects: Vec<BotLinkedProject>, cx: &mut Context<Self>) {
         self.state.open_create_modal_with_projects(projects);
         self.create_inputs_dirty = true;
@@ -593,10 +598,6 @@ impl BotsView {
         let purpose = rows.get(self.selected_purpose).map(|r| r.text.clone()).unwrap_or_default();
         self.set_input_value(self.inputs.profile_name.clone(), d.name, window, cx);
         self.set_input_value(self.inputs.profile_role.clone(), d.role, window, cx);
-        self.set_input_value(self.inputs.profile_model.clone(), d.model, window, cx);
-        self.set_input_value(self.inputs.profile_provider.clone(), d.provider, window, cx);
-        self.set_input_value(self.inputs.profile_effort.clone(), d.effort, window, cx);
-        self.set_input_value(self.inputs.profile_permission.clone(), d.permission, window, cx);
         self.set_textarea_value(self.inputs.purpose_text.clone(), purpose, window, cx);
         self.synced_profile_key = Some(key);
     }
@@ -760,7 +761,7 @@ impl Render for BotsView {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape"
                     && (this.topbar_menu.take().is_some()
-                        || this.profile_select.take().is_some()
+                        || this.profile_select.take().is_some() || this.state.close_profile_avatar_popover()
                         || this.close_any_modal())
                 {
                     cx.stop_propagation();

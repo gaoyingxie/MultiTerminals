@@ -2466,3 +2466,26 @@ fn e2e_12_session_registry_and_bot_four_view_projection_invariants() {
     assert_eq!(after.all_visible.len(), visible_before - 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_13_bots_memory_history_undo_refreshes_host_state() {
+    let mut driver = HeadlessIntegrationDriver::new("memory-undo");
+    let before = "# Memory\n\nRestored by undo\n";
+    let bots_dir = driver.root.join("bots_store").join("bots");
+    std::fs::create_dir_all(bots_dir.join("memory-history")).expect("create history dir");
+    let json = format!(
+        r##"{{"last_tidy_fingerprint":"fp","snapshots":[{{"id":"mem_host1","created_at":{NOW_MS},"summary":"+1 / -1 lines","before_content":"# Memory\n\nRestored by undo\n","after_content":"# Memory\n\nTidied\n","added_lines":1,"removed_lines":1,"undone":false}}]}}"##
+    );
+    std::fs::write(bots_dir.join("memory-history").join("bot_alpha.json"), json).expect("write history");
+    driver.bots.run_sync(&driver.bots_backend, BotsAction::Refresh, NOW_MS);
+    driver.bots.run_sync(&driver.bots_backend, BotsAction::ListMemoryHistory { bot_id: "bot_alpha".into() }, NOW_MS);
+    let undo = driver.bots.undo_memory_snapshot_action("mem_host1").expect("undo action");
+    driver.bots.run_sync(&driver.bots_backend, undo, NOW_MS);
+    assert!(driver.bots.error.is_none(), "{:?}", driver.bots.error);
+    assert_eq!(std::fs::read_to_string(bots_dir.join("alpha-bot").join("MEMORY.md")).expect("read memory"), before);
+    assert_eq!(driver.bots.profile.as_ref().expect("profile").files.memory, before);
+    assert!(driver.bots.snapshot.memory_history["bot_alpha"][0].undone);
+    let again = driver.bots.undo_memory_snapshot_action("mem_host1").expect("undo again");
+    driver.bots.run_sync(&driver.bots_backend, again, NOW_MS);
+    assert!(driver.bots.notice.as_deref().unwrap_or("").to_lowercase().contains("already"));
+}

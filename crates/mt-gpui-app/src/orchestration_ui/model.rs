@@ -134,9 +134,12 @@ pub fn wake_kind_key(kind: WakeKind) -> &'static str {
     }
 }
 
+/// True when a worker belongs to a Bot thread and must not render under Projects.
+pub fn is_bot_owned_worker(worker: &WorkerRecord) -> bool { worker.bot_item_id.is_some() || worker.parent_session_id.starts_with("bsess_") || mt_core::host_spi::resolve_owner_for_session(&worker.parent_session_id).is_some() }
+
 /// Match a worker to its owning sidebar session (row id or conversation id).
 pub fn worker_belongs_to_session(worker: &WorkerRecord, session: &OrchestrationSession) -> bool {
-    session.matches_parent(&worker.parent_session_id)
+    !is_bot_owned_worker(worker) && session.matches_parent(&worker.parent_session_id)
 }
 
 /// Return workers owned by `session`, ordered by creation time then id.
@@ -736,7 +739,8 @@ pub fn build_sidebar_group_model(
 
 /// Build the project-level group for workers that match no session row.
 pub fn build_orphan_group_model(project_id: &str, workers: &[WorkerRecord], active_worker_id: Option<&str>, collapsed: bool) -> Option<SidebarWorkerGroupModel> {
-    build_group_model_from(&format!("project:{project_id}"), workers, false, &[], None, active_worker_id, collapsed)
+    let workers: Vec<WorkerRecord> = workers.iter().filter(|w| !is_bot_owned_worker(w)).cloned().collect();
+    build_group_model_from(&format!("project:{project_id}"), &workers, false, &[], None, active_worker_id, collapsed)
 }
 
 /// Workers whose cwd/worktree belongs to `project_path` but match no session.
@@ -747,7 +751,7 @@ pub fn orphan_workers_for_project(all_workers: &[WorkerRecord], sessions: &[Orch
         !root.is_empty() && (p == root || p.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/')))
     };
     let mut list: Vec<WorkerRecord> = all_workers.iter().filter(|w| {
-        !sessions.iter().any(|s| worker_belongs_to_session(w, s))
+        !is_bot_owned_worker(w) && !sessions.iter().any(|s| worker_belongs_to_session(w, s))
             && (within(&w.cwd) || w.worktree.as_ref().is_some_and(|wt| within(&wt.repo_root)))
     }).cloned().collect();
     list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
@@ -2297,5 +2301,32 @@ mod tests {
         assert_eq!(orphan_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w2", "w4"]);
         let owned_model = build_sidebar_group_model(&s, &all, &[], &[], &[], None, false).unwrap();
         assert_eq!(owned_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w1"]);
+    }
+    #[test]
+    fn bot_dispatched_workers_stay_out_of_project_sidebar_groups() {
+        let s = OrchestrationSession::new("tab-1", Some("conv-1"));
+        let bot_item_worker = WorkerRecord {
+            id: "w_bot_item".into(), parent_session_id: "conv-1".into(), cwd: "C:\\repo".into(),
+            bot_item_id: Some("item-1".into()), ..worker("w_bot_item")
+        };
+        let bot_thread_worker = WorkerRecord {
+            id: "w_bot_thread".into(), parent_session_id: "bsess_c52458686f97".into(), cwd: "C:\\repo".into(),
+            ..worker("w_bot_thread")
+        };
+        let ordinary = WorkerRecord { id: "w_ordinary".into(), parent_session_id: "conv-1".into(), cwd: "C:\\repo".into(), ..worker("w_ordinary") };
+        let ordinary_orphan = WorkerRecord { id: "w_orphan".into(), parent_session_id: "gone".into(), cwd: "C:\\repo\\sub".into(), created_at: 20, ..worker("w_orphan") };
+        let all = vec![bot_item_worker, bot_thread_worker, ordinary, ordinary_orphan];
+        let sessions = vec![s.clone()];
+        let orphans = orphan_workers_for_project(&all, &sessions, "C:\\repo");
+        assert_eq!(orphans.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["w_orphan"]);
+        let bot_only = vec![
+            WorkerRecord { bot_item_id: Some("item-1".into()), ..worker("w_bot_only_item") },
+            WorkerRecord { parent_session_id: "bsess_c52458686f97".into(), ..worker("w_bot_only_thread") },
+        ];
+        assert!(build_orphan_group_model("p1", &bot_only, None, false).is_none());
+        let orphan_model = build_orphan_group_model("p1", &orphans, None, false).unwrap();
+        assert_eq!(orphan_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w_orphan"]);
+        let session_model = build_sidebar_group_model(&s, &all, &[], &[], &[], None, false).unwrap();
+        assert_eq!(session_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w_ordinary"]);
     }
 }

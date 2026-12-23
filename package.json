@@ -1,7 +1,7 @@
 {
   "name": "multi-terminals",
   "productName": "MultiTerminals",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Lightweight multi-project terminal workspace",
   "license": "MIT",
   "engines": {

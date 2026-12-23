@@ -98,10 +98,14 @@ impl BotsService {
             inner.delivery_queue.entries().to_vec(), inner.usage_limits.list(), inner.triggers.clone(),
         );
         drop(inner);
+        let memory_history = bots.iter().filter_map(|bot| {
+            let list = memory_history::list_memory_history(self.store.bots_dir(), &bot.id).unwrap_or_default();
+            (!list.is_empty()).then(|| (bot.id.clone(), list))
+        }).collect();
         let groups = self.group_extension().map(|ext| ext.list_groups_json()).unwrap_or_default();
         BotSnapshot {
             bots, items, automations, runs, handoffs, suggestions, groups,
-            queued_deliveries, usage_limits, templates: templates::builtin_templates(), triggers, needs_you_count,
+            queued_deliveries, usage_limits, templates: templates::builtin_templates(), triggers, needs_you_count, memory_history,
         }
     }
 

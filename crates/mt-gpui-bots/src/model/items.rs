@@ -507,6 +507,7 @@ mod tests {
             priority,
             question: None,
             owner_answer: None,
+            answer_delivery: None,
             artifacts: vec![],
             updates: vec![],
             created_at: updated,
@@ -520,6 +521,7 @@ mod tests {
             links: vec![],
             kind: Default::default(),
             snoozed_until: None,
+            waiting_check_back_at: None,
             extra: Default::default(),
         }
     }

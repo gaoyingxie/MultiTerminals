@@ -169,6 +169,7 @@ pub fn recompute_usage_limit_waits<F: Fn(&BotItem) -> Vec<String>>(
                         item.wait_kind = Some(BotItemWaitKind::UsageLimit);
                         item.wait_reason = Some(earliest.reason.clone());
                         item.resume_at = Some(earliest.reset_at);
+                        item.waiting_check_back_at = None;
                         item.updated_at = now_ms;
                         changed.push(item.id.clone());
                     }
@@ -182,6 +183,7 @@ pub fn recompute_usage_limit_waits<F: Fn(&BotItem) -> Vec<String>>(
                     item.wait_kind = None;
                     item.wait_reason = None;
                     item.resume_at = None;
+                    item.waiting_check_back_at = None;
                     item.updated_at = now_ms;
                     changed.push(item.id.clone());
                 } else if let Some(earliest) = stops.iter().min_by_key(|s| s.reset_at) {
@@ -687,6 +689,7 @@ mod tests {
             priority: BotItemPriority::Normal,
             question: None,
             owner_answer: None,
+            answer_delivery: None,
             artifacts: Vec::new(),
             updates: Vec::new(),
             created_at: 100,
@@ -700,6 +703,7 @@ mod tests {
             links: Vec::new(),
             kind: crate::types::BotItemKind::Task,
             snoozed_until: None,
+            waiting_check_back_at: None,
             extra: serde_json::Map::new(),
         }
     }

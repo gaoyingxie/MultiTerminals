@@ -13,7 +13,7 @@
 use serde_json::Value;
 
 use mt_plugin_bots::types::{
-    BotAccentColor, BotAutomationProgressEvent, BotAutomationProgressPhase, BotWakeEvent,
+    BotAccentColor, BotAgent, BotAutomationProgressEvent, BotAutomationProgressPhase, BotWakeEvent,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +131,7 @@ pub enum BotsExternalEvent {
         attention: bool,
         announce: bool,
     },
+    ModelCatalog { agent: BotAgent, models: Vec<mt_gpui_chat::model::types::ModelChoice> },
 }
 
 impl BotsExternalEvent {

@@ -11,6 +11,7 @@ pub mod parity;
 pub mod session_rules;
 mod resume;
 mod workspace_actions;
+pub(crate) use workspace_actions::load_agent_models_cached;
 mod workspace_events;
 mod workspace_render;
 pub(crate) mod workspace_sessions;

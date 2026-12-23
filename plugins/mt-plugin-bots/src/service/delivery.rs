@@ -4,6 +4,34 @@
 
 use crate::*;
 
+
+pub(crate) fn apply_answer_delivery_locked(
+    inner: &mut BotsInner,
+    bot_id: &str,
+    item_id: &str,
+    request_id: &str,
+    state: AnswerDeliveryState,
+    error: Option<String>,
+    now: u64,
+) -> bool {
+    let Some(item) = inner
+        .items
+        .iter_mut()
+        .find(|i| i.id == item_id && i.bot_id == bot_id)
+    else {
+        return false;
+    };
+    let Some(delivery) = item.answer_delivery.as_mut() else {
+        return false;
+    };
+    if delivery.request_id != request_id {
+        return false;
+    }
+    delivery.state = state;
+    delivery.updated_at = now;
+    delivery.error = error;
+    true
+}
 impl BotsService {
     pub fn roster_for_bot(&self, self_bot_id: &str) -> Vec<BotRecord> {
         let inner = self.inner.lock_or_recover();
@@ -83,6 +111,7 @@ impl BotsService {
                 priority,
                 question: item_question,
                 owner_answer: None,
+                answer_delivery: None,
                 artifacts: Vec::new(),
                 updates: vec![BotItemUpdate {
                     id: mt_host::mint_id("upd"),
@@ -100,6 +129,7 @@ impl BotsService {
                 wait_kind: None,
                 wait_reason: None,
                 resume_at: None,
+                waiting_check_back_at: None,
                 links: Vec::new(),
                 kind: BotItemKind::Task,
                 snoozed_until: None,
@@ -189,6 +219,26 @@ impl BotsService {
         )
     }
 
+    pub(crate) fn apply_answer_delivery(
+        &self,
+        bot_id: &str,
+        item_id: &str,
+        request_id: &str,
+        state: AnswerDeliveryState,
+        error: Option<String>,
+    ) -> bool {
+        let now = now_ms();
+        let mut inner = self.inner.lock_or_recover();
+        let changed =
+            apply_answer_delivery_locked(&mut inner, bot_id, item_id, request_id, state, error, now);
+        if changed {
+            if let Err(e) = self.persist_items_locked(&inner) {
+                log("bots", "failed to persist answer delivery state", Some(&e));
+            }
+        }
+        changed
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn deliver_or_queue_attachments(
         &self,
@@ -260,13 +310,57 @@ impl BotsService {
         P: Fn(&str) -> mt_host::host_spi::HostSessionState,
         S: Fn(&str, &str, &str) -> Result<(), String>,
     {
+        self.deliver_or_queue_with_attachments_and_request(
+            bot_id,
+            session_id,
+            kind,
+            item_id,
+            None,
+            prompt,
+            attachments,
+            held_by_owner,
+            probe_state,
+            send_fn,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deliver_or_queue_with_attachments_and_request<P, S>(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        kind: BotDeliveryKind,
+        item_id: Option<String>,
+        request_id: Option<&str>,
+        prompt: String,
+        attachments: Vec<BotItemAttachment>,
+        held_by_owner: bool,
+        probe_state: P,
+        send_fn: S,
+    ) -> bool
+    where
+        P: Fn(&str) -> mt_host::host_spi::HostSessionState,
+        S: Fn(&str, &str, &str) -> Result<(), String>,
+    {
         if !self.is_enabled() {
             return false;
         }
         if session_id.is_empty() {
             return false;
         }
-
+        if let (Some(iid), Some(req)) = (item_id.as_deref(), request_id) {
+            let inner = self.inner.lock_or_recover();
+            let already_delivered = inner.items.iter().any(|i| {
+                i.bot_id == bot_id
+                    && i.id == iid
+                    && i.answer_delivery.as_ref().is_some_and(|d| {
+                        d.request_id == req && d.state == AnswerDeliveryState::Delivered
+                    })
+            });
+            if already_delivered {
+                return true;
+            }
+        }
         let can_try_immediate = if held_by_owner {
             false
         } else {
@@ -295,13 +389,25 @@ impl BotsService {
                 if claimed {
                     let wire_prompt = format_delivery_with_attachments(&prompt, &attachments);
                     match send_fn(&tab_id, &agent, &wire_prompt) {
-                        Ok(()) => return true,
+                        Ok(()) => {
+                            if let (Some(iid), Some(req)) = (item_id.as_deref(), request_id) {
+                                self.apply_answer_delivery(
+                                    bot_id,
+                                    iid,
+                                    req,
+                                    AnswerDeliveryState::Delivered,
+                                    None,
+                                );
+                            }
+                            return true;
+                        }
                         Err(e) => {
                             log(
                                 "bots",
                                 "immediate delivery failed; queuing for retry",
                                 Some(&e),
                             );
+                            let now = now_ms();
                             let mut inner = self.inner.lock_or_recover();
                             inner.delivery_queue.clear_optimistic_busy(session_id);
                             inner.delivery_queue.enqueue(BotQueuedDelivery {
@@ -309,13 +415,29 @@ impl BotsService {
                                 bot_id: bot_id.to_string(),
                                 session_id: session_id.to_string(),
                                 kind,
-                                item_id,
-                                prompt,
-                                attachments,
+                                item_id: item_id.clone(),
+                                request_id: request_id.map(str::to_string),
+                                prompt: prompt.clone(),
+                                attachments: attachments.clone(),
                                 held_by_owner: false,
-                                created_at: now_ms(),
+                                created_at: now,
                             });
+                            let mut answer_changed = false;
+                            if let (Some(iid), Some(req)) = (item_id.as_deref(), request_id) {
+                                answer_changed = apply_answer_delivery_locked(
+                                    &mut inner,
+                                    bot_id,
+                                    iid,
+                                    req,
+                                    AnswerDeliveryState::Failed,
+                                    Some(e.clone()),
+                                    now,
+                                );
+                            }
                             let _ = self.persist_runtime_state_locked(&inner);
+                            if answer_changed {
+                                let _ = self.persist_items_locked(&inner);
+                            }
                             drop(inner);
                             self.emit_changed("delivery_queued");
                             return false;
@@ -338,6 +460,7 @@ impl BotsService {
                 session_id: session_id.to_string(),
                 kind,
                 item_id,
+                request_id: request_id.map(str::to_string),
                 prompt,
                 attachments,
                 held_by_owner,
@@ -412,6 +535,32 @@ impl BotsService {
         let prompt = coalesce_deliveries(&batch);
         match send_fn(&tab_id, &agent, &prompt) {
             Ok(()) => {
+                let now = now_ms();
+                let mut answer_changed = false;
+                {
+                    let mut inner = self.inner.lock_or_recover();
+                    for d in &batch {
+                        if d.kind != BotDeliveryKind::ItemAnswer {
+                            continue;
+                        }
+                        if let (Some(iid), Some(req)) =
+                            (d.item_id.as_deref(), d.request_id.as_deref())
+                        {
+                            answer_changed |= apply_answer_delivery_locked(
+                                &mut inner,
+                                &d.bot_id,
+                                iid,
+                                req,
+                                AnswerDeliveryState::Delivered,
+                                None,
+                                now,
+                            );
+                        }
+                    }
+                    if answer_changed {
+                        let _ = self.persist_items_locked(&inner);
+                    }
+                }
                 self.emit_changed("delivery_drained");
                 count
             }
@@ -421,11 +570,34 @@ impl BotsService {
                     "failed to send coalesced delivery batch; requeuing",
                     Some(&e),
                 );
+                let now = now_ms();
+                let mut answer_changed = false;
                 {
                     let mut inner = self.inner.lock_or_recover();
                     inner.delivery_queue.clear_optimistic_busy(session_id);
+                    for d in &batch {
+                        if d.kind != BotDeliveryKind::ItemAnswer {
+                            continue;
+                        }
+                        if let (Some(iid), Some(req)) =
+                            (d.item_id.as_deref(), d.request_id.as_deref())
+                        {
+                            answer_changed |= apply_answer_delivery_locked(
+                                &mut inner,
+                                &d.bot_id,
+                                iid,
+                                req,
+                                AnswerDeliveryState::Failed,
+                                Some(e.clone()),
+                                now,
+                            );
+                        }
+                    }
                     inner.delivery_queue.requeue_front(batch);
                     let _ = self.persist_runtime_state_locked(&inner);
+                    if answer_changed {
+                        let _ = self.persist_items_locked(&inner);
+                    }
                 }
                 self.emit_changed("delivery_requeued");
                 0

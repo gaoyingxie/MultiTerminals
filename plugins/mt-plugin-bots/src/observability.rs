@@ -1043,6 +1043,7 @@ mod tests {
             priority: BotItemPriority::Normal,
             question: None,
             owner_answer: None,
+            answer_delivery: None,
             artifacts: Vec::new(),
             updates: vec![BotItemUpdate {
                 id: "upd_1".to_string(),
@@ -1066,6 +1067,7 @@ mod tests {
             wait_reason: None,
             resume_at: None,
             snoozed_until: None,
+            waiting_check_back_at: None,
             links: Vec::new(),
             kind: BotItemKind::Task,
             extra: serde_json::Map::new(),

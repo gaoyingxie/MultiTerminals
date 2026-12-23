@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.5
+
+（2026-12-23）Bot reliability, Owner Answer delivery tracking, tidy-up memory snapshots, and sidebar and profile polish.
+
+- **Excluded Bot-owned orchestration workers from Projects sidebar worker groups**：workers spawned by Bots no longer appear under project session worker groups in the sidebar.
+- **Polished Bot Profile UX**：the `Model` field is now a dropdown reusing the agent model catalogs, the header avatar opens a clickable picker popover, and the duplicate `Danger zone` card was removed.
+- **Added persistent Owner Answer delivery tracking**：answers show `Queued` / `Delivered` / `Failed` states with idempotent `request_id` flush reconciliation and compact `Retry` / `Discard` actions.
+- **Added Memory Tidy-up sidecar snapshots**：tidy-up runs store before/after snapshots outside the bot home with an expandable diff preview, one-click `Undo`, and scheduled no-op skip when memory is unchanged.
+- **Improved Bots waiting and look-around scheduling**：manual `Waiting` items get a one-time 72-hour check-back, and `Look around` runs are staggered deterministically per bot by minute.
+
 ## 1.0.4
 
 （2026-12-23）Navigation lock-in fix, sidebar worker organization, native spinner, cleaner agent rows, and standard root workspace layout.

@@ -636,6 +636,7 @@ mod tests {
             priority: BotItemPriority::Normal,
             question: None,
             owner_answer: None,
+            answer_delivery: None,
             artifacts: vec![],
             updates: vec![],
             created_at: 10,
@@ -659,6 +660,7 @@ mod tests {
                 .unwrap_or_default(),
             kind: Default::default(),
             snoozed_until: None,
+            waiting_check_back_at: None,
             extra: Default::default(),
         }
     }

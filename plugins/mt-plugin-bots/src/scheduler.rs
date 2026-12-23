@@ -1,7 +1,7 @@
 //! Background automation scheduler for MultiTerminals Bots.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -23,7 +23,7 @@ use super::types::{
     BotAutomationRun, BotAutomationRunStatus, BotAutomationTrigger, BotRecord, BotScheduleKind,
     BotStatus, BotTrigger,
 };
-use super::{now_ms, BotsInner, BotsService};
+use super::{memory_history, now_ms, BotsInner, BotsService};
 
 pub const CATCHUP_GRACE_MS: u64 = 15 * 60 * 1000;
 pub const MAX_RUNS_HISTORY: usize = 100;
@@ -124,6 +124,7 @@ impl SchedulerHandle {
                     for item in prepare_startup_catchup(&svc, now) { spawn_execution(Arc::clone(&svc), item); }
                     svc.process_due_usage_limit_resumes(now);
                     svc.sweep_expired_snoozes(now);
+                    svc.sweep_waiting_check_backs(now);
                 }
             } else { return; }
 
@@ -246,6 +247,7 @@ pub(crate) fn prepare_startup_catchup(service: &BotsService, now: u64) -> Vec<Pe
 }
 
 pub(crate) fn prepare_due_tick(service: &BotsService, now: u64) -> Vec<PendingDispatch> {
+    service.sweep_waiting_check_backs(now);
     prepare_scheduled_automations(service, now, false)
 }
 
@@ -256,7 +258,7 @@ fn prepare_scheduled_automations(service: &BotsService, now: u64, is_catchup: bo
         let mut inner = service.inner.lock_or_recover();
         let mut new_runs = Vec::new();
         {
-            let BotsInner { bots, automations, in_flight, .. } = &mut *inner;
+            let BotsInner { bots, automations, in_flight, pending_tidy_before, .. } = &mut *inner;
             for automation in automations.iter_mut() {
                 if !automation.enabled { continue; }
                 let Some(due_at) = automation.next_run_at else {
@@ -292,7 +294,30 @@ fn prepare_scheduled_automations(service: &BotsService, now: u64, is_catchup: bo
                     new_runs.push(make_skipped_run(automation, trigger, now, msg));
                     continue;
                 }
+                if automation.kind == BotAutomationKind::TidyUp {
+                    let home = Path::new(&bot.home_path);
+                    let fingerprint = memory_history::memory_fingerprint(home);
+                    let last = memory_history::load_history(service.store.bots_dir(), &bot.id).last_tidy_fingerprint;
+                    if fingerprint.is_empty() || last.as_deref() == Some(fingerprint.as_str()) {
+                        let msg = if fingerprint.is_empty() {
+                            "Skipped: no memory changes to tidy"
+                        } else {
+                            "Skipped: no memory changes since last tidy-up"
+                        };
+                        let run = make_skipped_run(automation, trigger, now, msg);
+                        automation.last_run_at = Some(now);
+                        automation.last_status = Some(BotAutomationRunStatus::Skipped);
+                        automation.last_summary = run.summary.clone();
+                        new_runs.push(run);
+                        continue;
+                    }
+                }
                 let run_id = mt_host::mint_id("run");
+                if automation.kind == BotAutomationKind::TidyUp {
+                    if let Ok(before) = memory_history::read_memory_file(Path::new(&bot.home_path)) {
+                        pending_tidy_before.insert(run_id.clone(), before);
+                    }
+                }
                 let policy = execution_policy_for_automation(automation);
                 new_runs.push(make_running_run(&run_id, &automation.id, &automation.bot_id, trigger, now, run_kind_for_automation(automation)));
                 in_flight.insert(automation.id.clone());
@@ -329,6 +354,11 @@ pub(crate) fn prepare_manual_run(
             return Err("automation already has a run in progress".into());
         }
         let run_id = mt_host::mint_id("run");
+        if automation.kind == BotAutomationKind::TidyUp {
+            if let Ok(before) = memory_history::read_memory_file(Path::new(&bot.home_path)) {
+                inner.pending_tidy_before.insert(run_id.clone(), before);
+            }
+        }
         let policy = execution_policy_for_automation(&automation);
         let run = make_running_run(&run_id, &automation.id, &automation.bot_id, BotAutomationTrigger::Manual, now, run_kind_for_automation(&automation));
         inner.in_flight.insert(automation.id.clone());
@@ -387,7 +417,7 @@ pub(crate) fn prepare_due_look_around(service: &BotsService, now: u64) -> Vec<Pe
                 let usage_limit_reset_at = usage_limits_list.iter()
                     .filter(|u| u.bot_id.as_deref() == Some(bot.id.as_str()))
                     .map(|u| u.reset_at).max();
-                if !look_around::is_due(&bot.look_around, now, tz_offset_minutes, usage_limit_reset_at, in_flight.contains(&auto_id)).is_due() {
+                if !look_around::is_due_for_bot(&bot.look_around, &bot.id, now, tz_offset_minutes, usage_limit_reset_at, in_flight.contains(&auto_id)).is_due() {
                     continue;
                 }
                 let run_id = mt_host::mint_id("run");
@@ -593,6 +623,7 @@ fn finish_run(
     retried_reason: Option<String>,
     finished_at: u64,
 ) {
+    finalize_tidy_snapshot(service, run_id, result.is_ok(), finished_at);
     {
         let mut inner = service.inner.lock_or_recover();
         inner.in_flight.remove(automation_id);
@@ -648,6 +679,36 @@ fn finish_run(
         }
     }
     service.emit_changed("automation_run_finished");
+}
+
+fn finalize_tidy_snapshot(service: &BotsService, run_id: &str, succeeded: bool, finished_at: u64) {
+    let pending = {
+        let mut inner = service.inner.lock_or_recover();
+        let before = inner.pending_tidy_before.remove(run_id);
+        let info = inner.runs.iter().find(|r| r.id == run_id)
+            .filter(|r| r.kind.as_deref() == Some("tidy_up"))
+            .and_then(|r| inner.bots.iter().find(|b| b.id == r.bot_id)
+                .map(|b| (b.id.clone(), PathBuf::from(&b.home_path))));
+        match (before, info) {
+            (Some(before), Some((bot_id, home))) => Some((bot_id, home, before)),
+            _ => None,
+        }
+    };
+    let Some((bot_id, home, before)) = pending else { return; };
+    if !succeeded { return; }
+    let after = match memory_history::read_memory_file(&home) {
+        Ok(content) => content,
+        Err(err) => {
+            log("bots", "failed to read MEMORY.md after tidy-up", Some(&err));
+            return;
+        }
+    };
+    let fingerprint = memory_history::memory_fingerprint(&home);
+    if let Err(err) = memory_history::record_tidy_result(
+        service.store.bots_dir(), &bot_id, &before, &after, &fingerprint, finished_at,
+    ) {
+        log("bots", "failed to record memory tidy-up snapshot", Some(&err));
+    }
 }
 
 fn make_skipped_run(automation: &BotAutomation, trigger: BotAutomationTrigger, now: u64, reason: &str) -> BotAutomationRun {
@@ -1011,6 +1072,190 @@ mod tests {
         assert_eq!(snap.runs[0].status, BotAutomationRunStatus::Failed);
         assert_eq!(snap.runs[0].attempts, 1);
         assert_eq!(snap.runs[0].retried_reason, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn due_tick_runs_waiting_check_back_scan() {
+        let dir = temp_dir("waiting-check-back-tick");
+        let (runner, calls, _) = FakeRunner::new("NO_REPLY");
+        let svc = make_service(&dir, runner);
+        let bot = create_test_bot(&svc, "Waiting Tick Bot");
+        let base = 1_800_000_000_000u64;
+        let item = svc
+            .create_item(crate::types::BotItemCreateInput {
+                bot_id: bot.id.clone(),
+                session_id: None,
+                title: "Long manual wait".to_string(),
+                status: Some(crate::types::BotItemStatus::Working),
+                ..Default::default()
+            })
+            .unwrap();
+        svc.update_item(crate::types::BotItemUpdateInput {
+            id: item.id.clone(),
+            status: Some(crate::types::BotItemStatus::Waiting),
+            ..Default::default()
+        })
+        .unwrap();
+        {
+            let mut inner = svc.inner.lock_or_recover();
+            let stored = inner.items.iter_mut().find(|i| i.id == item.id).unwrap();
+            stored.updated_at = base;
+        }
+        assert_eq!(svc.get_item(&item.id).unwrap().waiting_check_back_at, None);
+
+        let due = base + crate::WAITING_CHECK_BACK_AFTER_MS;
+        let dispatches = prepare_due_tick(&svc, due);
+        assert!(dispatches.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(svc.get_item(&item.id).unwrap().waiting_check_back_at, Some(due));
+        let snap = svc.snapshot();
+        assert!(snap
+            .queued_deliveries
+            .iter()
+            .any(|d| d.item_id.as_deref() == Some(item.id.as_str())));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn create_tidy_automation(svc: &BotsService, bot_id: &str) -> BotAutomation {
+        svc.create_automation(BotAutomationCreateInput {
+            bot_id: bot_id.to_string(),
+            title: "Nightly Memory Tidy-up".to_string(),
+            prompt: "Tidy memory".to_string(),
+            kind: Some(BotAutomationKind::TidyUp),
+            schedule_kind: BotScheduleKind::Interval,
+            schedule_expr: "1h".to_string(),
+            enabled: Some(true),
+        })
+        .unwrap()
+    }
+
+    fn set_automation_due(svc: &BotsService, automation_id: &str, due_at: u64) {
+        let mut inner = svc.inner.lock_or_recover();
+        let auto = inner.automations.iter_mut().find(|a| a.id == automation_id).unwrap();
+        auto.next_run_at = Some(due_at);
+    }
+
+    struct MemoryEditRunner {
+        next_content: String,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AutomationRunner for MemoryEditRunner {
+        fn execute(&self, req: AutomationExecRequest) -> Result<AutomationExecResult, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(Path::new(&req.bot.home_path).join("MEMORY.md"), &self.next_content)
+                .map_err(|e| e.to_string())?;
+            Ok(AutomationExecResult {
+                reply_text: "Tidied memory".to_string(),
+                session_id: Some("sess_memory".to_string()),
+                activity: Vec::new(),
+                has_transcript: false,
+            })
+        }
+    }
+
+    #[test]
+    fn scheduled_tidy_up_skips_unchanged_memory_but_manual_run_always_runs() {
+        let dir = temp_dir("tidy-skip");
+        let (runner, calls, _) = FakeRunner::new("Tidied");
+        let svc = make_service(&dir, runner);
+        let bot = create_test_bot(&svc, "Tidy Skip Bot");
+        std::fs::write(Path::new(&bot.home_path).join("MEMORY.md"), "# Memory\n\nfact one\n").unwrap();
+        let auto = create_tidy_automation(&svc, &bot.id);
+        let now = 2_000_000_000_000u64;
+        set_automation_due(&svc, &auto.id, now - 1);
+        let dispatches = prepare_due_tick(&svc, now);
+        assert_eq!(dispatches.len(), 1);
+        for dispatch in dispatches {
+            execute_and_record(&svc, dispatch);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let next_now = now + 60_000;
+        set_automation_due(&svc, &auto.id, next_now - 1);
+        assert!(prepare_due_tick(&svc, next_now).is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snap = svc.snapshot();
+        assert_eq!(snap.runs[0].status, BotAutomationRunStatus::Skipped);
+        assert!(snap.runs[0].summary.as_deref().unwrap_or("").contains("no memory changes"));
+
+        let (_, manual) = prepare_manual_run(&svc, &auto.id, next_now + 1_000).unwrap();
+        execute_and_record(&svc, manual);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_tidy_up_skips_when_memory_is_empty_but_manual_runs() {
+        let dir = temp_dir("tidy-empty");
+        let (runner, calls, _) = FakeRunner::new("Tidied");
+        let svc = make_service(&dir, runner);
+        let bot = create_test_bot(&svc, "Tidy Empty Bot");
+        std::fs::write(Path::new(&bot.home_path).join("MEMORY.md"), "").unwrap();
+        let auto = create_tidy_automation(&svc, &bot.id);
+        let now = 2_000_000_000_000u64;
+        set_automation_due(&svc, &auto.id, now - 1);
+        assert!(prepare_due_tick(&svc, now).is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let snap = svc.snapshot();
+        assert_eq!(snap.runs[0].status, BotAutomationRunStatus::Skipped);
+        assert!(snap.runs[0].summary.as_deref().unwrap_or("").contains("no memory"));
+
+        let (_, manual) = prepare_manual_run(&svc, &auto.id, now + 1_000).unwrap();
+        execute_and_record(&svc, manual);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidy_up_records_before_after_snapshot_and_undo_restores_memory() {
+        let dir = temp_dir("tidy-snapshot");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let initial = "line one\nshared\n";
+        let updated = "line one\nshared\nnew line\n";
+        let runner = Arc::new(MemoryEditRunner {
+            next_content: updated.to_string(),
+            calls: Arc::clone(&calls),
+        });
+        let svc = make_service(&dir, runner);
+        let bot = create_test_bot(&svc, "Tidy Snapshot Bot");
+        let memory_path = Path::new(&bot.home_path).join("MEMORY.md");
+        std::fs::write(&memory_path, initial).unwrap();
+        let auto = create_tidy_automation(&svc, &bot.id);
+        let now = 2_000_000_000_000u64;
+        set_automation_due(&svc, &auto.id, now - 1);
+        for dispatch in prepare_due_tick(&svc, now) {
+            execute_and_record(&svc, dispatch);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let history = svc.list_memory_history(&bot.id).unwrap();
+        assert_eq!(history.len(), 1);
+        let snapshot = &history[0];
+        assert_eq!(snapshot.before_content, initial);
+        assert_eq!(snapshot.after_content, updated);
+        assert_eq!(snapshot.added_lines, 1);
+        assert_eq!(snapshot.removed_lines, 0);
+        assert_eq!(snapshot.summary, "+1 / -0 lines");
+        assert!(!snapshot.undone);
+        let sidecar = memory_history::history_path(&svc.data_dir().join("bots"), &bot.id).unwrap();
+        assert!(sidecar.exists());
+        assert!(!sidecar.starts_with(Path::new(&bot.home_path)));
+
+        let undone = svc.undo_memory_snapshot(&bot.id, &snapshot.id).unwrap();
+        assert!(!undone.already_undone);
+        assert_eq!(std::fs::read_to_string(&memory_path).unwrap(), initial);
+        assert_eq!(undone.profile.memory, initial);
+        assert!(undone.memory_history[0].undone);
+
+        let again = svc.undo_memory_snapshot(&bot.id, &snapshot.id).unwrap();
+        assert!(again.already_undone);
+        assert!(again.message.to_lowercase().contains("already"));
+        assert_eq!(std::fs::read_to_string(&memory_path).unwrap(), initial);
+        let after = svc.list_memory_history(&bot.id).unwrap();
+        assert_eq!(after.len(), 1);
+        assert!(after[0].undone);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

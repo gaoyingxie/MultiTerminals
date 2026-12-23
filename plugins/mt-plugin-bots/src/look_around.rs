@@ -342,9 +342,26 @@ pub struct WindowSlot {
 fn is_weekday(local_day: i64) -> bool { (1..=5).contains(&dow_from_days(local_day)) }
 fn tz_offset_ms(tz_offset_minutes: i32) -> i128 { (tz_offset_minutes as i128) * (MS_PER_MINUTE as i128) }
 
-pub fn active_slot_at(cfg: &BotLookAroundConfig, now_ms: u64, tz_offset_minutes: i32) -> Option<WindowSlot> {
+pub const STAGGER_WINDOW_MINUTES: u64 = 60;
+
+/// Deterministic per-bot minute offset (0..=59) within each scheduling hour.
+pub fn bot_stagger_minute(bot_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bot_id.as_bytes() {
+        hash = (hash ^ (*byte as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash % STAGGER_WINDOW_MINUTES
+}
+
+fn active_slot_at_with_stagger(
+    cfg: &BotLookAroundConfig,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+    stagger_minutes: u64,
+) -> Option<WindowSlot> {
     let cfg = cfg.normalized();
     let offset_ms = tz_offset_ms(tz_offset_minutes);
+    let stagger_ms = (stagger_minutes % STAGGER_WINDOW_MINUTES) * MS_PER_MINUTE;
     let local_ms = (now_ms as i128) + offset_ms;
     let local_day = local_ms.div_euclid(MS_PER_DAY as i128) as i64;
     let ms_of_day = local_ms.rem_euclid(MS_PER_DAY as i128) as u64;
@@ -363,9 +380,13 @@ pub fn active_slot_at(cfg: &BotLookAroundConfig, now_ms: u64, tz_offset_minutes:
     }
     let window_start_local = (window_day as i128) * (MS_PER_DAY as i128) + (start_ms as i128);
     let window_end_local = window_start_local + ((cfg.window_hours() * MS_PER_HOUR) as i128);
+    let effective_start_local = window_start_local + (stagger_ms as i128);
+    if local_ms < effective_start_local || local_ms >= window_end_local {
+        return None;
+    }
     let every_ms = (cfg.every_hours as u64) * MS_PER_HOUR;
-    let slot_index = ((local_ms - window_start_local) as u64 / every_ms) as u32;
-    let slot_start_local = window_start_local + (slot_index as i128) * (every_ms as i128);
+    let slot_index = ((local_ms - effective_start_local) as u64 / every_ms) as u32;
+    let slot_start_local = effective_start_local + (slot_index as i128) * (every_ms as i128);
     let slot_end_local = (slot_start_local + (every_ms as i128)).min(window_end_local);
     Some(WindowSlot {
         window_day,
@@ -375,12 +396,26 @@ pub fn active_slot_at(cfg: &BotLookAroundConfig, now_ms: u64, tz_offset_minutes:
     })
 }
 
-pub fn is_due(
+pub fn active_slot_at(cfg: &BotLookAroundConfig, now_ms: u64, tz_offset_minutes: i32) -> Option<WindowSlot> {
+    active_slot_at_with_stagger(cfg, now_ms, tz_offset_minutes, 0)
+}
+
+pub fn active_slot_at_for_bot(
+    cfg: &BotLookAroundConfig,
+    bot_id: &str,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+) -> Option<WindowSlot> {
+    active_slot_at_with_stagger(cfg, now_ms, tz_offset_minutes, bot_stagger_minute(bot_id))
+}
+
+fn is_due_with_stagger(
     cfg: &BotLookAroundConfig,
     now_ms: u64,
     tz_offset_minutes: i32,
     usage_limit_reset_at: Option<u64>,
     running: bool,
+    stagger_minutes: u64,
 ) -> LookAroundDecision {
     if !cfg.enabled { return LookAroundDecision::Disabled; }
     if cfg.armed_at.is_none() { return LookAroundDecision::NotArmed; }
@@ -392,14 +427,14 @@ pub fn is_due(
         return LookAroundDecision::SkippedRecentManual;
     }
     let cfg = cfg.normalized();
-    let Some(current_slot) = active_slot_at(&cfg, now_ms, tz_offset_minutes) else {
+    let Some(current_slot) = active_slot_at_with_stagger(&cfg, now_ms, tz_offset_minutes, stagger_minutes) else {
         return LookAroundDecision::OutsideWindow;
     };
     if let Some(last_seen) = cfg.last_seen_at {
         if now_ms.saturating_sub(last_seen) < (cfg.every_hours as u64) * MS_PER_HOUR {
             return LookAroundDecision::AlreadyRanInSlot;
         }
-        if active_slot_at(&cfg, last_seen, tz_offset_minutes)
+        if active_slot_at_with_stagger(&cfg, last_seen, tz_offset_minutes, stagger_minutes)
             .is_some_and(|s| s.window_day == current_slot.window_day && s.slot_index == current_slot.slot_index)
         {
             return LookAroundDecision::AlreadyRanInSlot;
@@ -408,22 +443,54 @@ pub fn is_due(
     LookAroundDecision::Due
 }
 
-#[cfg(test)]
-pub fn next_due_at(
+pub fn is_due(
     cfg: &BotLookAroundConfig,
     now_ms: u64,
     tz_offset_minutes: i32,
     usage_limit_reset_at: Option<u64>,
+    running: bool,
+) -> LookAroundDecision {
+    is_due_with_stagger(cfg, now_ms, tz_offset_minutes, usage_limit_reset_at, running, 0)
+}
+
+pub fn is_due_for_bot(
+    cfg: &BotLookAroundConfig,
+    bot_id: &str,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+    usage_limit_reset_at: Option<u64>,
+    running: bool,
+) -> LookAroundDecision {
+    is_due_with_stagger(
+        cfg,
+        now_ms,
+        tz_offset_minutes,
+        usage_limit_reset_at,
+        running,
+        bot_stagger_minute(bot_id),
+    )
+}
+
+#[cfg(test)]
+fn next_due_at_with_stagger(
+    cfg: &BotLookAroundConfig,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+    usage_limit_reset_at: Option<u64>,
+    stagger_minutes: u64,
 ) -> Option<u64> {
     if !cfg.enabled || cfg.armed_at.is_none() { return None; }
     let cfg = cfg.normalized();
     let every_ms = (cfg.every_hours as u64) * MS_PER_HOUR;
     let offset_ms = tz_offset_ms(tz_offset_minutes);
+    let stagger_ms = (stagger_minutes % STAGGER_WINDOW_MINUTES) * MS_PER_MINUTE;
     let mut candidate = now_ms.max(usage_limit_reset_at.unwrap_or(0));
     if let Some(manual_at) = cfg.last_manual_run_at {
         candidate = candidate.max(manual_at.saturating_add(LOOK_RECENT_MS));
     }
-    let last_slot = cfg.last_seen_at.and_then(|last| active_slot_at(&cfg, last, tz_offset_minutes));
+    let last_slot = cfg.last_seen_at.and_then(|last| {
+        active_slot_at_with_stagger(&cfg, last, tz_offset_minutes, stagger_minutes)
+    });
     if let Some(last_seen) = cfg.last_seen_at {
         candidate = candidate.max(last_seen.saturating_add(every_ms));
         if let Some(slot) = last_slot {
@@ -431,8 +498,9 @@ pub fn next_due_at(
         }
     }
     let start_ms = (cfg.start_hour as u64) * MS_PER_HOUR;
+    let start_with_stagger_ms = start_ms + stagger_ms;
     for _ in 0..14 {
-        if let Some(slot) = active_slot_at(&cfg, candidate, tz_offset_minutes) {
+        if let Some(slot) = active_slot_at_with_stagger(&cfg, candidate, tz_offset_minutes, stagger_minutes) {
             if last_slot.is_some_and(|p| p.window_day == slot.window_day && p.slot_index == slot.slot_index) {
                 candidate = slot.slot_end_utc_ms.max(candidate.saturating_add(1));
                 continue;
@@ -442,11 +510,11 @@ pub fn next_due_at(
         let local_ms = (candidate as i128) + offset_ms;
         let local_day = local_ms.div_euclid(MS_PER_DAY as i128) as i64;
         let ms_of_day = local_ms.rem_euclid(MS_PER_DAY as i128) as u64;
-        let mut next_day = if ms_of_day < start_ms { local_day } else { local_day + 1 };
+        let mut next_day = if ms_of_day < start_with_stagger_ms { local_day } else { local_day + 1 };
         if cfg.weekdays_only {
             while !is_weekday(next_day) { next_day += 1; }
         }
-        let next_utc = (next_day as i128) * (MS_PER_DAY as i128) + (start_ms as i128) - offset_ms;
+        let next_utc = (next_day as i128) * (MS_PER_DAY as i128) + (start_with_stagger_ms as i128) - offset_ms;
         candidate = if next_utc < 0 {
             candidate.saturating_add(MS_PER_DAY)
         } else {
@@ -454,6 +522,33 @@ pub fn next_due_at(
         };
     }
     None
+}
+
+#[cfg(test)]
+pub fn next_due_at(
+    cfg: &BotLookAroundConfig,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+    usage_limit_reset_at: Option<u64>,
+) -> Option<u64> {
+    next_due_at_with_stagger(cfg, now_ms, tz_offset_minutes, usage_limit_reset_at, 0)
+}
+
+#[cfg(test)]
+pub fn next_due_at_for_bot(
+    cfg: &BotLookAroundConfig,
+    bot_id: &str,
+    now_ms: u64,
+    tz_offset_minutes: i32,
+    usage_limit_reset_at: Option<u64>,
+) -> Option<u64> {
+    next_due_at_with_stagger(
+        cfg,
+        now_ms,
+        tz_offset_minutes,
+        usage_limit_reset_at,
+        bot_stagger_minute(bot_id),
+    )
 }
 
 pub fn compute_fingerprint(title: &str, project_path: Option<&str>) -> String {
@@ -1814,5 +1909,172 @@ mod tests {
             is_due(&cfg, mon_10, 0, None, false),
             LookAroundDecision::AlreadyRanInSlot
         );
+    }
+
+    // ---- Deterministic per-bot minute stagger ----
+
+    #[test]
+    fn bot_stagger_minute_is_stable_and_spread_across_bots() {
+        let first = bot_stagger_minute("bot-alpha");
+        assert_eq!(first, bot_stagger_minute("bot-alpha"));
+        assert!(first < STAGGER_WINDOW_MINUTES);
+        assert!(bot_stagger_minute("") < STAGGER_WINDOW_MINUTES);
+
+        let mut distinct = std::collections::HashSet::new();
+        for i in 0..32 {
+            distinct.insert(bot_stagger_minute(&format!("bot-{i}")));
+        }
+        assert!(
+            distinct.len() >= 20,
+            "expected staggered minutes to spread across bots, got {} distinct",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn staggered_bot_due_only_after_its_offset_within_window() {
+        let cfg = armed_cfg(); // Mon-Fri [08:00, 20:00), every 4h
+        let bot_a = "bot-stagger-a";
+        let bot_b = "bot-stagger-b";
+        let offset_a = bot_stagger_minute(bot_a);
+        let offset_b = bot_stagger_minute(bot_b);
+        // Pick two bot ids with distinct offsets if this pair happens to collide.
+        let (mut id_a, mut off_a, mut id_b, mut off_b) = if offset_a != offset_b {
+            (bot_a.to_string(), offset_a, bot_b.to_string(), offset_b)
+        } else {
+            let mut found = None;
+            for i in 0..64 {
+                let id = format!("bot-spread-{i}");
+                let off = bot_stagger_minute(&id);
+                if off != offset_a {
+                    found = Some((id, off));
+                    break;
+                }
+            }
+            let (id, off) = found.expect("expected two bots with different stagger minutes");
+            (bot_a.to_string(), offset_a, id, off)
+        };
+        if off_a > off_b {
+            std::mem::swap(&mut id_a, &mut id_b);
+            std::mem::swap(&mut off_a, &mut off_b);
+        }
+        assert!(off_b > off_a);
+
+        let mon_base = utc_ms_from_local(2025, 1, 6, 8, 0, 0, 0);
+        let due_a = mon_base + off_a * MS_PER_MINUTE;
+        let due_b = mon_base + off_b * MS_PER_MINUTE;
+
+        // Before a bot's offset minute it is outside the staggered window.
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_a, due_a.saturating_sub(1), 0, None, false),
+            LookAroundDecision::OutsideWindow
+        );
+        assert_eq!(
+            next_due_at_for_bot(&cfg, &id_a, mon_base + 1_000, 0, None),
+            Some(due_a)
+        );
+        if off_a > 0 {
+            assert_eq!(
+                is_due_for_bot(&cfg, &id_a, mon_base, 0, None, false),
+                LookAroundDecision::OutsideWindow
+            );
+        }
+
+        // At its own offset minute it becomes due; a later-offset bot is not due yet.
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_a, due_a, 0, None, false),
+            LookAroundDecision::Due
+        );
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_b, due_a, 0, None, false),
+            LookAroundDecision::OutsideWindow
+        );
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_b, due_b, 0, None, false),
+            LookAroundDecision::Due
+        );
+
+        // Existing manual cooldown semantics still apply on the staggered grid.
+        let mut cooling = cfg.clone();
+        cooling.last_manual_run_at = Some(due_a);
+        assert_eq!(
+            is_due_for_bot(&cooling, &id_a, due_a + 30_000, 0, None, false),
+            LookAroundDecision::SkippedRecentManual
+        );
+        assert_eq!(
+            is_due_for_bot(&cooling, &id_a, due_a + LOOK_RECENT_MS, 0, None, false),
+            LookAroundDecision::Due
+        );
+
+        // Usage-limit deferral wins over the staggered window.
+        let reset_at = due_a + 30 * MS_PER_MINUTE;
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_a, due_a + 1_000, 0, Some(reset_at), false),
+            LookAroundDecision::DeferredUntil(reset_at)
+        );
+
+        // Same-slot dedup after a run, then the next staggered slot becomes due.
+        let mut ran = cfg.clone();
+        ran.last_seen_at = Some(due_a + 5_000);
+        assert_eq!(
+            is_due_for_bot(&ran, &id_a, due_a + 5 * MS_PER_MINUTE, 0, None, false),
+            LookAroundDecision::AlreadyRanInSlot
+        );
+        let next_slot = due_a + 4 * MS_PER_HOUR + 10_000;
+        assert_eq!(
+            is_due_for_bot(&ran, &id_a, next_slot, 0, None, false),
+            LookAroundDecision::Due
+        );
+
+        // Still bounded by the workday/week window.
+        let mon_evening = utc_ms_from_local(2025, 1, 6, 21, 0, 0, 0);
+        assert_eq!(
+            is_due_for_bot(&cfg, &id_a, mon_evening, 0, None, false),
+            LookAroundDecision::OutsideWindow
+        );
+        let tue_start = utc_ms_from_local(2025, 1, 7, 8, 0, 0, 0) + off_a * MS_PER_MINUTE;
+        assert_eq!(
+            next_due_at_for_bot(&cfg, &id_a, mon_evening, 0, None),
+            Some(tue_start)
+        );
+    }
+
+    #[test]
+    fn next_due_at_for_bot_is_earliest_due_across_timezones_and_windows() {
+        let base_times = [
+            utc_ms_from_local(2025, 1, 4, 3, 0, 0, 0),
+            utc_ms_from_local(2025, 1, 6, 7, 59, 0, 0),
+            utc_ms_from_local(2025, 1, 6, 9, 15, 0, 0),
+        ];
+        let configs = [
+            armed_cfg(),
+            BotLookAroundConfig { start_hour: 22, end_hour: 6, every_hours: 4, ..armed_cfg() },
+        ];
+        let bot_ids = ["bot-0", "bot-7", "bot-zzz"];
+
+        for cfg in &configs {
+            for &tz in &[-300, 0, 480] {
+                for &now in &base_times {
+                    for bot_id in bot_ids {
+                        let limit = Some(now + 20 * MS_PER_MINUTE);
+                        let next = next_due_at_for_bot(cfg, bot_id, now, tz, limit)
+                            .expect("enabled & armed config must yield a future due timestamp");
+                        assert!(next >= now);
+                        assert_eq!(
+                            is_due_for_bot(cfg, bot_id, next, tz, limit, false),
+                            LookAroundDecision::Due,
+                            "bot={bot_id} tz={tz} now={now} next={next}"
+                        );
+                        if next > now {
+                            assert_ne!(
+                                is_due_for_bot(cfg, bot_id, next - 1, tz, limit, false),
+                                LookAroundDecision::Due,
+                                "next_due_at_for_bot must be earliest due for bot={bot_id} tz={tz} now={now}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

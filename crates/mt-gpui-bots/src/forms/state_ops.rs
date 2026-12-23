@@ -158,6 +158,7 @@ impl BotsUiState {
                 self.set_thread_activity_with(&bot_id, &session_id, working, attention, announce);
                 Vec::new()
             }
+            BotsExternalEvent::ModelCatalog { agent, models } => { self.model_catalog_loading.remove(&agent); self.model_catalogs.insert(agent, models); Vec::new() }
         }
     }
 
@@ -386,6 +387,16 @@ impl BotsUiState {
             item_id: item_id.to_string(), answer: answer.to_string(), hold,
             attachments: parse_attachment_paths(attachments_raw),
         })
+    }
+
+    pub fn item_retry_answer_action(&self, item_id: &str) -> Result<BotsAction, String> {
+        let item = self.snapshot.items.iter().find(|i| i.id == item_id).ok_or("Task not found.")?;
+        Ok(BotsAction::RetryItemAnswer { bot_id: item.bot_id.clone(), item_id: item_id.to_string() })
+    }
+
+    pub fn item_discard_answer_action(&self, item_id: &str) -> Result<BotsAction, String> {
+        let item = self.snapshot.items.iter().find(|i| i.id == item_id).ok_or("Task not found.")?;
+        Ok(BotsAction::DiscardItemAnswer { bot_id: item.bot_id.clone(), item_id: item_id.to_string() })
     }
 
     pub fn item_link_action(&self, item_id: &str) -> Result<BotsAction, String> {

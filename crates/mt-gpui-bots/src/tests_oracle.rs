@@ -68,6 +68,7 @@ fn make_item(
         priority,
         question: None,
         owner_answer: None,
+        answer_delivery: None,
         artifacts: vec![],
         updates: vec![],
         created_at,
@@ -81,6 +82,7 @@ fn make_item(
         links: vec![],
         kind: Default::default(),
         snoozed_until: None,
+        waiting_check_back_at: None,
         extra: Default::default(),
     }
 }
@@ -217,6 +219,7 @@ fn empty_snapshot() -> BotSnapshot {
         suggestions: vec![],
         triggers: vec![],
         groups: vec![],
+        memory_history: Default::default(),
         needs_you_count: 0,
     }
 }
@@ -871,6 +874,7 @@ fn oracle_held_and_queued_deliveries_for_bot_and_session() {
             session_id: "s1".into(),
             kind: BotDeliveryKind::ItemAnswer,
             item_id: None,
+            request_id: None,
             prompt: "yes".into(),
             attachments: vec![],
             held_by_owner: true,
@@ -882,6 +886,7 @@ fn oracle_held_and_queued_deliveries_for_bot_and_session() {
             session_id: "s1".into(),
             kind: BotDeliveryKind::ItemAnswer,
             item_id: None,
+            request_id: None,
             prompt: "go".into(),
             attachments: vec![],
             held_by_owner: false,
@@ -893,6 +898,7 @@ fn oracle_held_and_queued_deliveries_for_bot_and_session() {
             session_id: "s2".into(),
             kind: BotDeliveryKind::ItemAnswer,
             item_id: None,
+            request_id: None,
             prompt: "no".into(),
             attachments: vec![],
             held_by_owner: true,

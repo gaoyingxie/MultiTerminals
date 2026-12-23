@@ -8,7 +8,7 @@ use mt_gpui_ui::{
     h_stack, v_stack, Callout, Card, EmptyState, FormField, Hairline, InsetRow, PageBody,
     PageHeader, PillBadge, SectionHead, SegmentedControl, SegmentedOption, Tone,
 };
-use mt_plugin_bots::types::{BotItem, BotItemLinkKind, BotItemPriority, BotItemStatus};
+use mt_plugin_bots::types::{AnswerDeliveryState, BotItem, BotItemLinkKind, BotItemPriority, BotItemStatus};
 
 use crate::actions::BotsAction;
 use crate::chrome::{btn, card_title_row, clamp_text, icon_px, meta_item, text_area, text_input};
@@ -30,6 +30,41 @@ fn next_priority(p: BotItemPriority) -> BotItemPriority {
 }
 
 impl BotsView {
+    fn answer_delivery_row(&self, item: &BotItem, with_actions: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme;
+        let Some(delivery) = item.answer_delivery.as_ref() else {
+            return div().into_any_element();
+        };
+        let badge = match delivery.state {
+            AnswerDeliveryState::Delivered => PillBadge::new(theme, "Delivered", Tone::Ok),
+            AnswerDeliveryState::Queued => PillBadge::new(theme, "Queued", Tone::Neutral),
+            AnswerDeliveryState::Failed => PillBadge::new(theme, "Delivery failed", Tone::Danger),
+        };
+        let mut row = h_stack(6.).flex_wrap().child(badge);
+        if let Some(err) = delivery.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            row = row.child(clamp_text(format!("Error: {err}"), theme.type_scale.micro, theme.fg_faint.to_hsla(), 1));
+        }
+        if with_actions && matches!(delivery.state, AnswerDeliveryState::Queued | AnswerDeliveryState::Failed) {
+            let (v_retry, v_discard) = (cx.entity().clone(), cx.entity().clone());
+            let (id_retry, id_discard) = (item.id.clone(), item.id.clone());
+            row = row
+                .child(btn(theme, SharedString::from(format!("item-answer-retry-{}", item.id)), "Retry").ghost().sm().on_click(move |_, _, cx| {
+                    let iid = id_retry.clone();
+                    v_retry.update(cx, |this, cx| match this.state.item_retry_answer_action(&iid) {
+                        Ok(a) => this.dispatch(a, cx),
+                        Err(e) => this.fail(e, cx),
+                    });
+                }))
+                .child(btn(theme, SharedString::from(format!("item-answer-discard-{}", item.id)), "Discard").ghost().sm().on_click(move |_, _, cx| {
+                    let iid = id_discard.clone();
+                    v_discard.update(cx, |this, cx| match this.state.item_discard_answer_action(&iid) {
+                        Ok(a) => this.dispatch(a, cx),
+                        Err(e) => this.fail(e, cx),
+                    });
+                }));
+        }
+        row.into_any_element()
+    }
     pub(crate) fn render_tasks_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.apply_e2e_pending_item(window, cx);
         self.sync_item_edit_selection(window, cx);
@@ -178,7 +213,9 @@ impl BotsView {
         if let Some(ans) = &item.owner_answer {
             card = card.child(Callout::new(theme, Tone::Ok, format!("Answer: {ans}")).icon(icon_px(IconName::CircleCheck, 13.)));
         }
-
+        if !expanded && item.answer_delivery.is_some() {
+            card = card.child(self.answer_delivery_row(item, true, cx));
+        }
         // Links
         for link in &item.links {
             let (kind_lbl, link_kind, link_ref, item_id) = (
@@ -404,6 +441,9 @@ impl BotsView {
                         ),
                 ),
             );
+        }
+        if item.answer_delivery.is_some() {
+            detail = detail.child(self.answer_delivery_row(item, true, cx));
         }
 
         // Action bar (Run / Done / Cancel / Delete)

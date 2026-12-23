@@ -42,7 +42,7 @@ opt-level = "s"
 
 [package]
 name = "multiterminals"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 publish = false
 description = "A Windows terminal workspace that keeps your shells alive — GPUI native shell (v1)"

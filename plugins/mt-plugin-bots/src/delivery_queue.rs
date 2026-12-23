@@ -45,6 +45,8 @@ pub struct BotQueuedDelivery {
     pub kind: BotDeliveryKind,
     #[serde(default)]
     pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub attachments: Vec<BotItemAttachment>,
@@ -96,6 +98,15 @@ impl DeliveryQueue {
     pub fn entries(&self) -> &[BotQueuedDelivery] { &self.entries }
 
     pub fn enqueue(&mut self, delivery: BotQueuedDelivery) -> BotQueuedDelivery {
+        if delivery.request_id.is_some() {
+            if let Some(existing) = self.entries.iter().find(|e| {
+                e.bot_id == delivery.bot_id
+                    && e.item_id == delivery.item_id
+                    && e.request_id == delivery.request_id
+            }) {
+                return existing.clone();
+            }
+        }
         self.entries.push(delivery.clone());
         delivery
     }
@@ -196,6 +207,14 @@ impl DeliveryQueue {
         self.entries.retain(|e| e.item_id.as_deref() != Some(item_id));
         before - self.entries.len()
     }
+
+    pub fn remove_for_item_bot(&mut self, bot_id: &str, item_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            !(e.bot_id == bot_id && e.item_id.as_deref() == Some(item_id))
+        });
+        before - self.entries.len()
+    }
 }
 
 pub fn format_windows_at_path(path: &str) -> String {
@@ -290,6 +309,7 @@ mod tests {
             session_id: session_id.into(),
             kind,
             item_id: item_id.map(str::to_string),
+            request_id: None,
             prompt: prompt.into(),
             attachments: Vec::new(),
             held_by_owner: held,

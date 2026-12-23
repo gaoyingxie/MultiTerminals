@@ -1,6 +1,6 @@
 [package]
 name = "mt-gpui-shell"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 publish = false
 description = "Pure shell-parity models for the GPUI MultiTerminals shell: settings, notifications, updates, menus, shortcuts and window helpers"

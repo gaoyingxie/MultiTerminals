@@ -5,6 +5,7 @@ use std::sync::Arc;
 use mt_plugin_bots::home_fs::{BotHomeEntry, BotHomeFileContent};
 use mt_plugin_bots::import_sources::{DiscoveredExternalBot, ExternalBotApp};
 use mt_plugin_bots::look_around::BotSuggestion;
+use mt_plugin_bots::memory_history::MemorySnapshot;
 use mt_plugin_bots::mcp_tools::{
     BotMcpServerSummary, BotMcpTransport, LocalMcpServerCandidate, McpConnectivityResult,
 };
@@ -22,7 +23,7 @@ use mt_plugin_bots::types::{
     BotAutomationRun, BotAutomationUpdateInput, BotCreateInput, BotHandoffCreateInput,
     BotHandoffRecord, BotItem, BotItemAttachmentInput, BotItemCreateInput, BotItemLinkInput,
     BotItemLinkKind, BotItemUpdateInput, BotLookAroundUpdateInput, BotMcpServerUpsertInput,
-    BotPrStatus, BotProfileFiles, BotRecord, BotRunContinueInChatResult, BotScheduleKind,
+    BotPrStatus, BotProfileFiles, BotRecord, BotMemoryUndoResult, BotRunContinueInChatResult, BotScheduleKind,
     BotSessionRecord, BotSnapshot, BotStatus, BotSuggestionStartResult, BotTakeoverInput,
     BotTakeoverResult, BotTrigger, BotTriggerCreateInput, BotTriggerEvaluateResult,
     BotTriggerUpdateInput, BotUpdateInput,
@@ -42,10 +43,14 @@ pub enum BotsAction {
     SaveProfile { bot_id: String, update: Option<BotUpdateInput>, purposes: Vec<(String, String)> },
     WriteProfileFile { bot_id: String, file: String, content: String },
     AppendMemory { bot_id: String, text: String },
+    ListMemoryHistory { bot_id: String },
+    UndoMemorySnapshot { bot_id: String, snapshot_id: String },
 
     CreateItem(BotItemCreateInput),
     UpdateItem(BotItemUpdateInput),
     AnswerItem { item_id: String, answer: String, hold: bool, attachments: Vec<BotItemAttachmentInput> },
+    RetryItemAnswer { bot_id: String, item_id: String },
+    DiscardItemAnswer { bot_id: String, item_id: String },
     RunItem { item_id: String },
     SnoozeItem { item_id: String, until_iso: Option<String> },
     DeleteItem { item_id: String },
@@ -130,9 +135,13 @@ impl BotsAction {
             A::LoadProfile { .. } => "Load profile",
             A::WriteProfileFile { .. } => "Write profile file",
             A::AppendMemory { .. } => "Append memory",
+            A::ListMemoryHistory { .. } => "Load tidy-up history",
+            A::UndoMemorySnapshot { .. } => "Undo memory snapshot",
             A::CreateItem(_) => "Create task",
             A::UpdateItem(_) => "Update task",
             A::AnswerItem { .. } => "Answer task",
+            A::RetryItemAnswer { .. } => "Retry answer delivery",
+            A::DiscardItemAnswer { .. } => "Discard answer delivery",
             A::RunItem { .. } => "Run task",
             A::SnoozeItem { .. } => "Snooze task",
             A::DeleteItem { .. } => "Delete task",
@@ -201,12 +210,14 @@ impl BotsAction {
         match self {
             A::DeleteBot { bot_id, .. } | A::SetBotStatus { bot_id, .. } | A::LoadProfile { bot_id }
             | A::SaveProfile { bot_id, .. } | A::WriteProfileFile { bot_id, .. } | A::AppendMemory { bot_id, .. }
+            | A::ListMemoryHistory { bot_id } | A::UndoMemorySnapshot { bot_id, .. }
             | A::CreateSession { bot_id, .. } | A::SelectSession { bot_id, .. } | A::DeleteSession { bot_id, .. }
             | A::ResetMainSession { bot_id } | A::SessionUpdateConversation { bot_id, .. }
             | A::SessionUpdateTitle { bot_id, .. } | A::LoadMcp { bot_id } | A::McpDelete { bot_id, .. }
             | A::McpTest { bot_id, .. } | A::LoadSkills { bot_id } | A::SkillRead { bot_id, .. }
             | A::SkillToggle { bot_id, .. } | A::SkillDelete { bot_id, .. } | A::SkillSync { bot_id }
             | A::ReleaseHeldAnswers { bot_id } | A::ClearHeldAnswers { bot_id }
+            | A::RetryItemAnswer { bot_id, .. } | A::DiscardItemAnswer { bot_id, .. }
             | A::RunTranscriptRead { bot_id, .. } | A::RunContinueInChat { bot_id, .. }
             | A::TidyUpRunNow { bot_id } | A::HomeList { bot_id, .. } | A::HomeRead { bot_id, .. }
             | A::HomeWrite { bot_id, .. } | A::HomeDelete { bot_id, .. } | A::LookAroundRunNow { bot_id }
@@ -234,6 +245,7 @@ impl BotsAction {
         !matches!(
             self,
             A::LoadProfile { .. } | A::WriteProfileFile { .. } | A::AppendMemory { .. }
+            | A::ListMemoryHistory { .. }
             | A::ItemPrStatus { .. } | A::RunTranscriptRead { .. } | A::LoadMcp { .. }
             | A::McpTest { .. } | A::ToolsDiscoverLocal | A::LoadSkills { .. }
             | A::SkillRead { .. } | A::LoadObservability { .. } | A::SearchTranscripts { .. }
@@ -249,6 +261,8 @@ pub enum ActionData {
     None,
     Bot(BotRecord),
     Profile { files: BotProfileFiles, purposes: Option<Purposes> },
+    MemoryHistory(Vec<MemorySnapshot>),
+    MemoryUndo(Box<BotMemoryUndoResult>),
     McpServers(Vec<BotMcpServerSummary>),
     McpTest(McpConnectivityResult),
     LocalCandidates(Vec<LocalMcpServerCandidate>),
@@ -314,9 +328,13 @@ fn run_backend(svc: &Arc<BotsService>, action: &BotsAction) -> Result<ActionData
         }
         A::WriteProfileFile { bot_id, file, content } => svc.write_profile(bot_id, file, content).map(|files| D::Profile { files, purposes: None }),
         A::AppendMemory { bot_id, text } => svc.append_memory(bot_id, text).map(|files| D::Profile { files, purposes: None }),
+        A::ListMemoryHistory { bot_id } => svc.list_memory_history(bot_id).map(D::MemoryHistory),
+        A::UndoMemorySnapshot { bot_id, snapshot_id } => svc.undo_memory_snapshot(bot_id, snapshot_id).map(|r| D::MemoryUndo(Box::new(r))),
         A::CreateItem(i) => svc.create_item(i.clone()).map(|v| D::Item(Box::new(v))),
         A::UpdateItem(i) => svc.update_item(i.clone()).map(|v| D::Item(Box::new(v))),
         A::AnswerItem { item_id, answer, hold, attachments } => svc.answer_item(item_id, answer, *hold, attachments.clone()).map(|v| D::Item(Box::new(v))),
+        A::RetryItemAnswer { bot_id, item_id } => svc.retry_item_answer(bot_id, item_id).map(|v| D::Item(Box::new(v))),
+        A::DiscardItemAnswer { bot_id, item_id } => svc.discard_item_answer(bot_id, item_id).map(|v| D::Item(Box::new(v))),
         A::RunItem { item_id } => svc.run_item(item_id).map(|v| D::Item(Box::new(v))),
         A::SnoozeItem { item_id, until_iso } => svc.snooze_item(item_id, until_iso.clone()).map(|v| D::Item(Box::new(v))),
         A::DeleteItem { item_id } => svc.delete_item(item_id).map(|_| D::None),

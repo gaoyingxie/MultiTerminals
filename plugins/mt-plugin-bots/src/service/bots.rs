@@ -444,6 +444,39 @@ impl BotsService {
         Ok(profile)
     }
 
+    pub fn list_memory_history(&self, bot_id: &str) -> Result<Vec<memory_history::MemorySnapshot>, String> {
+        if self.get_bot(bot_id).is_none() { return Err(format!("bot not found: {bot_id}")); }
+        memory_history::list_memory_history(self.store.bots_dir(), bot_id)
+    }
+
+    pub fn undo_memory_snapshot(&self, bot_id: &str, snapshot_id: &str) -> Result<BotMemoryUndoResult, String> {
+        let bot = self.get_bot(bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
+        let bots_dir = self.store.bots_dir();
+        let mut history = memory_history::load_history(bots_dir, bot_id);
+        let index = history.snapshots.iter().position(|s| s.id == snapshot_id)
+            .ok_or_else(|| format!("memory snapshot not found: {snapshot_id}"))?;
+        if history.snapshots[index].undone {
+            let profile = store::read_profile_files(&bot)?;
+            let memory_history = memory_history::list_memory_history(bots_dir, bot_id)?;
+            return Ok(BotMemoryUndoResult {
+                bot_id: bot_id.to_string(), snapshot_id: snapshot_id.to_string(), already_undone: true,
+                message: "Snapshot already undone — MEMORY.md was left unchanged.".into(),
+                profile, memory_history,
+            });
+        }
+        let before = history.snapshots[index].before_content.clone();
+        history.snapshots[index].undone = true;
+        store::atomic_write(&Path::new(&bot.home_path).join("MEMORY.md"), before.as_bytes())?;
+        memory_history::save_history(bots_dir, bot_id, &history)?;
+        let profile = store::read_profile_files(&bot)?;
+        let memory_history = memory_history::list_memory_history(bots_dir, bot_id)?;
+        self.emit_changed("memory_snapshot_undone");
+        Ok(BotMemoryUndoResult {
+            bot_id: bot_id.to_string(), snapshot_id: snapshot_id.to_string(), already_undone: false,
+            message: "Restored MEMORY.md from snapshot.".into(), profile, memory_history,
+        })
+    }
+
     pub fn workspace_purposes(&self, bot_id: &str) -> Result<workspaces::Purposes, String> {
         let bot = self
             .get_bot(bot_id)

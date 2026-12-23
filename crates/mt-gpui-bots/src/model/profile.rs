@@ -6,6 +6,7 @@ use mt_plugin_bots::types::{
     normalize_bot_effort, normalize_bot_permission, validate_bot_effort, validate_bot_permission,
     BotAccentColor, BotAgent, BotLinkedProject, BotRecord, BotStatus, BotUpdateInput,
 };
+use mt_gpui_chat::model::types::ModelChoice;
 use mt_plugin_bots::workspaces::Purposes;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,34 @@ impl ProfileDraft {
             permission: normalize_bot_permission(&bot.permission),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)] pub struct ProfileModelOption { pub id: String, pub provider: String, pub label: String, pub detail: Option<String> }
+pub fn profile_model_options(agent: BotAgent, models: &[ModelChoice], model: &str, provider: &str) -> Vec<ProfileModelOption> {
+    let opt = |id: &str, prov: &str, label: String| ProfileModelOption { id: id.into(), provider: prov.into(), label, detail: (!prov.is_empty()).then(|| prov.into()) };
+    let mut out = vec![ProfileModelOption { id: String::new(), provider: String::new(), label: "Default".into(), detail: None }];
+    for m in models {
+        let (id, name, prov) = (m.id.trim(), m.name.trim(), if agent == BotAgent::Pi { m.provider.trim() } else { "" });
+        if !id.is_empty() && !out.iter().any(|o| o.id == id && o.provider == prov) { out.push(opt(id, prov, if name.is_empty() { id.into() } else { name.into() })); }
+    }
+    let (saved, prov) = (model.trim(), if agent == BotAgent::Pi { provider.trim() } else { "" });
+    if !saved.is_empty() && !out.iter().any(|o| o.id == saved && (agent != BotAgent::Pi || o.provider == prov)) { out.push(opt(saved, prov, saved.into())); }
+    out
+}
+pub fn profile_model_is_selected(o: &ProfileModelOption, agent: BotAgent, model: &str, provider: &str) -> bool {
+    if o.id.is_empty() { return model.trim().is_empty(); }
+    o.id == model.trim() && (agent != BotAgent::Pi || o.provider == provider.trim())
+}
+pub fn profile_model_label(agent: BotAgent, models: &[ModelChoice], model: &str, provider: &str) -> String {
+    let (m, p) = (model.trim(), provider.trim()); if m.is_empty() { return "Default".into(); }
+    profile_model_options(agent, models, m, p).into_iter().find(|o| profile_model_is_selected(o, agent, m, p)).map(|o| o.label).unwrap_or_else(|| m.into())
+}
+pub fn apply_profile_model_choice(draft: &mut ProfileDraft, o: &ProfileModelOption) { draft.model = o.id.clone(); draft.provider = if draft.agent == BotAgent::Pi { o.provider.clone() } else { String::new() }; }
+pub fn apply_profile_agent_choice(draft: &mut ProfileDraft, agent: BotAgent, models: &[ModelChoice]) {
+    if draft.agent == agent { return; }
+    let (m, p) = (draft.model.trim(), draft.provider.trim());
+    let keep = if m.is_empty() { p.is_empty() } else if agent == BotAgent::Pi { models.iter().any(|c| c.id.trim() == m && c.provider.trim() == p) } else { p.is_empty() && models.iter().any(|c| c.id.trim() == m) };
+    draft.agent = agent; if !keep { draft.model.clear(); draft.provider.clear(); }
 }
 
 /// Build an update patch containing only fields the draft changed. Empty
@@ -440,6 +469,71 @@ mod tests {
         let patch = diff_profile_draft(&b, &draft).unwrap().unwrap();
         assert_eq!(patch.permission.as_deref(), Some("bypassPermissions"));
         assert_eq!(patch.effort, Some(None));
+    }
+
+    #[test]
+    fn profile_model_options_cover_default_pi_provider_custom_and_selection() {
+        let pi_models = vec![
+            ModelChoice { provider: "anthropic".into(), id: "sonnet".into(), name: "Claude Sonnet".into(), context_window: None, effort_levels: None },
+            ModelChoice { provider: "openrouter".into(), id: "sonnet".into(), name: "Claude Sonnet".into(), context_window: None, effort_levels: None },
+        ];
+        let options = profile_model_options(BotAgent::Pi, &pi_models, "local/custom", "local");
+        assert_eq!(options[0].id, "");
+        assert_eq!(options[0].label, "Default");
+        assert_eq!(options.len(), 4);
+        assert_eq!(options[1].detail.as_deref(), Some("anthropic"));
+        assert_eq!(options[2].detail.as_deref(), Some("openrouter"));
+        assert_eq!(options[3].id, "local/custom");
+        assert_eq!(options[3].detail.as_deref(), Some("local"));
+        assert_eq!(profile_model_label(BotAgent::Pi, &pi_models, "local/custom", "local"), "local/custom");
+        assert_eq!(profile_model_label(BotAgent::Pi, &pi_models, "", ""), "Default");
+
+        let mut draft = ProfileDraft::from_bot(&bot());
+        draft.agent = BotAgent::Pi;
+        apply_profile_model_choice(&mut draft, &options[1]);
+        assert_eq!((draft.model.as_str(), draft.provider.as_str()), ("sonnet", "anthropic"));
+        apply_profile_model_choice(&mut draft, &options[0]);
+        assert!(draft.model.is_empty() && draft.provider.is_empty());
+
+        let claude_catalog = mt_gpui_chat::model::claude::claude_models();
+        let claude_ids: Vec<String> = profile_model_options(BotAgent::Claude, &claude_catalog, "custom-claude", "").into_iter().map(|o| o.id).collect();
+        assert_eq!(claude_ids, vec!["", "opus", "sonnet", "haiku", "fable", "custom-claude"]);
+        let claude_sonnet = profile_model_options(BotAgent::Claude, &claude_catalog, "sonnet", "anthropic").into_iter().find(|o| o.id == "sonnet").expect("claude sonnet option");
+        draft.model = "sonnet".into();
+        draft.provider = "anthropic".into();
+        draft.agent = BotAgent::Claude;
+        apply_profile_model_choice(&mut draft, &claude_sonnet);
+        assert_eq!(draft.model, "sonnet");
+        assert!(draft.provider.is_empty());
+    }
+
+    #[test]
+    fn profile_agent_switch_resets_incompatible_model_and_provider() {
+        let claude_catalog = mt_gpui_chat::model::claude::claude_models();
+        let codex_catalog = vec![ModelChoice { provider: "codex".into(), id: "gpt-5".into(), name: "GPT-5".into(), context_window: None, effort_levels: None }];
+        let mut draft = ProfileDraft::from_bot(&bot());
+        draft.agent = BotAgent::Pi;
+        draft.model = "sonnet".into();
+        draft.provider = "anthropic".into();
+        apply_profile_agent_choice(&mut draft, BotAgent::Claude, &claude_catalog);
+        assert_eq!(draft.agent, BotAgent::Claude);
+        assert!(draft.model.is_empty() && draft.provider.is_empty());
+
+        draft.agent = BotAgent::Claude;
+        draft.model = "sonnet".into();
+        draft.provider.clear();
+        apply_profile_agent_choice(&mut draft, BotAgent::Codex, &codex_catalog);
+        assert_eq!(draft.agent, BotAgent::Codex);
+        assert!(draft.model.is_empty() && draft.provider.is_empty());
+
+        let mut compatible = ProfileDraft::from_bot(&bot());
+        compatible.agent = BotAgent::Pi;
+        compatible.model = "sonnet".into();
+        compatible.provider.clear();
+        apply_profile_agent_choice(&mut compatible, BotAgent::Claude, &claude_catalog);
+        assert_eq!(compatible.agent, BotAgent::Claude);
+        assert_eq!(compatible.model, "sonnet");
+        assert!(compatible.provider.is_empty());
     }
 
 }

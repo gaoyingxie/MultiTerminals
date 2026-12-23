@@ -247,6 +247,7 @@ fn fixture_items() -> Vec<BotItem> {
         priority,
         question: None,
         owner_answer: None,
+        answer_delivery: None,
         artifacts: vec![],
         updates: vec![],
         created_at: updated,
@@ -260,6 +261,7 @@ fn fixture_items() -> Vec<BotItem> {
         links: vec![],
         kind: Default::default(),
         snoozed_until: None,
+        waiting_check_back_at: None,
         extra: Default::default(),
     };
     if e2e_fixture_working_on_requested() {
@@ -601,6 +603,7 @@ fn rich_items(now: u64) -> Vec<BotItem> {
         priority,
         question: None,
         owner_answer: None,
+        answer_delivery: None,
         artifacts: vec![],
         updates: vec![],
         created_at: updated - RICH_DAY_MS,
@@ -614,6 +617,7 @@ fn rich_items(now: u64) -> Vec<BotItem> {
         links: vec![],
         kind: Default::default(),
         snoozed_until: None,
+        waiting_check_back_at: None,
         extra: Default::default(),
     };
 
@@ -843,6 +847,7 @@ mod tests {
             suggestions: vec![],
             groups: vec![],
             triggers: vec![],
+            memory_history: Default::default(),
             needs_you_count: 0,
         });
         state.selected_bot_id = Some("bot_alpha".into());

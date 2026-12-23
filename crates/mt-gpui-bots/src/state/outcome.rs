@@ -11,7 +11,7 @@ fn is_quiet_action(action: &BotsAction) -> bool {
     use BotsAction as A;
     matches!(
         action,
-        A::Refresh | A::LoadProfile { .. } | A::LoadMcp { .. } | A::LoadSkills { .. }
+        A::Refresh | A::LoadProfile { .. } | A::ListMemoryHistory { .. } | A::LoadMcp { .. } | A::LoadSkills { .. }
         | A::LoadObservability { .. } | A::McpTest { .. } | A::ImportDiscoverExternal
         | A::ArchiveInspect { .. } | A::ArchiveScan { .. } | A::EvaluateTrigger { .. }
         | A::HomeList { .. } | A::HomeRead { .. } | A::SkillRead { .. }
@@ -72,6 +72,21 @@ impl BotsUiState {
                     .or_else(|| self.snapshot.bots.iter().find(|b| b.id == files.bot_id).cloned());
                 if let Some(bot) = bot { self.apply_profile(&bot, files.clone(), purposes.clone()); }
             }
+            ActionData::MemoryHistory(list) => {
+                if let BotsAction::ListMemoryHistory { bot_id } = &outcome.action {
+                    if list.is_empty() { self.snapshot.memory_history.remove(bot_id); }
+                    else { self.snapshot.memory_history.insert(bot_id.clone(), list.clone()); }
+                }
+            }
+            ActionData::MemoryUndo(result) => {
+                self.notice = Some(result.message.clone());
+                let bot = outcome.snapshot.as_ref()
+                    .and_then(|s| s.bots.iter().find(|b| b.id == result.bot_id).cloned())
+                    .or_else(|| self.snapshot.bots.iter().find(|b| b.id == result.bot_id).cloned());
+                if let Some(bot) = bot { self.apply_profile(&bot, result.profile.clone(), None); }
+                if result.memory_history.is_empty() { self.snapshot.memory_history.remove(&result.bot_id); }
+                else { self.snapshot.memory_history.insert(result.bot_id.clone(), result.memory_history.clone()); }
+            }
             ActionData::McpServers(s) => self.mcp_servers = s.clone(),
             ActionData::McpTest(r) => {
                 self.mcp_test = Some(r.clone());
@@ -123,8 +138,17 @@ impl BotsUiState {
                 self.notice = Some(r.summary.clone());
             }
             ActionData::Item(item) => {
-                if let BotsAction::AnswerItem { hold, .. } = &outcome.action {
-                    self.notice = Some(if *hold { "Answer saved and held for batch.".into() } else { "Answer sent.".into() });
+                match &outcome.action {
+                    BotsAction::AnswerItem { hold, .. } => {
+                        self.notice = Some(if *hold { "Answer saved and held for batch.".into() } else { "Answer sent.".into() });
+                    }
+                    BotsAction::RetryItemAnswer { .. } => {
+                        self.notice = Some("Answer delivery retried.".into());
+                    }
+                    BotsAction::DiscardItemAnswer { .. } => {
+                        self.notice = Some("Answer delivery discarded.".into());
+                    }
+                    _ => {}
                 }
                 if matches!(outcome.action, BotsAction::DeleteItem { .. }) && self.selected_item_id.as_deref() == Some(item.id.as_str()) {
                     self.selected_item_id = None;

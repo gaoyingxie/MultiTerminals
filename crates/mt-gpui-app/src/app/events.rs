@@ -302,6 +302,9 @@ impl AppView {
             HostNotice::PluginEvent { plugin_id, event, payload } => {
                 match PluginSurface::from_plugin_id(&plugin_id) {
                     Some(PluginSurface::Bots) => {
+                        if event == "changed" && payload.get("reason").and_then(serde_json::Value::as_str) == Some("memory_snapshot_undone") {
+                            self.status = "Memory restored from snapshot".to_string();
+                        }
                         if let Some(external) = BotsExternalEvent::from_plugin_event(&event, &payload) {
                             let wake = match &external {
                                 BotsExternalEvent::Wake(w) if !w.delivered => Some((w.bot_id.clone(), w.session_id.clone())),

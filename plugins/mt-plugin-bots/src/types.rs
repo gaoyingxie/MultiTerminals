@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::delivery_queue::BotQueuedDelivery;
 use super::look_around::{BotLookAroundConfig, BotSuggestion};
 use super::mcp_tools::BotMcpTransport;
+use super::memory_history::MemorySnapshot;
 use super::usage_limit::{BotItemWaitKind, UsageLimitStop};
 
 pub const BOTS_STORE_VERSION: u32 = 1;
@@ -27,7 +28,7 @@ fn deserialize_double_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: 
 #[serde(rename_all = "snake_case")]
 pub enum BotStatus { Active, Paused }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotAgent { Pi, Claude, Codex }
 
@@ -341,6 +342,20 @@ pub struct BotItemUpdate {
     #[serde(default)] pub attachments: Vec<BotItemAttachment>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerDeliveryState { Queued, Delivered, Failed }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerDeliveryStatus {
+    pub request_id: String,
+    pub state: AnswerDeliveryState,
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotItem {
@@ -351,6 +366,7 @@ pub struct BotItem {
     pub status: BotItemStatus, pub priority: BotItemPriority,
     #[serde(default)] pub question: Option<BotItemQuestion>,
     #[serde(default)] pub owner_answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub answer_delivery: Option<AnswerDeliveryStatus>,
     #[serde(default)] pub artifacts: Vec<String>,
     #[serde(default)] pub updates: Vec<BotItemUpdate>,
     pub created_at: u64, pub updated_at: u64,
@@ -363,6 +379,7 @@ pub struct BotItem {
     #[serde(default)] pub links: Vec<BotItemLink>,
     #[serde(default)] pub kind: BotItemKind,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub snoozed_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub waiting_check_back_at: Option<u64>,
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -423,6 +440,14 @@ pub struct BotMemoryNote { pub name: String, pub path: String, pub updated_at: u
 pub struct BotProfileFiles {
     pub bot_id: String, pub home_path: String, pub soul: String, pub memory: String,
     pub memory_notes: Vec<BotMemoryNote>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotMemoryUndoResult {
+    pub bot_id: String, pub snapshot_id: String, pub already_undone: bool, pub message: String,
+    pub profile: BotProfileFiles,
+    #[serde(default)] pub memory_history: Vec<MemorySnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -524,6 +549,7 @@ pub struct BotSnapshot {
     #[serde(default)] pub suggestions: Vec<BotSuggestion>,
     #[serde(default)] pub groups: Vec<serde_json::Value>,
     #[serde(default)] pub triggers: Vec<BotTrigger>,
+    #[serde(default)] pub memory_history: BTreeMap<String, Vec<MemorySnapshot>>,
     pub needs_you_count: usize,
 }
 
