@@ -57,6 +57,21 @@ pub enum OwnCommand {
     Resume,
 }
 
+pub(crate) fn format_compact_prompt(instructions: Option<&str>) -> String {
+    match instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(focus) => format!("/compact {focus}"),
+        None => "/compact".to_string(),
+    }
+}
+
+pub fn compact_start_notice(agent: AgentKind, instructions: Option<&str>) -> &'static str {
+    if agent == AgentKind::Codex && instructions.is_some_and(|s| !s.trim().is_empty()) {
+        "Compacting conversation… (Codex does not support custom compact instructions.)"
+    } else {
+        "Compacting conversation…"
+    }
+}
+
 pub fn parse_own_command(text: &str) -> Option<OwnCommand> {
     let rest = text.trim().strip_prefix('/')?;
     let (name, arg) = match rest.split_once(char::is_whitespace) {
@@ -64,8 +79,9 @@ pub fn parse_own_command(text: &str) -> Option<OwnCommand> {
         None => (rest, String::new()),
     };
     let opt = || (!arg.is_empty()).then(|| arg.clone());
-    match name {
-        "btw" | "side" => Some(OwnCommand::Side { name: name.into(), question: arg }),
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "btw" | "side" => Some(OwnCommand::Side { name: lower, question: arg }),
         "mcp" => Some(OwnCommand::Mcp),
         "compact" => Some(OwnCommand::Compact { instructions: opt() }),
         "model" => Some(OwnCommand::Model { argument: arg }),
@@ -540,18 +556,62 @@ impl ChatSessionState {
         if self.agent != AgentKind::Claude || !self.is_live() { return Vec::new(); }
         vec![self.send_claude_control(|cid| claude_rewind_files_request(cid, entry_uuid, dry_run))]
     }
+    fn start_compact(&mut self, instructions: Option<&str>, announce: bool) -> Vec<Effect> {
+        self.compacting = true;
+        self.compact_reported = false;
+        self.codex_compaction_usage_updated = false;
+        self.busy = true;
+        self.status = "Compacting…".into();
+        if announce { self.add_system(compact_start_notice(self.agent, instructions)); }
+        match self.agent {
+            AgentKind::Pi => {
+                self.pi_manual_compacting = true;
+                let id = self.next_pi_id();
+                vec![Effect::SendLine(pi_compact_line(&id, instructions))]
+            }
+            AgentKind::Codex => {
+                if let Some(thread) = self.codex_thread_id.clone() {
+                    vec![self.send_codex_request("thread/compact/start", json!({"threadId": thread}))]
+                } else {
+                    self.pending_codex_compact = true;
+                    Vec::new()
+                }
+            }
+            AgentKind::Claude => {
+                let text = format_compact_prompt(instructions);
+                let _ = self.record_outbound(&text);
+                vec![Effect::SendPrompt { agent: AgentKind::Claude, text }]
+            }
+        }
+    }
+
+    pub fn begin_compact_after_open(&mut self, instructions: Option<&str>) -> Vec<Effect> {
+        self.start_compact(instructions, false)
+    }
 
     pub fn run_own_command(&mut self, text: &str, _resumable: bool) -> Option<Vec<Effect>> {
         match parse_own_command(text)? {
             OwnCommand::Side { .. } => None,
             OwnCommand::Mcp => Some(self.open_mcp_panel()),
-            OwnCommand::Compact { instructions } => match self.agent {
-                AgentKind::Pi => { let id = self.next_pi_id(); Some(vec![Effect::SendLine(pi_compact_line(&id, instructions.as_deref()))]) }
-                AgentKind::Codex => Some(self.codex_thread_id.clone()
-                    .map(|t| vec![self.send_codex_request("thread/compact/start", json!({"threadId": t}))])
-                    .unwrap_or_default()),
-                AgentKind::Claude => None,
-            },
+            OwnCommand::Compact { instructions } => {
+                if self.exited.is_some() {
+                    self.add_system("This session has exited; start a new chat.");
+                    return Some(Vec::new());
+                }
+                if self.compacting {
+                    self.add_system("Compaction is already in progress.");
+                    return Some(Vec::new());
+                }
+                if self.busy {
+                    self.add_system("Wait for this turn to finish before compacting.");
+                    return Some(Vec::new());
+                }
+                if self.agent == AgentKind::Codex && self.codex_thread_id.is_none() && !self.started {
+                    self.add_system("Codex thread is not started yet; send a message first.");
+                    return Some(Vec::new());
+                }
+                Some(self.start_compact(instructions.as_deref(), true))
+            }
             OwnCommand::Model { argument } => parse_model_argument(&argument).map(|(p, id)| self.change_model(p, &id)),
             OwnCommand::Thinking { level } => (self.agent == AgentKind::Pi).then(|| self.set_thinking_level(&level)),
             OwnCommand::Context { .. } | OwnCommand::Resume => Some(Vec::new()),
@@ -826,14 +886,14 @@ impl ChatSessionState {
         };
         if let Some(u) = usage { self.set_usage(u); }
         let count = rows.len();
-        if count > 0 { self.messages = rows; self.remember_user_messages(); }
+        if count > 0 { self.messages = rows; self.clear_user_echo_tracking(); self.remember_user_messages(); }
         count
     }
     pub fn restore_pi_messages(&mut self, messages: &[Value]) -> usize {
         let mut rows = replay_pi_messages(messages);
         self.fill_row_models(&mut rows);
         let count = rows.len();
-        if count > 0 { self.messages = rows; self.remember_user_messages(); }
+        if count > 0 { self.messages = rows; self.clear_user_echo_tracking(); self.remember_user_messages(); }
         count
     }
     pub fn apply_loaded_history(&mut self, rows: Vec<mt_gpui_chat::view::ChatMessage>) -> usize {
@@ -845,6 +905,7 @@ impl ChatSessionState {
         self.fill_row_models(&mut loaded.messages);
         let trailing_system = std::mem::take(&mut self.messages);
         self.messages = loaded.messages;
+        self.clear_user_echo_tracking();
         self.remember_user_messages();
         self.messages.extend(trailing_system);
         if let Some(u) = loaded.usage { self.set_usage(u); }

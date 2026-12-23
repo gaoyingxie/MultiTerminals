@@ -175,9 +175,9 @@ check('backend crates, plugins and the shell model keep UI crates out', () => {
   }
 })
 
-check('only mt-gpui-visual may link WebView (gpui-webview / wry)', () => {
+check('only mt-gpui-visual and mt-gpui-browser may link WebView (gpui-webview / wry)', () => {
   for (const [member] of memberManifests) {
-    const allowed = member === 'crates/mt-gpui-visual'
+    const allowed = member === 'crates/mt-gpui-visual' || member === 'crates/mt-gpui-browser'
     const usesWebView = hasDepMatching(member, /^(?:gpui-webview|wry)$/)
     assert.equal(usesWebView, allowed, `${member} has unexpected WebView dependency`)
   }

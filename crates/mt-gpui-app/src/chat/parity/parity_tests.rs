@@ -472,6 +472,9 @@ fn own_commands_parse_and_run_compaction_and_review() {
     let line: Value = serde_json::from_str(&send_line_text(&effects)[0]).unwrap();
     assert_eq!(line["type"], "compact");
     assert_eq!(line["customInstructions"], "focus");
+    assert!(pi.busy && pi.compacting);
+    pi.apply_record(&json!({ "type": "compaction_end", "reason": "manual", "result": { "summary": "ok" } }));
+    assert!(!pi.busy && !pi.compacting);
     let effects = pi.run_own_command("/model deepseek/flash", true).unwrap();
     assert_eq!(send_line_text(&effects).len(), 2);
     assert_eq!(pi.model.as_deref(), Some("flash"));

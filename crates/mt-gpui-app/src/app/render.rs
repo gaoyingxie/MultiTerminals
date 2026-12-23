@@ -18,7 +18,7 @@ use mt_workspace_model::layout::{self as pane_layout, PaneDir, PaneLayout, PaneS
 use mt_workspace_model::reorder::{tab_insertion_for, TabChip};
 
 use crate::menu_ui;
-use crate::orchestration_ui::OrchestrationSession;
+use crate::orchestration_ui::{OrchestrationSession, WorkerOverlayMode};
 use crate::project_layouts;
 use crate::settings::{SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN};
 use crate::terminal::TerminalStatus;
@@ -378,16 +378,26 @@ impl AppView {
                 |this, cx| this.toggle_sidebar(cx),
             )));
 
-        let right_chrome = h_stack(4.).flex_none().when(!sidebar_visible, |el| {
-            el.child(stop_drag(div()).child(icon_button(
+        let right_chrome = h_stack(4.)
+            .flex_none()
+            .child(stop_drag(div()).child(icon_button(
                 theme,
-                SharedString::from("menu-toggle"),
-                IconName::Settings,
-                "Settings & menu",
+                SharedString::from("open-browser"),
+                IconName::Globe,
+                "Open local browser (Ctrl+Shift+B)",
                 cx,
-                |this, cx| this.toggle_gear_menu(cx),
+                |this, cx| this.open_browser(None, cx),
             )))
-        });
+            .when(!sidebar_visible, |el| {
+                el.child(stop_drag(div()).child(icon_button(
+                    theme,
+                    SharedString::from("menu-toggle"),
+                    IconName::Settings,
+                    "Settings & menu",
+                    cx,
+                    |this, cx| this.toggle_gear_menu(cx),
+                )))
+            });
 
         let titlebar_tabs = self.render_titlebar_tabs(theme, cx);
         title_bar_chrome(theme, theme.metrics.bar_h)
@@ -418,17 +428,52 @@ impl AppView {
 
         let banner = active_orch_session.as_ref().and_then(|s| self.orch.update(cx, |ui, cx| ui.render_banner(s, theme, cx)));
         let summary_overlay = self.orch.update(cx, |ui, cx| {
-            ui.render_summary_overlay(
-                active_orch_session.as_ref().unwrap_or(&OrchestrationSession::new("", None)),
-                &active_orch_label,
-                theme,
-                cx,
-            )
+            let summary_session = ui
+                .summary_session_id()
+                .map(|sid| {
+                    let conv = self
+                        .workspace
+                        .state
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .and_then(|s| s.conversation_id.clone());
+                    OrchestrationSession::new(sid.to_string(), conv.as_deref())
+                })
+                .or_else(|| active_orch_session.clone())
+                .unwrap_or_else(|| OrchestrationSession::new("", None));
+            let summary_label = self
+                .workspace
+                .state
+                .sessions
+                .iter()
+                .find(|rec| rec.id == summary_session.id)
+                .map(|rec| rec.title.clone())
+                .unwrap_or_else(|| active_orch_label.clone());
+            ui.render_summary_overlay(&summary_session, &summary_label, theme, cx)
         });
         let chat_for_worker = self.chat.clone();
+        let review_for_worker = self.review.clone();
         let worker_overlay = self.orch.update(cx, |ui, orch_cx| {
             let body = ui.active_worker_id().and_then(|wid| {
-                chat_for_worker.read(orch_cx).worker_chat_view(wid).map(|v| v.into_any_element())
+                if ui.worker_overlay_mode() == WorkerOverlayMode::Review
+                    && ui.active_worker_has_review()
+                {
+                    Some(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex()
+                            .child(review_for_worker.clone())
+                            .into_any_element(),
+                    )
+                } else {
+                    chat_for_worker
+                        .read(orch_cx)
+                        .worker_chat_view(wid)
+                        .map(|v| v.into_any_element())
+                }
             });
             ui.render_worker_overlay(theme, body, orch_cx)
         });
@@ -441,6 +486,7 @@ impl AppView {
                 None => div().into_any_element(),
             },
         };
+        let workspace_review_overlay = self.render_workspace_review_overlay(theme, cx);
         div()
             .flex_1().min_w_0().h_full().flex().flex_col().relative()
             .bg(theme.canvas.to_hsla())
@@ -448,8 +494,105 @@ impl AppView {
             .children(banner)
             .children(summary_overlay)
             .children(worker_overlay)
+            .children(workspace_review_overlay)
     }
 
+    fn render_workspace_review_overlay(
+        &self,
+        theme: &GraphiteTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let overlay = self.workspace_review.as_ref()?;
+        let branch = self
+            .review
+            .read(cx)
+            .state()
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.branch.clone());
+        let header = h_stack(8.)
+            .flex_none()
+            .h(px(theme.metrics.bar_h))
+            .pl(px(10.))
+            .pr(px(theme.metrics.caption_reserve))
+            .border_b_1()
+            .border_color(theme.rule.to_hsla())
+            .bg(theme.surface.to_hsla())
+            .child(
+                Button::new(*theme, "workspace-review-back", "← Back")
+                    .ghost()
+                    .sm()
+                    .tooltip("Back to chat (Esc)")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.close_workspace_review(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(theme.type_scale.base_lg))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg.to_hsla())
+                    .text_ellipsis()
+                    .child(format!("Review · {}", overlay.title)),
+            )
+            .when_some(branch, |el, branch| {
+                el.child(
+                    h_stack(4.)
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(theme.metrics.radius))
+                        .bg(theme.row_hover.to_hsla())
+                        .child(
+                            Icon::new(IconName::GitBranch)
+                                .with_size(px(12.))
+                                .text_color(theme.fg_dim.to_hsla()),
+                        )
+                        .child(
+                            div()
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(theme.type_scale.micro))
+                                .text_color(theme.fg_dim.to_hsla())
+                                .child(branch),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(MONO_FONT_FAMILY)
+                    .text_size(px(theme.type_scale.small))
+                    .text_color(theme.fg_faint.to_hsla())
+                    .text_ellipsis()
+                    .child(overlay.cwd.clone()),
+            );
+
+        Some(
+            div()
+                .id("workspace-review-overlay")
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .occlude()
+                .flex()
+                .flex_col()
+                .bg(theme.canvas.to_hsla())
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .child(self.review.clone()),
+                )
+                .into_any_element(),
+        )
+    }
     fn render_plugin_surface(&self, surface: PluginSurface, theme: &GraphiteTheme) -> AnyElement {
         if let Some(view) = self.plugins.element(surface) {
             return div().flex_1().min_h_0().min_w_0().child(view).into_any_element();

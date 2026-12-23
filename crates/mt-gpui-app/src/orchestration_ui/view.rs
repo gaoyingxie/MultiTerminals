@@ -7,7 +7,7 @@ use mt_gpui_theme::gpui_compat::{colored_icon, svg_icon, tooltip_builder, KitIco
 use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
     h_stack, v_stack, Button, ButtonKind, Card, EmptyState, IconButton, PillBadge, SectionHead,
-    StatTile, StatusDot, Tone,
+    SegmentedControl, SegmentedOption, StatTile, StatusDot, Tone,
 };
 
 use super::model::{
@@ -17,7 +17,7 @@ use super::model::{
     SidebarWorkerRowModel, SummaryModel, WorkerCardModel,
 };
 use crate::chat::AgentKind;
-use super::{OrchestrationUi, OrchestrationUiAction};
+use super::{worker_has_live_worktree, OrchestrationUi, OrchestrationUiAction, WorkerOverlayMode};
 
 fn kind_tone(kind: &str) -> Tone {
     match kind {
@@ -89,25 +89,24 @@ fn worktree_action_buttons(
     cx: &mut Context<OrchestrationUi>,
 ) -> Vec<AnyElement> {
     let id = &card.worker_id;
-    let diff_id = id.clone();
-    let mut btns = vec![Button::new(*theme, SharedString::from(format!("{prefix}-diff-{id}")), card.actions.diff_label.clone())
-        .ghost()
-        .sm()
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            let action = this.request_diff_toggle(&diff_id);
-            this.emit_actions(action.into_iter().collect(), cx);
-        }))
-        .into_any_element()];
+    let mut btns = vec![action_button(
+        theme,
+        format!("{prefix}-review-{id}"),
+        "Review",
+        ButtonKind::Ghost,
+        false,
+        OrchestrationUiAction::OpenWorkerReview { worker_id: id.clone() },
+        cx,
+    )];
 
     if card.actions.can_merge {
         btns.push(action_button(
             theme,
             format!("{prefix}-merge-{id}"),
-            card.actions.merge_label.clone(),
+            if card.actions.merge_busy { "Merging…" } else { "Merge…" },
             ButtonKind::Primary,
             card.actions.merge_busy,
-            OrchestrationUiAction::WorktreeMerge { worker_id: id.clone() },
+            OrchestrationUiAction::OpenWorkerMerge { worker_id: id.clone() },
             cx,
         ));
     }
@@ -394,6 +393,32 @@ pub(super) fn render_worker_overlay(
             this.fire_action(OrchestrationUiAction::CloseWorker, cx);
         }));
 
+    let has_review = worker_has_live_worktree(&worker);
+    let mode_switch = has_review.then(|| {
+        let weak = cx.entity().downgrade();
+        let wid = worker_id.clone();
+        SegmentedControl::new(
+            *theme,
+            "orch-worker-overlay-mode",
+            vec![
+                SegmentedOption::new(WorkerOverlayMode::Chat, "Chat"),
+                SegmentedOption::new(WorkerOverlayMode::Review, "Review"),
+            ],
+            ui.worker_overlay_mode(),
+        )
+        .on_select(move |mode, _, cx| {
+            if let Some(entity) = weak.upgrade() {
+                let wid = wid.clone();
+                entity.update(cx, |this, cx| {
+                    this.fire_action(
+                        OrchestrationUiAction::SetWorkerOverlayMode { worker_id: wid, mode },
+                        cx,
+                    );
+                });
+            }
+        })
+    });
+
     let header = h_stack(8.)
         .flex_none().h(px(theme.metrics.bar_h)).pl(px(10.)).pr(px(theme.metrics.caption_reserve))
         .border_b_1().border_color(theme.rule.to_hsla()).bg(theme.surface.to_hsla())
@@ -409,6 +434,21 @@ pub(super) fn render_worker_overlay(
             div()
                 .flex_1().min_w_0().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla())
                 .text_ellipsis().child(super::model::worker_overlay_meta(&worker)),
+        )
+        .children(mode_switch)
+        .when(
+            has_review && card.actions.can_merge && ui.worker_overlay_mode() == WorkerOverlayMode::Chat,
+            |el| {
+                el.child(action_button(
+                    theme,
+                    "orch-worker-overlay-merge",
+                    "Merge…",
+                    ButtonKind::Primary,
+                    false,
+                    OrchestrationUiAction::OpenWorkerMerge { worker_id: worker_id.clone() },
+                    cx,
+                ))
+            },
         )
         .when(card.active, |el| {
             el.child(action_button(
@@ -566,7 +606,6 @@ fn render_worker_detail_body(
 
     sections
         .child(render_feedback(card, theme, cx))
-        .child(render_diff_drawer(card, theme, cx))
         .into_any_element()
 }
 
@@ -610,56 +649,6 @@ fn render_feedback(card: &WorkerCardModel, theme: &GraphiteTheme, cx: &mut Conte
         .into_any_element()
 }
 
-fn render_diff_drawer(card: &WorkerCardModel, theme: &GraphiteTheme, cx: &mut Context<OrchestrationUi>) -> AnyElement {
-    let Some(drawer) = &card.diff else {
-        return div().into_any_element();
-    };
-    let mut container = div()
-        .flex().flex_col().rounded(px(theme.metrics.radius))
-        .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla());
-    match &drawer.snapshot {
-        None => {
-            container = container.child(
-                div().p(px(8.)).text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child("Loading diff…"),
-            );
-        }
-        Some(_) => {
-            let wid = card.worker_id.clone();
-            container = container.child(
-                h_stack(8.)
-                    .justify_between().px(px(10.)).py(px(6.))
-                    .border_b_1().border_color(theme.rule.to_hsla())
-                    .text_size(px(theme.type_scale.small)).text_color(theme.fg_dim.to_hsla())
-                    .child(drawer.stat_text.clone())
-                    .child(action_button(
-                        theme,
-                        format!("orch-diff-refresh-{wid}"),
-                        "Refresh",
-                        ButtonKind::Ghost,
-                        false,
-                        OrchestrationUiAction::WorktreeDiff { worker_id: wid },
-                        cx,
-                    )),
-            );
-            if !drawer.files.is_empty() {
-                container = container.child(
-                    h_stack(5.)
-                        .flex_wrap().px(px(10.)).py(px(7.))
-                        .border_b_1().border_color(theme.rule.to_hsla())
-                        .children(drawer.files.iter().map(|f| div().font_family(MONO_FONT_FAMILY).child(PillBadge::new(*theme, f.clone(), Tone::Neutral)))),
-                );
-            }
-            container = container.child(
-                div()
-                    .id(SharedString::from(format!("orch-diff-code-{}", card.worker_id)))
-                    .max_h(px(300.)).overflow_y_scroll().p(px(10.))
-                    .font_family(MONO_FONT_FAMILY).text_size(px(theme.type_scale.small)).text_color(theme.fg.to_hsla())
-                    .child(drawer.code.clone()),
-            );
-        }
-    }
-    container.into_any_element()
-}
 
 // ---------------------------------------------------------------------------
 // Workers Summary overlay
@@ -914,6 +903,5 @@ fn render_summary_worker_card(
             )
         })
         .child(render_feedback(card, theme, cx))
-        .child(render_diff_drawer(card, theme, cx))
         .into_any_element()
 }

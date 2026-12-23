@@ -1,0 +1,500 @@
+//! Standalone browser view wrapping a single `gpui-webview` instance with
+//! isolated profile persistence, event pumping, and deterministic teardown.
+
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{div, AnyElement, ClipboardItem, Context, Entity, Focusable, IntoElement, KeyDownEvent, Render, Subscription, Window};
+use gpui_webview::WebView;
+use mt_gpui_theme::gpui_compat::{new_input_state, InputEvent, InputState};
+use mt_gpui_theme::{GraphiteTheme, DARK, LIGHT};
+use mt_host::lock::LockOrRecover;
+
+use crate::design_mode::PickedElement;
+use crate::host::clear_host_global;
+use crate::model::{
+    classify_browser_shortcut, should_sync_address_bar, BrowserShortcut, BrowserState,
+    BrowserTheme, ConsoleLevel, DEFAULT_TITLE,
+};
+use crate::panels;
+use crate::policy;
+use crate::toolbar;
+#[cfg(target_os = "windows")]
+use crate::webview_win::WindowsHooks;
+
+/// Events pushed from wry / WebView2 callbacks onto the UI event pump queue.
+#[derive(Debug, Clone)]
+pub(crate) enum BackendEvent {
+    PageStarted(String),
+    PageFinished(String),
+    TitleChanged(String),
+    NavigateInPlace(String),
+    Console {
+        level: ConsoleLevel,
+        text: String,
+        source: Option<String>,
+        line: Option<u32>,
+    },
+    HttpError {
+        url: String,
+        status: u16,
+        status_text: String,
+        resource_type: Option<String>,
+        error_text: Option<String>,
+    },
+    ProcessFailed(String),
+    IpcMessage(String),
+    ScreenshotCaptured {
+        request_id: u64,
+        png_bytes: Vec<u8>,
+        is_full_page: bool,
+    },
+    ScreenshotFailed {
+        request_id: u64,
+        error: String,
+    },
+}
+
+/// Root view of the standalone local browser window.
+pub struct BrowserView {
+    pub(crate) state: BrowserState,
+    address_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+    pub(crate) events: Arc<Mutex<Vec<BackendEvent>>>,
+    pub(crate) webview: Option<Entity<WebView>>,
+    web_context: Option<wry::WebContext>,
+    #[cfg(target_os = "windows")]
+    pub(crate) win_hooks: Option<WindowsHooks>,
+    pub(crate) pending_capture: Option<(u64, PickedElement)>,
+    pub(crate) next_capture_id: u64,
+}
+
+fn wry_theme(theme: BrowserTheme) -> wry::Theme {
+    match theme {
+        BrowserTheme::Dark => wry::Theme::Dark,
+        BrowserTheme::Light => wry::Theme::Light,
+    }
+}
+
+impl BrowserView {
+    pub(crate) fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_url: Option<String>,
+        theme: BrowserTheme,
+    ) -> Self {
+        let address_input = cx.new(|cx| {
+            new_input_state(window, cx, "Enter http:// or https:// URL (e.g. localhost:3000)")
+        });
+        let sub = cx.subscribe_in(
+            &address_input,
+            window,
+            |this: &mut BrowserView, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.state.set_address_input(input.read(cx).value().to_string());
+                }
+                InputEvent::PressEnter { .. } => {
+                    let raw = input.read(cx).value().to_string();
+                    this.navigate_input(window, cx, &raw);
+                }
+                _ => {}
+            },
+        );
+
+        let mut view = Self {
+            state: BrowserState::new(theme),
+            address_input,
+            _subscriptions: vec![sub],
+            events: Arc::new(Mutex::new(Vec::new())),
+            webview: None,
+            web_context: None,
+            #[cfg(target_os = "windows")]
+            win_hooks: None,
+            pending_capture: None,
+            next_capture_id: 0,
+        };
+
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |this, _| this.release_webview());
+            }
+            clear_host_global(cx);
+            true
+        });
+
+        if let Some(url) = initial_url {
+            view.navigate_input(window, cx, &url);
+        } else {
+            view.address_input.update(cx, |input, cx| input.focus(window, cx));
+        }
+
+        view.update_window_title(window);
+        Self::start_event_pump(window, cx);
+        view
+    }
+
+    pub(crate) fn state(&self) -> &BrowserState { &self.state }
+    pub(crate) fn address_input(&self) -> &Entity<InputState> { &self.address_input }
+    pub(crate) fn webview_ready(&self) -> bool { self.webview.is_some() && self.state.fallback().is_none() }
+
+    pub(crate) fn call_cdp_async(&self, method: &str, params_json: &str, reply: SyncSender<Result<String, String>>) {
+        #[cfg(target_os = "windows")]
+        if let Some(hooks) = &self.win_hooks {
+            hooks.call_cdp_method(method, params_json, reply);
+            return;
+        }
+        let _ = (method, params_json);
+        let _ = reply.send(Err("WebView2 CDP transport is unavailable in the current browser window.".to_string()));
+    }
+
+    fn start_event_pump(window: &Window, cx: &mut Context<Self>) {
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let alive = cx.update(|cx| {
+                let Some(view) = this.upgrade() else {
+                    return false;
+                };
+                win_handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| view.poll_events(window, cx));
+                    })
+                    .is_ok()
+            });
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn poll_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drained: Vec<BackendEvent> = self.events.lock_or_recover().drain(..).collect();
+        if drained.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let mut address_changed = false;
+        let mut title_changed = false;
+        let mut in_place_nav: Option<String> = None;
+        let mut crash_reason: Option<String> = None;
+
+        for event in drained {
+            match event {
+                BackendEvent::PageStarted(url) => {
+                    self.state.set_loading(true);
+                    self.state.record_observed_url(&url);
+                    address_changed = true;
+                    changed = true;
+                }
+                BackendEvent::PageFinished(url) => {
+                    self.state.set_loading(false);
+                    self.state.record_observed_url(&url);
+                    address_changed = true;
+                    changed = true;
+                    self.reinject_design_mode_if_active(cx);
+                }
+                BackendEvent::TitleChanged(title) => {
+                    self.state.set_title(&title);
+                    title_changed = true;
+                    changed = true;
+                }
+                BackendEvent::NavigateInPlace(url) => in_place_nav = Some(url),
+                BackendEvent::Console { level, text, source, line } => {
+                    self.state.push_console(level, text, source, line);
+                    changed = true;
+                }
+                BackendEvent::HttpError { url, status, status_text, resource_type, error_text } => {
+                    self.state.push_http_error(url, status, status_text, resource_type, error_text);
+                    changed = true;
+                }
+                BackendEvent::ProcessFailed(reason) => crash_reason = Some(reason),
+                BackendEvent::IpcMessage(raw) => {
+                    if self.handle_ipc_message(&raw, cx) {
+                        changed = true;
+                    }
+                }
+                BackendEvent::ScreenshotCaptured {
+                    request_id,
+                    png_bytes,
+                    is_full_page,
+                } => {
+                    if self.handle_screenshot_captured(request_id, png_bytes, is_full_page, cx) {
+                        changed = true;
+                    }
+                }
+                BackendEvent::ScreenshotFailed { request_id, error } => {
+                    if self.handle_screenshot_failed(request_id, error, cx) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = crash_reason {
+            self.release_webview();
+            self.state.set_process_crashed(reason);
+            cx.notify();
+            return;
+        }
+        if let Some(url) = in_place_nav {
+            self.navigate_input(window, cx, &url);
+            return;
+        }
+        if address_changed {
+            self.sync_address_bar(window, cx, false);
+        }
+        if title_changed {
+            self.update_window_title(window);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn attach_webview(&mut self, window: &mut Window, cx: &mut Context<Self>, url: &str) {
+        self.release_webview();
+
+        let profile_dir = mt_host::paths::browser_profile_dir();
+        if let Err(err) = std::fs::create_dir_all(&profile_dir) {
+            self.state.set_runtime_unavailable(format!(
+                "Failed to prepare isolated browser profile ({}): {err}",
+                profile_dir.display()
+            ));
+            cx.notify();
+            return;
+        }
+
+        let mut web_context = wry::WebContext::new(Some(profile_dir));
+        let events_load = self.events.clone();
+        let events_title = self.events.clone();
+        let events_new_win = self.events.clone();
+        let events_ipc = self.events.clone();
+
+        let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_devtools(true)
+            .with_navigation_handler(|target| policy::is_allowed_navigation_url(&target))
+            .with_new_window_req_handler(move |target, _| {
+                if policy::is_allowed_navigation_url(&target) {
+                    events_new_win.lock_or_recover().push(BackendEvent::NavigateInPlace(target));
+                }
+                wry::NewWindowResponse::Deny
+            })
+            .with_document_title_changed_handler(move |title| {
+                events_title.lock_or_recover().push(BackendEvent::TitleChanged(title));
+            })
+            .with_on_page_load_handler(move |event, loaded_url| {
+                let msg = match event {
+                    wry::PageLoadEvent::Started => BackendEvent::PageStarted(loaded_url),
+                    wry::PageLoadEvent::Finished => BackendEvent::PageFinished(loaded_url),
+                };
+                events_load.lock_or_recover().push(msg);
+            })
+            .with_ipc_handler(move |request: wry::http::Request<String>| {
+                events_ipc
+                    .lock_or_recover()
+                    .push(BackendEvent::IpcMessage(request.body().clone()));
+            })
+            .with_url(url);
+
+        match WebView::build(builder, window, cx) {
+            Ok(webview) => {
+                let _ = webview.set_theme(wry_theme(self.state.theme()));
+                #[cfg(target_os = "windows")]
+                {
+                    self.win_hooks = Some(WindowsHooks::attach(&webview, self.events.clone()));
+                }
+                self.webview = Some(cx.new(|_| webview));
+                self.web_context = Some(web_context);
+                self.state.clear_fallback();
+            }
+            Err(error) => {
+                self.webview = None;
+                self.web_context = None;
+                self.state.set_runtime_unavailable(format!(
+                    "WebView2 is unavailable or failed to initialize: {error}"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Strict teardown order: detach COM tokens -> drop WebView -> drop WebContext.
+    pub(crate) fn release_webview(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut hooks) = self.win_hooks.take() {
+            hooks.detach();
+        }
+        drop(self.webview.take());
+        drop(self.web_context.take());
+        self.events.lock_or_recover().clear();
+        self.pending_capture = None;
+        self.state.disable_design_mode();
+    }
+
+    fn sync_address_bar(&self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
+        let focused = self.address_input.read(cx).focus_handle(cx).is_focused(window);
+        if !should_sync_address_bar(focused, force) { return; }
+        let value = self.state.address_input().to_string();
+        self.address_input.update(cx, |input, cx| input.set_value(value, window, cx));
+    }
+
+    fn update_window_title(&self, window: &mut Window) {
+        let title = self.state.title();
+        if title == DEFAULT_TITLE {
+            window.set_window_title(title);
+        } else {
+            window.set_window_title(&format!("{title} - Local Browser"));
+        }
+    }
+
+    pub(crate) fn navigate_input(&mut self, window: &mut Window, cx: &mut Context<Self>, raw: &str) {
+        let Ok(url) = self.state.navigate_input(raw) else {
+            cx.notify();
+            return;
+        };
+        self.sync_address_bar(window, cx, true);
+        self.load_or_attach(window, cx, &url);
+    }
+
+    fn load_or_attach(&mut self, window: &mut Window, cx: &mut Context<Self>, url: &str) {
+        if let Some(webview) = &self.webview {
+            let target = url.to_string();
+            webview.update(cx, |wv, _| wv.load_url(&target));
+            cx.notify();
+        } else {
+            self.attach_webview(window, cx, url);
+        }
+    }
+
+    pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.state.go_back() else { return };
+        self.sync_address_bar(window, cx, true);
+        self.load_or_attach(window, cx, &url);
+    }
+
+    pub(crate) fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.state.go_forward() else { return };
+        self.sync_address_bar(window, cx, true);
+        self.load_or_attach(window, cx, &url);
+    }
+
+    pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.state.current_url().map(ToString::to_string) else { return };
+        self.state.clear_fallback();
+        self.state.set_loading(true);
+        self.load_or_attach(window, cx, &url);
+    }
+
+    pub(crate) fn toggle_console(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_console();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_console(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_console();
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_url_error(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_url_error();
+        cx.notify();
+    }
+
+    pub(crate) fn copy_current_url(&self, cx: &mut Context<Self>) {
+        if let Some(url) = self.state.current_url() {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+        }
+    }
+
+    pub(crate) fn open_in_system_browser(&self) {
+        if let Some(url) = self.state.current_url() {
+            if policy::is_allowed_navigation_url(url) {
+                let _ = open::that_detached(url);
+            }
+        }
+    }
+
+    pub(crate) fn set_theme(&mut self, theme: BrowserTheme, cx: &mut Context<Self>) {
+        if !self.state.set_theme(theme) {
+            return;
+        }
+        if let Some(webview) = &self.webview {
+            webview.update(cx, |wv, _| {
+                let _ = wv.set_theme(wry_theme(theme));
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_webview();
+        clear_host_global(cx);
+        window.remove_window();
+    }
+}
+
+impl Render for BrowserView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let graph: &'static GraphiteTheme = match self.state.theme() {
+            BrowserTheme::Dark => &DARK,
+            BrowserTheme::Light => &LIGHT,
+        };
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(graph.canvas.to_hsla())
+            .text_color(graph.fg.to_hsla())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                let Some(action) = classify_browser_shortcut(
+                    &ev.keystroke.key, m.control || m.platform, m.alt, m.shift, this.state.design_mode(),
+                ) else { return; };
+                cx.stop_propagation();
+                match action {
+                    BrowserShortcut::ExitDesignMode => this.exit_design_mode(cx),
+                    BrowserShortcut::FocusAddressBar => this.address_input.update(cx, |i, cx| i.focus(window, cx)),
+                    BrowserShortcut::Reload => this.reload(window, cx),
+                    BrowserShortcut::GoBack => this.go_back(window, cx),
+                    BrowserShortcut::GoForward => this.go_forward(window, cx),
+                    BrowserShortcut::CloseWindow => this.close_window(window, cx),
+                }
+            }))
+            .child(toolbar::render_title_bar(self, graph))
+            .child(toolbar::render_toolbar(self, graph, cx));
+
+        if let Some(err) = self.state.url_error().map(ToString::to_string) {
+            root = root.child(toolbar::render_url_error_banner(graph, err, cx));
+        }
+
+        if self.state.design_mode() || self.state.design_feedback().is_some() {
+            root = root.child(toolbar::render_design_mode_banner(self, graph, cx));
+        }
+
+        if self.state.console_open() {
+            root = root.child(panels::render_console_drawer(self, graph, cx));
+        }
+
+        let content: AnyElement = if let Some(fallback) = self.state.fallback().cloned() {
+            panels::render_fallback_card(
+                graph,
+                &fallback,
+                self.state.current_url().map(ToString::to_string),
+                cx,
+            )
+        } else if let Some(webview) = &self.webview {
+            // Only the area below the toolbar/console drawer hosts the native
+            // WebView2 child HWND; GPUI owns all chrome above it.
+            div().flex_1().min_h_0().relative().child(webview.clone()).into_any_element()
+        } else {
+            panels::render_start_card(graph, cx)
+        };
+
+        root.child(content)
+    }
+}

@@ -561,4 +561,14 @@ mod tests {
             KeyIntercept::Propagate
         );
     }
+
+    #[test]
+    fn ctrl_shift_b_resolves_to_open_browser_and_intercepts() {
+        let action = action_for_keystroke(&stroke(ctrl_shift(), "b"));
+        assert_eq!(action, Some(ShellAction::OpenBrowser));
+        assert_eq!(
+            intercept_decision(action, false, true),
+            KeyIntercept::Dispatch(ShellAction::OpenBrowser)
+        );
+    }
 }

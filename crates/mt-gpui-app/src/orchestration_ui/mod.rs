@@ -23,9 +23,22 @@ use gpui::{Context, EventEmitter};
 use mt_core::events::HostEvent;
 use mt_core::orchestration::{
     CircuitBreakerSnapshot, OrchRun, OrchTask, ParentNoticeSnapshot, WorkerRecord,
-    WorktreeDiffSnapshot, WorktreeMergeResult,
+    WorktreeMergeResult,
 };
 use mt_gpui_theme::GraphiteTheme;
+
+/// Active surface inside the full-pane Worker Overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerOverlayMode {
+    #[default]
+    Chat,
+    Review,
+}
+
+/// True when a worker has an active (uncleaned) git worktree that can be reviewed.
+pub fn worker_has_live_worktree(worker: &WorkerRecord) -> bool {
+    worker.worktree.as_ref().is_some_and(|wt| !wt.cleaned)
+}
 
 /// Strongly typed shell actions emitted by user interactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +47,12 @@ pub enum OrchestrationUiAction {
     /// and attach a chat viewer. Use [`OrchestrationUi::chat_target`] for the
     /// launch details.
     OpenWorker { worker_id: String },
+    /// Open the worker overlay directly in Review mode for its worktree.
+    OpenWorkerReview { worker_id: String },
+    /// Open the worker overlay in Review mode with the safe Merge panel expanded.
+    OpenWorkerMerge { worker_id: String },
+    /// Switch an open worker overlay between Chat and Review surfaces.
+    SetWorkerOverlayMode { worker_id: String, mode: WorkerOverlayMode },
     CloseWorker,
     OpenSummary { session_id: String },
     CloseSummary,
@@ -48,7 +67,6 @@ pub enum OrchestrationUiAction {
         approved: bool,
         note: Option<String>,
     },
-    WorktreeDiff { worker_id: String },
     WorktreeMerge { worker_id: String },
     WorktreeClean { worker_id: String, force: bool },
     SendResultToChat {
@@ -78,6 +96,7 @@ pub struct OrchestrationUi {
     pub(crate) runs: BTreeMap<String, OrchRun>,
     pub(crate) tasks: BTreeMap<String, OrchTask>,
     pub(crate) active_worker_id: Option<String>,
+    pub(crate) worker_overlay_mode: WorkerOverlayMode,
     pub(crate) summary_session_id: Option<String>,
     pub(crate) collapsed_groups: HashSet<String>,
     pub(crate) dismissed_workers: HashSet<String>,
@@ -104,11 +123,18 @@ impl OrchestrationUi {
     pub fn runs(&self) -> Vec<OrchRun> { self.runs.values().cloned().collect() }
     pub fn tasks(&self) -> Vec<OrchTask> { self.tasks.values().cloned().collect() }
     pub fn active_worker_id(&self) -> Option<&str> { self.active_worker_id.as_deref() }
+    pub fn worker_overlay_mode(&self) -> WorkerOverlayMode { self.worker_overlay_mode }
+    pub fn active_worker_has_review(&self) -> bool {
+        self.active_worker_id
+            .as_deref()
+            .and_then(|id| self.workers.get(id))
+            .is_some_and(worker_has_live_worktree)
+    }
     pub fn summary_session_id(&self) -> Option<&str> { self.summary_session_id.as_deref() }
     pub fn worker_ui_state(&self) -> &WorkerUiState { &self.worker_ui }
     pub fn overlay_open(&self) -> bool { self.active_worker_id.is_some() || self.summary_session_id.is_some() }
     /// Clear the open worker/summary overlay without emitting actions (navigation).
-    pub fn clear_overlay(&mut self) { self.active_worker_id = None; self.summary_session_id = None; }
+    pub fn clear_overlay(&mut self) { self.active_worker_id = None; self.worker_overlay_mode = WorkerOverlayMode::Chat; self.summary_session_id = None; }
     pub fn is_group_collapsed(&self, session_id: &str) -> bool { self.collapsed_groups.contains(session_id) }
     /// Launch details for opening a worker's chat viewer in the shell.
     pub fn chat_target(&self, worker_id: &str) -> Option<WorkerChatTarget> { self.workers.get(worker_id).map(WorkerChatTarget::from_worker) }
@@ -131,7 +157,12 @@ impl OrchestrationUi {
     pub fn apply_workers_snapshot(&mut self, workers: Vec<WorkerRecord>) {
         self.workers.clear();
         for worker in workers { if !self.dismissed_workers.contains(&worker.id) { self.workers.insert(worker.id.clone(), worker); } }
-        if self.active_worker_id.as_ref().is_some_and(|id| !self.workers.contains_key(id)) { self.active_worker_id = None; }
+        if self.active_worker_id.as_ref().is_some_and(|id| !self.workers.contains_key(id)) {
+            self.active_worker_id = None;
+            self.worker_overlay_mode = WorkerOverlayMode::Chat;
+        } else if self.worker_overlay_mode == WorkerOverlayMode::Review && !self.active_worker_has_review() {
+            self.worker_overlay_mode = WorkerOverlayMode::Chat;
+        }
     }
     pub fn apply_notices_snapshot(&mut self, notices: Vec<ParentNoticeSnapshot>) {
         self.notices.clear();
@@ -249,31 +280,6 @@ impl OrchestrationUi {
         }
     }
 
-    /// Apply old `loadDiff` result.
-    pub fn apply_diff_result(
-        &mut self,
-        worker_id: &str,
-        result: Result<WorktreeDiffSnapshot, String>,
-    ) {
-        self.worker_ui.loading_diffs.remove(worker_id);
-        match result {
-            Ok(snapshot) => {
-                self.worker_ui.diffs.insert(worker_id.to_string(), snapshot);
-            }
-            Err(error) => {
-                self.worker_ui.feedback.insert(
-                    worker_id.to_string(),
-                    WorkerPanelFeedback {
-                        kind: FeedbackKind::Error,
-                        text: format!("Failed to load diff: {error}"),
-                        conflicts: Vec::new(),
-                        needs_force_clean: false,
-                    },
-                );
-                self.worker_ui.open_diffs.remove(worker_id);
-            }
-        }
-    }
 
     /// Apply old `runMerge` result (conflicts / dirty repo warnings).
     pub fn apply_merge_result(
@@ -334,8 +340,9 @@ impl OrchestrationUi {
         match result {
             Ok(worker) => {
                 self.apply_worker_changed(worker);
-                self.worker_ui.open_diffs.remove(worker_id);
-                self.worker_ui.diffs.remove(worker_id);
+                if self.active_worker_id.as_deref() == Some(worker_id) {
+                    self.worker_overlay_mode = WorkerOverlayMode::Chat;
+                }
                 self.worker_ui.feedback.insert(
                     worker_id.to_string(),
                     WorkerPanelFeedback {
@@ -404,12 +411,50 @@ impl OrchestrationUi {
             return None;
         }
         self.active_worker_id = Some(worker_id.to_string());
+        self.worker_overlay_mode = WorkerOverlayMode::Chat;
         Some(OrchestrationUiAction::OpenWorker {
             worker_id: worker_id.to_string(),
         })
     }
 
+    pub fn request_open_worker_review(&mut self, worker_id: &str) -> Option<OrchestrationUiAction> {
+        let worker = self.workers.get(worker_id)?;
+        if !worker_has_live_worktree(worker) {
+            return None;
+        }
+        self.active_worker_id = Some(worker_id.to_string());
+        self.worker_overlay_mode = WorkerOverlayMode::Review;
+        Some(OrchestrationUiAction::OpenWorkerReview {
+            worker_id: worker_id.to_string(),
+        })
+    }
+
+    pub fn request_open_worker_merge(&mut self, worker_id: &str) -> Option<OrchestrationUiAction> {
+        let worker = self.workers.get(worker_id)?;
+        if !worker_has_live_worktree(worker) {
+            return None;
+        }
+        self.active_worker_id = Some(worker_id.to_string());
+        self.worker_overlay_mode = WorkerOverlayMode::Review;
+        Some(OrchestrationUiAction::OpenWorkerMerge {
+            worker_id: worker_id.to_string(),
+        })
+    }
+
+    pub fn request_set_worker_overlay_mode(
+        &mut self,
+        mode: WorkerOverlayMode,
+    ) -> Option<OrchestrationUiAction> {
+        let worker_id = self.active_worker_id.clone()?;
+        if mode == WorkerOverlayMode::Review && !self.active_worker_has_review() {
+            return None;
+        }
+        self.worker_overlay_mode = mode;
+        Some(OrchestrationUiAction::SetWorkerOverlayMode { worker_id, mode })
+    }
+
     pub fn request_close_worker(&mut self) -> Option<OrchestrationUiAction> {
+        self.worker_overlay_mode = WorkerOverlayMode::Chat;
         self.active_worker_id.take().map(|_| OrchestrationUiAction::CloseWorker)
     }
 
@@ -462,25 +507,6 @@ impl OrchestrationUi {
         }
     }
 
-    /// Old `toggleDiff`: closing only hides; opening always reloads.
-    pub fn request_diff_toggle(&mut self, worker_id: &str) -> Option<OrchestrationUiAction> {
-        if self.worker_ui.open_diffs.remove(worker_id) {
-            return None;
-        }
-        self.worker_ui.open_diffs.insert(worker_id.to_string());
-        self.worker_ui.loading_diffs.insert(worker_id.to_string());
-        Some(OrchestrationUiAction::WorktreeDiff {
-            worker_id: worker_id.to_string(),
-        })
-    }
-
-    /// Diff drawer `Refresh` button (old `loadDiff` keeps the drawer open).
-    pub fn request_diff_refresh(&mut self, worker_id: &str) -> OrchestrationUiAction {
-        self.worker_ui.loading_diffs.insert(worker_id.to_string());
-        OrchestrationUiAction::WorktreeDiff {
-            worker_id: worker_id.to_string(),
-        }
-    }
 
     pub fn request_merge(&mut self, worker_id: &str) -> OrchestrationUiAction {
         self.worker_ui.set_busy("merge", worker_id);
@@ -560,24 +586,13 @@ impl OrchestrationUi {
     /// Escape/close: a pending force-clean confirmation is cancelled first;
     /// otherwise close the top overlay (worker, revealing summary underneath).
     pub fn request_cancel(&mut self) -> Option<OrchestrationUiAction> {
-        let mut pending: Vec<String> = self
-            .worker_ui
-            .feedback
-            .iter()
-            .filter(|(_, feedback)| feedback.needs_force_clean)
-            .map(|(worker_id, _)| worker_id.clone())
-            .collect();
-        pending.sort();
-        let target = self
-            .active_worker_id
-            .clone()
-            .filter(|id| pending.iter().any(|pending_id| pending_id == id))
-            .or_else(|| pending.into_iter().next());
-        if let Some(worker_id) = target {
+        if let Some(worker_id) = self.active_worker_id.clone() {
             if let Some(feedback) = self.worker_ui.feedback.get_mut(&worker_id) {
-                feedback.needs_force_clean = false;
+                if feedback.needs_force_clean {
+                    feedback.needs_force_clean = false;
+                    return Some(OrchestrationUiAction::Cancel);
+                }
             }
-            return Some(OrchestrationUiAction::Cancel);
         }
         if let Some(action) = self.request_close_worker() {
             return Some(action);
@@ -589,9 +604,12 @@ impl OrchestrationUi {
     }
 
     pub fn apply_close_group(&mut self, worker_ids: &[String], session_id: &str) {
-        if self.active_worker_id.as_ref().is_some_and(|id| worker_ids.contains(id)) { self.active_worker_id = None; }
+        if self.active_worker_id.as_ref().is_some_and(|id| worker_ids.contains(id)) {
+            self.active_worker_id = None;
+            self.worker_overlay_mode = WorkerOverlayMode::Chat;
+        }
         if self.summary_session_id.as_deref() == Some(session_id) { self.summary_session_id = None; }
-        for id in worker_ids { self.workers.remove(id); self.worker_ui.open_diffs.remove(id); self.worker_ui.diffs.remove(id); self.dismissed_workers.insert(id.clone()); }
+        for id in worker_ids { self.workers.remove(id); self.dismissed_workers.insert(id.clone()); }
     }
 
     /// Route an action-shaped click through local state transitions and return
@@ -600,6 +618,15 @@ impl OrchestrationUi {
         match action {
             OrchestrationUiAction::OpenWorker { worker_id } => {
                 self.request_open_worker(worker_id).into_iter().collect()
+            }
+            OrchestrationUiAction::OpenWorkerReview { worker_id } => {
+                self.request_open_worker_review(worker_id).into_iter().collect()
+            }
+            OrchestrationUiAction::OpenWorkerMerge { worker_id } => {
+                self.request_open_worker_merge(worker_id).into_iter().collect()
+            }
+            OrchestrationUiAction::SetWorkerOverlayMode { mode, .. } => {
+                self.request_set_worker_overlay_mode(*mode).into_iter().collect()
             }
             OrchestrationUiAction::CloseWorker => {
                 self.request_close_worker().into_iter().collect()
@@ -630,10 +657,6 @@ impl OrchestrationUi {
                 approved,
                 note,
             } => vec![self.request_gate_decision(task_id, *approved, note.clone())],
-            OrchestrationUiAction::WorktreeDiff { worker_id } => {
-                // Refresh semantics (the toggle path uses request_diff_toggle).
-                vec![self.request_diff_refresh(worker_id)]
-            }
             OrchestrationUiAction::WorktreeMerge { worker_id } => {
                 vec![self.request_merge(worker_id)]
             }
@@ -1003,31 +1026,6 @@ mod tests {
             "Worker resumed with original session id."
         );
 
-        // diff open/refresh/toggle close
-        assert_eq!(ui.request_diff_toggle("w1"), Some(OrchestrationUiAction::WorktreeDiff { worker_id: "w1".into() }));
-        assert!(ui.worker_ui_state().open_diffs.contains("w1"));
-        assert!(ui.worker_ui_state().loading_diffs.contains("w1"));
-        assert_eq!(ui.request_diff_toggle("w1"), None);
-        assert!(!ui.worker_ui_state().open_diffs.contains("w1"));
-        assert_eq!(ui.request_diff_toggle("w1"), Some(OrchestrationUiAction::WorktreeDiff { worker_id: "w1".into() }));
-        let snapshot = WorktreeDiffSnapshot {
-            worker_id: "w1".into(), branch: "wt".into(), worktree_path: "p".into(),
-            repo_root: "r".into(), base_commit: "abc".into(),
-            changed_files: vec!["a".into()], stat: "stat".into(), diff: "diff".into(),
-            truncated: false, has_uncommitted: false, commit_count: 2, merged: false, cleaned: false,
-        };
-        ui.apply_diff_result("w1", Ok(snapshot));
-        assert!(!ui.worker_ui_state().loading_diffs.contains("w1"));
-        let card = build_worker_card(ui.worker("w1").unwrap(), ui.worker_ui_state(), 100);
-        assert_eq!(card.actions.diff_label, "Hide Diff");
-        assert_eq!(card.diff.unwrap().stat_text, "1 file · 2 commits");
-        assert_eq!(ui.request_diff_refresh("w1"), OrchestrationUiAction::WorktreeDiff { worker_id: "w1".into() });
-        assert!(ui.worker_ui_state().loading_diffs.contains("w1"));
-        ui.apply_diff_result("w1", Err("git broke".into()));
-        let fb = ui.worker_ui_state().feedback.get("w1").unwrap();
-        assert_eq!(fb.kind, FeedbackKind::Error);
-        assert_eq!(fb.text, "Failed to load diff: git broke");
-        assert!(!ui.worker_ui_state().open_diffs.contains("w1"));
 
         // merge conflict warning
         assert_eq!(ui.request_merge("w1"), OrchestrationUiAction::WorktreeMerge { worker_id: "w1".into() });
@@ -1069,6 +1067,21 @@ mod tests {
         assert_eq!(ui.request_cancel(), Some(OrchestrationUiAction::Cancel));
         assert!(ui.active_worker_id().is_some());
         assert!(!ui.worker_ui_state().feedback.get("w1").unwrap().needs_force_clean);
+        // A pending force-clean on an inactive/other worker must NOT swallow Escape.
+        ui.worker_ui.feedback.insert(
+            "w-other".into(),
+            WorkerPanelFeedback {
+                kind: FeedbackKind::Warn,
+                text: "Other worker needs force clean".into(),
+                needs_force_clean: true,
+                conflicts: Vec::new(),
+            },
+        );
+        ui.active_worker_id = Some("w1".into());
+        assert_eq!(ui.request_cancel(), Some(OrchestrationUiAction::CloseWorker));
+        assert!(ui.worker_ui_state().feedback.get("w-other").unwrap().needs_force_clean);
+        assert_eq!(ui.request_cancel(), None);
+        assert!(ui.worker_ui_state().feedback.get("w-other").unwrap().needs_force_clean);
 
         let clean_action = ui.request_clean("w1", true);
         assert_eq!(clean_action, OrchestrationUiAction::WorktreeClean { worker_id: "w1".into(), force: true });
@@ -1076,8 +1089,6 @@ mod tests {
         cleaned.worktree.as_mut().unwrap().cleaned = true;
         cleaned.worktree.as_mut().unwrap().merged = true;
         ui.apply_clean_result("w1", true, Ok(cleaned));
-        assert!(ui.worker_ui_state().diffs.is_empty());
-        assert!(!ui.worker_ui_state().open_diffs.contains("w1"));
         assert_eq!(
             ui.worker_ui_state().feedback.get("w1").unwrap().text,
             "Worktree and temporary branch cleaned."

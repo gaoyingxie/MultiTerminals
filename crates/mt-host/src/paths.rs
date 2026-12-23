@@ -64,6 +64,12 @@ pub fn handoffs_dir() -> PathBuf {
     user_data_dir().join("handoffs")
 }
 
+/// `browser-profile/` — isolated persistent WebView2 user-data profile for the
+/// standalone local browser window. Never shares state with system Edge/Chrome.
+pub fn browser_profile_dir() -> PathBuf {
+    user_data_dir().join("browser-profile")
+}
+
 /// The user's home directory, for `~/…` paths in terminal output.
 pub fn home_dir() -> String {
     std::env::var("USERPROFILE")
@@ -75,4 +81,73 @@ pub fn home_dir() -> String {
             Some(format!("{drive}{path}"))
         })
         .unwrap_or_default()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock::LockOrRecover;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn browser_profile_dir_follows_mt_user_data_dir_and_stays_isolated() {
+        let _lock = ENV_LOCK.lock_or_recover();
+        let custom = std::env::temp_dir().join("mt-browser-profile-test-isolated");
+        let custom_str = custom.to_string_lossy().to_string();
+        let _guard = EnvVarGuard::set("MT_USER_DATA_DIR", Some(&custom_str));
+
+        let profile = browser_profile_dir();
+        assert_eq!(profile, custom.join("browser-profile"));
+        let lowered = profile.to_string_lossy().to_ascii_lowercase();
+        assert!(!lowered.contains("microsoft\\edge"));
+        assert!(!lowered.contains("microsoft/edge"));
+        assert!(!lowered.contains("google\\chrome"));
+        assert!(!lowered.contains("google/chrome"));
+    }
+
+    #[test]
+    fn browser_profile_dir_falls_back_under_product_data_dir_when_unset() {
+        let _lock = ENV_LOCK.lock_or_recover();
+        let _guard = EnvVarGuard::set("MT_USER_DATA_DIR", None);
+
+        let profile = browser_profile_dir();
+        assert_eq!(profile, user_data_dir().join("browser-profile"));
+        assert_eq!(
+            profile.file_name().and_then(|s| s.to_str()),
+            Some("browser-profile")
+        );
+        let lowered = profile.to_string_lossy().to_ascii_lowercase();
+        assert!(lowered.contains("multiterminals"));
+        assert!(!lowered.contains("microsoft\\edge"));
+        assert!(!lowered.contains("google\\chrome"));
+    }
 }

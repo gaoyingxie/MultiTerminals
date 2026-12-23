@@ -7,7 +7,7 @@ use mt_gpui_chat::model::capabilities::{
     parse_codex_mcp_servers, skills_from_commands, ChatSkillInfo,
 };
 use mt_gpui_chat::model::codex::{codex_commands, codex_history_records, codex_models_from_response, codex_skills};
-use mt_gpui_chat::model::context::explicit_context_window;
+use mt_gpui_chat::model::context::{compact_tokens, explicit_context_window};
 use mt_gpui_chat::model::delivery::pi_disposition_evidence;
 use mt_gpui_chat::model::fork::{codex_fork_thread_id, ForkTarget};
 use mt_gpui_chat::model::mcp_panel::{degraded_mcp_servers, McpSourceKind};
@@ -19,15 +19,23 @@ use mt_gpui_chat::model::protocol::{
     pi_get_state_line, ControlPurpose, ControlResponse, RewindFilesResult,
 };
 use mt_gpui_chat::model::rpc::{usage_from, ForkMessage};
-use mt_gpui_chat::model::types::{ChatCommand, ModelChoice};
+use mt_gpui_chat::model::types::{ChatCommand, ChatPermission, ModelChoice};
 use mt_gpui_chat::view::state::Role;
 
+use super::helpers::truncate;
 use super::protocol::{non_empty, pi_queue_texts};
 use super::{ChatSessionState, Effect, QueueEntry, MCP_STATUS_REQUEST_ID};
 
 const REWOUND_NOTICE: &str =
     "Rewound to before this message; everything after it was removed from the current session.";
 
+pub(super) fn json_token_count(v: Option<&Value>) -> u64 {
+    v.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64))
+    })
+    .unwrap_or(0)
+}
 impl ChatSessionState {
     pub fn apply_control_response(&mut self, record: &Value) -> Vec<Effect> {
         let Some(resp) = parse_control_response(record) else { return Vec::new(); };
@@ -196,7 +204,7 @@ impl ChatSessionState {
     pub fn apply_claude_system(&mut self, record: &Value) {
         match record.get("subtype").and_then(Value::as_str).unwrap_or("") {
             "init" => {
-                self.status = "Connected".into();
+                if !self.compacting { self.status = "Connected".into(); }
                 if let Some(id) = non_empty(record.get("session_id")) { self.conversation_id = Some(id.into()); }
                 if self.model.is_none() {
                     if let Some(m) = non_empty(record.get("model")) { self.model = Some(m.into()); self.provider = Some("claude".into()); }
@@ -217,9 +225,50 @@ impl ChatSessionState {
                 self.set_claude_commands(&cmds, &skills);
             }
             "session_title_changed" => if let Some(t) = record.get("title").and_then(Value::as_str) { self.apply_agent_title(t); },
+            "status" => {
+                if let Some(mode) = non_empty(record.get("permissionMode")).and_then(ChatPermission::parse) {
+                    self.permission = mode;
+                }
+                match record.get("status").and_then(Value::as_str) {
+                    Some("requesting") => self.busy = true,
+                    Some("compacting") => {
+                        self.busy = true;
+                        self.status = "Compacting…".into();
+                        if !self.compacting {
+                            self.compacting = true;
+                            self.compact_reported = false;
+                            self.add_system("Compacting conversation…");
+                        }
+                    }
+                    _ => {}
+                }
+                if record.get("compact_result").and_then(Value::as_str) == Some("failed") {
+                    self.compacting = false;
+                    self.compact_reported = true;
+                    let reason = non_empty(record.get("compact_error")).unwrap_or("unknown reason");
+                    self.add_error(format!("Compacting conversation failed: {reason}"));
+                }
+            }
+            "compact_boundary" => {
+                self.compacting = false;
+                self.compact_reported = true;
+                let meta = record.get("compact_metadata").unwrap_or(&Value::Null);
+                let trigger = if meta.get("trigger").and_then(Value::as_str) == Some("auto") { "auto" } else { "manual" };
+                let pre = json_token_count(meta.get("pre_tokens"));
+                let post = json_token_count(meta.get("post_tokens"));
+                if post > 0 { self.apply_compacted_tokens(post); }
+                let notice = if pre > 0 && post > 0 {
+                    format!("Context compacted ({trigger}): {} → {} tokens.", compact_tokens(pre), compact_tokens(post))
+                } else if post > 0 {
+                    format!("Context compacted ({trigger}): {} tokens.", compact_tokens(post))
+                } else {
+                    format!("Context compacted ({trigger}).")
+                };
+                self.add_system(notice);
+            }
             "session_state_changed" => match record.get("state").and_then(Value::as_str).unwrap_or("") {
                 "running" | "requires_action" => self.busy = true,
-                "idle" => self.busy = false,
+                "idle" => if !self.compacting { self.busy = false; },
                 _ => {}
             },
             _ => {}
@@ -245,13 +294,21 @@ impl ChatSessionState {
         let command = record.get("command").and_then(Value::as_str).unwrap_or("");
         let success = record.get("success").and_then(Value::as_bool) != Some(false);
         let data = record.get("data").unwrap_or(record);
+        let is_steer = command == "prompt"
+            && record
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.pi_steer_request_ids.remove(id));
         if !success {
             let error = record.get("error").and_then(Value::as_str).unwrap_or("command failed");
             if command == "prompt" {
                 let fact = self.note_pi_prompt_failure(error);
-                self.refuse_pending_send(error);
-                self.note_busy(false);
-                if fact.never_reached_agent && self.messages.last().is_some_and(|m| m.role == Role::User) { self.messages.pop(); }
+                if !is_steer {
+                    self.echoed_users.pop_back();
+                    self.refuse_pending_send(error);
+                    self.note_busy(false);
+                    if fact.never_reached_agent && self.messages.last().is_some_and(|m| m.role == Role::User) { self.messages.pop(); }
+                }
                 if fact.notice.is_empty() { self.add_system(format!("Request failed: {error}")); }
                 return Vec::new();
             }
@@ -259,6 +316,14 @@ impl ChatSessionState {
                 "get_commands" | "get_available_thinking_levels" | "get_session_stats" | "get_state" | "clear_queue" => {}
                 "set_model" => self.add_system(format!("Switching model failed: {error}")),
                 "set_thinking_level" => self.add_system(format!("Switching thinking effort failed: {error}")),
+                "compact" => {
+                    self.compacting = false;
+                    self.pi_manual_compacting = false;
+                    self.note_busy(false);
+                    if !std::mem::take(&mut self.compact_reported) {
+                        self.add_error(format!("Compacting conversation failed: {error}"));
+                    }
+                }
                 _ => {
                     if command == "switch_session" { self.pending_pi_resume = None; }
                     self.add_system(format!("Request failed: {error}"));
@@ -269,8 +334,15 @@ impl ChatSessionState {
         match command {
             "prompt" => {
                 let disp = data.get("disposition").or_else(|| record.get("disposition")).and_then(Value::as_str).unwrap_or("started");
-                if let Some(kind) = pi_disposition_evidence(disp) { self.settle_pending_send(kind, ""); }
-                if disp == "handled" { self.note_busy(false); }
+                if !is_steer {
+                    if let Some(kind) = pi_disposition_evidence(disp) { self.settle_pending_send(kind, ""); }
+                    if disp == "queued" {
+                        if let Some(last) = self.echoed_users.back_mut() { last.queued = true; }
+                    } else if disp == "handled" {
+                        self.echoed_users.pop_back();
+                        self.note_busy(false);
+                    }
+                }
                 Vec::new()
             }
             "get_session_stats" => {
@@ -390,6 +462,29 @@ impl ChatSessionState {
                     self.pi_refresh_state_and_stats()
                 }
             }
+            "compact" => {
+                self.compacting = false;
+                self.pi_manual_compacting = false;
+                self.note_busy(false);
+                if !std::mem::take(&mut self.compact_reported) {
+                    let before = json_token_count(data.get("tokensBefore"));
+                    let after = json_token_count(data.get("estimatedTokensAfter"));
+                    if after > 0 { self.apply_compacted_tokens(after); }
+                    let summary = non_empty(data.get("summary")).unwrap_or("");
+                    let range = if before > 0 && after > 0 {
+                        format!(" ({} → {} tokens)", compact_tokens(before), compact_tokens(after))
+                    } else { String::new() };
+                    if summary.is_empty() {
+                        self.add_system(format!("Context compacted{range}."));
+                    } else {
+                        self.add_system(format!("Context compacted{range}: {}", truncate(summary, 240)));
+                    }
+                }
+                let stats_id = self.next_pi_id();
+                let mut effects = vec![Effect::SendLine(pi_get_session_stats_line(&stats_id))];
+                effects.extend(self.drain_after_turn());
+                effects
+            }
             _ => Vec::new(),
         }
     }
@@ -404,18 +499,26 @@ impl ChatSessionState {
             let trailing_system: Vec<_> = self.messages.drain(..).filter(|m| m.role == Role::System).collect();
             self.messages = rows;
             self.messages.extend(trailing_system);
+            self.clear_user_echo_tracking();
         }
         self.codex_turns = turns.iter().filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string)).collect();
     }
 
     pub fn apply_codex_response(&mut self, record: &Value) -> Vec<Effect> {
-        let request = record.get("id").and_then(Value::as_u64).and_then(|id| {
+        let req_id = record.get("id").and_then(Value::as_u64);
+        let request = req_id.and_then(|id| {
             self.codex_requests.iter().position(|(rid, _)| *rid == id).map(|pos| self.codex_requests.remove(pos).1)
         });
         if let Some(error) = record.get("error") {
             let msg = error.get("message").and_then(Value::as_str).unwrap_or("Codex request failed");
             match request.as_deref() {
-                Some("turn/start") => { self.note_busy(false); self.refuse_pending_send(msg); self.add_error(msg); }
+                Some("turn/start") => { self.echoed_users.pop_back(); self.note_busy(false); self.refuse_pending_send(msg); self.add_error(msg); }
+                Some("turn/steer") => {
+                    if let Some(id) = req_id {
+                        self.pending_codex_steers.retain(|s| s.req_id != id);
+                    }
+                    self.add_system(format!("Codex: {msg}"));
+                }
                 Some("thread/revert") => {
                     let is_missing = error.get("code").and_then(Value::as_i64) == Some(-32601)
                         || msg.contains("method not found") || msg.contains("unknown method") || msg.contains("-32601");
@@ -442,6 +545,12 @@ impl ChatSessionState {
                     return vec![self.send_codex_request("thread/start", params)];
                 }
                 Some("thread/start") => { self.pending_codex_turn = None; self.note_busy(false); self.refuse_pending_send(msg); self.add_error(msg); }
+                Some("thread/compact/start") => {
+                    self.compacting = false;
+                    self.compact_reported = true;
+                    self.note_busy(false);
+                    self.add_error(format!("Compacting conversation failed: {msg}"));
+                }
                 _ => self.add_system(format!("Codex: {msg}")),
             }
             return Vec::new();
@@ -533,6 +642,14 @@ impl ChatSessionState {
                 }
                 self.apply_codex_turns(&result);
                 self.flush_pending_codex_turn()
+            }
+            Some("turn/steer") => {
+                if let Some(id) = req_id {
+                    if let Some(steer) = self.pending_codex_steers.iter_mut().find(|s| s.req_id == id) {
+                        steer.accepted = true;
+                    }
+                }
+                Vec::new()
             }
             _ => Vec::new(),
         }

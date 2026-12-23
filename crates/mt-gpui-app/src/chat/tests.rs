@@ -687,6 +687,7 @@ fn toolbar_keeps_session_actions_plus_history() {
         [
             ToolbarButton::Find,
             ToolbarButton::History,
+            ToolbarButton::Review,
             ToolbarButton::SideChat,
             ToolbarButton::Capabilities,
             ToolbarButton::Continue,
@@ -711,6 +712,11 @@ fn toolbar_keeps_session_actions_plus_history() {
     assert_eq!(ToolbarButton::History.icon(), IconName::Clock);
     assert_eq!(ToolbarButton::History.tooltip(), "Resume a past session");
     assert_eq!(ToolbarButton::History.panel(), None);
+    // The review button opens the shared git review surface for the active project chat.
+    assert_eq!(ToolbarButton::Review.id(), "chat-review");
+    assert_eq!(ToolbarButton::Review.icon(), IconName::GitPullRequest);
+    assert_eq!(ToolbarButton::Review.tooltip(), "Review git changes");
+    assert_eq!(ToolbarButton::Review.panel(), None);
     // Side chat remains the only toolbar button bound to a side panel.
     assert_eq!(ToolbarButton::SideChat.id(), "chat-panel-Side");
     assert_eq!(ToolbarButton::SideChat.icon(), IconName::PanelRight);

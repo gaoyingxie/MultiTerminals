@@ -608,17 +608,55 @@ impl ChatWorkspace {
         }
     }
 
+    fn collect_ordered_send_lines(
+        iter: &mut std::iter::Peekable<std::vec::IntoIter<Effect>>,
+        lines: &mut Vec<String>,
+    ) {
+        while let Some(next) = iter.peek() {
+            let line = match next {
+                Effect::SendLine(_) => match iter.next() {
+                    Some(Effect::SendLine(line)) => line,
+                    _ => break,
+                },
+                Effect::SendPrompt { agent, .. } if *agent != AgentKind::Codex => match iter.next() {
+                    Some(Effect::SendPrompt { agent, text }) => build_send_payload_with_images(agent, &text, &[]),
+                    _ => break,
+                },
+                Effect::SendPromptImages { agent, .. } if *agent != AgentKind::Codex => match iter.next() {
+                    Some(Effect::SendPromptImages { agent, text, images }) => {
+                        build_send_payload_with_images(agent, &text, &images)
+                    }
+                    _ => break,
+                },
+                _ => break,
+            };
+            lines.push(line);
+        }
+    }
+
     pub(super) fn execute_effects(&mut self, tab_id: &str, effects: Vec<Effect>, _cx: &mut Context<Self>) {
         let mut iter = effects.into_iter().peekable();
         while let Some(effect) = iter.next() {
             match effect {
-                Effect::SendPrompt { agent, text } => self.spawn_send_prompt_images(tab_id, agent, text, Vec::new()),
-                Effect::SendPromptImages { agent, text, images } => self.spawn_send_prompt_images(tab_id, agent, text, images),
+                Effect::SendPrompt { agent: AgentKind::Codex, text } => {
+                    self.spawn_send_prompt_images(tab_id, AgentKind::Codex, text, Vec::new());
+                }
+                Effect::SendPromptImages { agent: AgentKind::Codex, text, images } => {
+                    self.spawn_send_prompt_images(tab_id, AgentKind::Codex, text, images);
+                }
+                Effect::SendPrompt { agent, text } => {
+                    let mut lines = vec![build_send_payload_with_images(agent, &text, &[])];
+                    Self::collect_ordered_send_lines(&mut iter, &mut lines);
+                    self.spawn_send_lines(tab_id, lines);
+                }
+                Effect::SendPromptImages { agent, text, images } => {
+                    let mut lines = vec![build_send_payload_with_images(agent, &text, &images)];
+                    Self::collect_ordered_send_lines(&mut iter, &mut lines);
+                    self.spawn_send_lines(tab_id, lines);
+                }
                 Effect::SendLine(line) => {
                     let mut lines = vec![line];
-                    while matches!(iter.peek(), Some(Effect::SendLine(_))) {
-                        if let Some(Effect::SendLine(next)) = iter.next() { lines.push(next); }
-                    }
+                    Self::collect_ordered_send_lines(&mut iter, &mut lines);
                     self.spawn_send_lines(tab_id, lines);
                 }
                 Effect::Abort { line: Some(line) } => self.spawn_send_line(tab_id, line),
@@ -772,10 +810,18 @@ impl ChatWorkspace {
                             slot.state.codex_thread_id = Some(thread.clone());
                             slot.state.conversation_id = Some(thread);
                         }
-                        let (pending, pending_images) = (slot.pending_prompt.take(), std::mem::take(&mut slot.pending_images));
+                        let (pending, pending_images, pending_compact) = (
+                            slot.pending_prompt.take(),
+                            std::mem::take(&mut slot.pending_images),
+                            slot.pending_compact.take(),
+                        );
                         let mut effects = slot.state.startup_handshake_requests(&info);
                         if let Some(e) = slot.state.take_boot_fork_command() { effects.push(e); }
-                        if let Some(text) = pending { effects.extend(slot.state.begin_prompt_with_images(&text, &pending_images)); }
+                        if let Some(instructions) = pending_compact {
+                            effects.extend(slot.state.begin_compact_after_open(instructions.as_deref()));
+                        } else if let Some(text) = pending {
+                            effects.extend(slot.state.begin_prompt_with_images(&text, &pending_images));
+                        }
                         if slot.state.agent == AgentKind::Pi {
                             self.probe_startup_resources(index);
                             self.probe_startup_updates(index);
@@ -786,6 +832,8 @@ impl ChatWorkspace {
                     Err(error) => {
                         self.sessions[index].pending_prompt = None;
                         self.sessions[index].pending_images.clear();
+                        self.sessions[index].pending_compact = None;
+                        self.sessions[index].state.compacting = false;
                         self.sessions[index].state.on_open_error(&error);
                         self.enrich_pi_signin_if_needed(index);
                         self.sync_session(index, cx);

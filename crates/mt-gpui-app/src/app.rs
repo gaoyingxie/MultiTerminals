@@ -71,6 +71,7 @@ use crate::persist::{startup_workspace_path, SettingsPersistence};
 use crate::platform::GpuiPlatform;
 use crate::plugins::{build_plugin_backends, headless_requested, plugin_mode, PluginMode};
 use crate::project_layouts;
+use crate::review::{ReviewOutcome, ReviewView, ReviewViewEvent};
 use crate::settings::{
     AppTheme, SettingsState,
 };
@@ -86,6 +87,7 @@ use crate::workspace::{
 
 mod actions;
 mod assets;
+mod browser_pick;
 mod dialogs;
 mod events;
 mod plugin_surface;
@@ -342,6 +344,8 @@ pub enum AppMessage {
     OrchUpdate(OrchestrationHostUpdate),
     /// A background orchestration operation finished with its typed result.
     OrchOutcome(Box<OrchOutcome>),
+    /// Background code review snapshot or single-file diff finished.
+    ReviewOutcome(Box<ReviewOutcome>),
     /// Daemon-published titles fetched off the UI thread.
     PtyTitles(Vec<(String, String, Option<mt_gpui_terminal::agent_state::ProgramStatus>)>),
     /// Cached file-capable editors for terminal link panels (fetched off UI thread).
@@ -361,6 +365,9 @@ pub enum AppMessage {
         command: String,
         conversation_id: Option<String>,
     },
+    /// A browser Design Mode element pick (PNG screenshot + Markdown context)
+    /// ready to inject into the active Chat composer.
+    BrowserElementPick(Box<mt_gpui_browser::BrowserElementPick>),
 }
 
 /// Results of background orchestration operations applied to the UI store.
@@ -375,10 +382,6 @@ pub enum OrchOutcome {
     Resume {
         worker_id: String,
         result: Result<mt_core::orchestration::WorkerRecord, String>,
-    },
-    Diff {
-        worker_id: String,
-        result: Result<mt_core::orchestration::WorktreeDiffSnapshot, String>,
     },
     Merge {
         worker_id: String,
@@ -406,6 +409,13 @@ struct BotChatRequest {
     session_id: String,
     initial_prompt: Option<String>,
 }
+/// Active project-level Review overlay opened from the Chat toolbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceReviewOverlay {
+    session_id: String,
+    cwd: String,
+    title: String,
+}
 /// One installed agent CLI, shaped for the sidebar quick-start buttons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEntry {
@@ -416,6 +426,55 @@ pub struct AgentEntry {
 /// Pure window-title helper (the actual platform call is `Window::set_window_title`).
 pub fn main_window_title(project: Option<&str>, tab: Option<&str>) -> String {
     window_title(project, tab)
+}
+
+/// Register the in-process WebView2 CDP HTTP extension (`/v1/browser/*`) once on
+/// live launches, pumping incoming requests via `flume` onto the GPUI STA thread.
+/// Never called in `--smoke` or `MT_HEADLESS=1` mode, and never opens a window
+/// or creates `browser-profile/` until an agent explicitly opens/navigates.
+fn install_browser_cdp_bridge(
+    data_dir: &std::path::Path,
+    theme: mt_gpui_browser::BrowserTheme,
+    app_sender: flume::Sender<AppMessage>,
+    cx: &mut Context<AppView>,
+) {
+    static BROWSER_BRIDGE_INIT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    mt_gpui_browser::sync_theme(theme, cx);
+    mt_gpui_browser::set_element_pick_handler(
+        Arc::new(move |pick| {
+            let _ = app_sender.send(AppMessage::BrowserElementPick(Box::new(pick)));
+        }),
+        cx,
+    );
+    if BROWSER_BRIDGE_INIT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
+    let (browser_tx, browser_rx) = flume::unbounded::<mt_gpui_browser::GpuiBrowserTask>();
+    cx.spawn(async move |_this, cx| {
+        while let Ok(task) = browser_rx.recv_async().await {
+            cx.update(|cx| mt_gpui_browser::execute_sta_task(task, cx));
+        }
+    })
+    .detach();
+
+    let screenshots_dir = data_dir.join("browser-screenshots");
+    let transport = Arc::new(mt_gpui_browser::GpuiCdpTransport::new(Arc::new(
+        move |task| {
+            browser_tx
+                .send(task)
+                .map_err(|_| "Browser STA command pump is unavailable.".to_string())
+        },
+    )));
+    let service = Arc::new(mt_gpui_browser::BrowserCdpService::new(
+        transport,
+        mt_gpui_browser::BrowserCdpPolicy::default(),
+        screenshots_dir,
+    ));
+    mt_core::host_spi::register_http_extension(Arc::new(
+        mt_gpui_browser::BrowserHttpExtension::new(service),
+    ));
 }
 
 
@@ -475,6 +534,11 @@ fn run_on_current_thread(smoke: bool) {
             };
             let startup_theme = AppTheme::from_theme(workspace.state.settings.theme);
             apply_theme(cx, startup_theme.graphite());
+            cx.on_app_quit(|cx| {
+                mt_gpui_browser::close(cx);
+                async {}
+            })
+            .detach();
 
             let platform = Arc::new(GpuiPlatform::new());
             let bridge = match TokioBridge::<AppMessage>::new() {
@@ -836,6 +900,7 @@ pub struct AppView {
     slider_rects: Rc<RefCell<HashMap<String, UiRect>>>,
     pending_quote: Option<String>,
     pending_chat_drop: Vec<String>,
+    pending_browser_pick: Option<mt_gpui_browser::BrowserElementPick>,
     pending_orch_prompts: Vec<(String, String)>,
     alert_dialog: Option<AlertDialog>,
     continuation: Option<ContinuationModal>,
@@ -851,6 +916,10 @@ pub struct AppView {
     pending_exit_request: bool,
     orch: Entity<OrchestrationUi>,
     _orch_subscription: Subscription,
+    review: Entity<ReviewView>,
+    _review_subscription: Subscription,
+    review_request_gen: u64,
+    workspace_review: Option<WorkspaceReviewOverlay>,
     chat_drain_scheduled: bool,
     worker_chat_mounted: bool,
     /// Chat session ids currently hydrated into `self.chat` (lazy restore keeps
@@ -956,6 +1025,14 @@ impl AppView {
         }
         let plugin_data_dir = mt_core::paths::user_data_dir();
         let plugin_backends = build_plugin_backends(mode, &plugin_data_dir, &workspace.state.settings.plugins);
+        if mode == PluginMode::Live {
+            install_browser_cdp_bridge(
+                &plugin_data_dir,
+                settings.theme.browser_theme(),
+                bridge.sender(),
+                cx,
+            );
+        }
         let status = match &workspace.problem {
             Some(problem) => format!("workspace.json unreadable ({problem}); showing defaults"),
             None => {
@@ -980,6 +1057,20 @@ impl AppView {
             &orch,
             |this, _ui, event: &OrchestrationUiEvent, cx| {
                 this.handle_orch_event(event, cx);
+            },
+        );
+        let review = cx.new(|cx| {
+            ReviewView::new(
+                graphite,
+                mt_core::review::ReviewTarget::Worker { worker_id: String::new() },
+                window,
+                cx,
+            )
+        });
+        let _review_subscription = cx.subscribe(
+            &review,
+            |this, _view, event: &ReviewViewEvent, cx| {
+                this.handle_review_event(event, cx);
             },
         );
 
@@ -1209,6 +1300,7 @@ impl AppView {
             slider_rects: Rc::new(RefCell::new(HashMap::new())),
             pending_quote: None,
             pending_chat_drop: Vec::new(),
+            pending_browser_pick: None,
             pending_orch_prompts: Vec::new(),
             alert_dialog: None,
             continuation: None,
@@ -1223,6 +1315,10 @@ impl AppView {
             pending_exit_request: false,
             orch,
             _orch_subscription,
+            review,
+            _review_subscription,
+            review_request_gen: 0,
+            workspace_review: None,
             chat_drain_scheduled: false,
             worker_chat_mounted: false,
             hydrated_chat_ids: HashSet::new(),

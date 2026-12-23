@@ -38,6 +38,7 @@ pub mod pi_updates;
 pub mod pipe_client;
 pub mod platform;
 pub mod pty_client;
+pub mod review;
 pub mod runtime;
 pub mod state;
 pub mod shell;

@@ -621,6 +621,25 @@ impl ChatView {
         self.set_composer_text(&next, window, cx);
     }
 
+    pub fn append_composer_block(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.composer_input.read(cx).value().to_string();
+        let next = if existing.trim().is_empty() {
+            block.to_string()
+        } else if existing.ends_with("\n\n") {
+            format!("{existing}{block}")
+        } else if existing.ends_with('\n') {
+            format!("{existing}\n{block}")
+        } else {
+            format!("{existing}\n\n{block}")
+        };
+        self.set_composer_text(&next, window, cx);
+    }
+
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
     pub fn quote_selection(&mut self, text: &str, label: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection(cx);
         if self.state.quote_selection(text, label).is_some() {

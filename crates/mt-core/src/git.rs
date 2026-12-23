@@ -7,6 +7,7 @@
 //! ways to be subtly wrong, and git is already installed on every machine that can
 //! answer this question at all.
 
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// PATH, so spawning `git` by name can fail on a machine where git is plainly
 /// installed. Resolve it explicitly, with an escape hatch via `MT_GIT` for unusual
 /// installs.
-fn git_bin() -> String {
+pub fn git_bin() -> String {
     if let Ok(explicit) = std::env::var("MT_GIT") {
         if !explicit.trim().is_empty() {
             return explicit;
@@ -66,6 +67,163 @@ fn git_bin() -> String {
         // nothing else resolved; the spawn surfaces a not-found if it truly is
         // missing.
         .unwrap_or_else(|| "git".to_string())
+}
+
+/// Output returned by [`run_git_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommandOutput {
+    pub status_code: Option<i32>,
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+impl GitCommandOutput {
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    pub fn error_detail(&self, action: &str) -> String {
+        let stderr = self.stderr_lossy();
+        if !stderr.trim().is_empty() {
+            return stderr.trim().to_string();
+        }
+        let stdout = self.stdout_lossy();
+        if !stdout.trim().is_empty() {
+            return stdout.trim().to_string();
+        }
+        format!("git {action} failed with status {:?}", self.status_code)
+    }
+}
+
+const MAX_BOUNDED_STDERR_BYTES: usize = 256 * 1024;
+const PIPE_READ_CHUNK_BYTES: usize = 8 * 1024;
+
+fn spawn_bounded_reader<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+    name: &'static str,
+) -> Result<std::sync::mpsc::Receiver<(Vec<u8>, bool)>, std::io::Error> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        let (mut collected, mut truncated) = (Vec::new(), false);
+        let mut chunk = [0u8; PIPE_READ_CHUNK_BYTES];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if collected.len() < max_bytes {
+                        let keep = (max_bytes - collected.len()).min(n);
+                        collected.extend_from_slice(&chunk[..keep]);
+                        if keep < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send((collected, truncated));
+    })?;
+    Ok(rx)
+}
+
+fn kill_and_wait(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `git -c core.quotepath=false <args...>` in `cwd` with bounded stdout/stderr
+/// draining and a hard wall-clock timeout.
+pub fn run_git_bounded(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<GitCommandOutput, String> {
+    let mut command = Command::new(git_bin());
+    command
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args)
+        .current_dir(cwd);
+    run_command_bounded(command, args.first().copied().unwrap_or("command"), timeout, max_bytes)
+}
+
+fn run_command_bounded(
+    mut command: Command,
+    action: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<GitCommandOutput, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = command.spawn().map_err(|err| format!("failed to run git {action}: {err}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_wait(&mut child);
+        return Err(format!("failed to capture stdout for git {action}"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        kill_and_wait(&mut child);
+        return Err(format!("failed to capture stderr for git {action}"));
+    };
+
+    let stderr_limit = max_bytes.clamp(64 * 1024, MAX_BOUNDED_STDERR_BYTES);
+    let stdout_rx = spawn_bounded_reader(stdout, max_bytes, "git-bounded-out").map_err(|err| {
+        kill_and_wait(&mut child);
+        format!("failed to spawn stdout reader for git {action}: {err}")
+    })?;
+    let stderr_rx = spawn_bounded_reader(stderr, stderr_limit, "git-bounded-err").map_err(|err| {
+        kill_and_wait(&mut child);
+        format!("failed to spawn stderr reader for git {action}: {err}")
+    })?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_and_wait(&mut child);
+                return Err(format!("git {action} timed out after {}ms", timeout.as_millis()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => {
+                kill_and_wait(&mut child);
+                return Err(format!("failed waiting for git {action}: {err}"));
+            }
+        }
+    };
+
+    let grace = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+    let (stdout, stdout_truncated) = stdout_rx
+        .recv_timeout(grace)
+        .map_err(|_| format!("git {action} stdout drain timed out"))?;
+    let (stderr, stderr_truncated) = stderr_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_else(|_| (Vec::new(), false));
+
+    Ok(GitCommandOutput {
+        status_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }
 
 /// Why a git invocation did not produce output.
@@ -487,5 +645,45 @@ mod tests {
         ]);
         let failure = run_command(command, 100).expect_err("the command must time out");
         assert!(failure.timed_out);
+    }
+
+    #[test]
+    fn bounded_command_drains_large_output_and_enforces_byte_cap() {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Write(('z' * 262144))",
+        ]);
+        let out = super::run_command_bounded(
+            command,
+            "large-output",
+            std::time::Duration::from_secs(10),
+            1024,
+        )
+        .expect("bounded drain should succeed without pipe deadlock");
+        assert!(out.success);
+        assert!(out.stdout_truncated);
+        assert_eq!(out.stdout.len(), 1024);
+    }
+
+    #[test]
+    fn bounded_command_kills_process_on_timeout() {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep -Seconds 30",
+        ]);
+        let err = super::run_command_bounded(
+            command,
+            "hang",
+            std::time::Duration::from_millis(120),
+            4096,
+        )
+        .expect_err("hung command must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
     }
 }

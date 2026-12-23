@@ -142,6 +142,8 @@ impl AppView {
         self.for_each_terminal(cx, |v, cx| v.set_theme(graphite, cx));
         self.chat.update(cx, |c, cx| c.set_theme(graphite, cx));
         self.plugins.set_theme(graphite, cx);
+        self.review.update(cx, |v, cx| v.set_theme(graphite, cx));
+        mt_gpui_browser::sync_theme(self.settings.theme.browser_theme(), cx);
     }
 
     fn apply_font_size(&mut self, cx: &mut Context<Self>) {
@@ -173,6 +175,17 @@ impl AppView {
 
     pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.update_settings(cx, |s| s.toggle_sidebar());
+    }
+
+    pub(super) fn open_browser(&mut self, initial_url: Option<String>, cx: &mut Context<Self>) {
+        let sender = self.bridge.sender();
+        mt_gpui_browser::set_element_pick_handler(
+            Arc::new(move |pick| {
+                let _ = sender.send(AppMessage::BrowserElementPick(Box::new(pick)));
+            }),
+            cx,
+        );
+        mt_gpui_browser::open_or_focus(initial_url, self.settings.theme.browser_theme(), cx);
     }
 
     pub(super) fn adjust_font_size(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -207,6 +220,7 @@ impl AppView {
     pub(super) fn clear_orch_overlay(&mut self, cx: &mut Context<Self>) { self.orch.update(cx, |ui, _| ui.clear_overlay()); }
     pub(super) fn select_project(&mut self, project_id: String, cx: &mut Context<Self>) {
         self.clear_orch_overlay(cx);
+        self.workspace_review = None;
         let (target_tab, chat_target) = self.project_default_tab(&project_id);
         if self.active_tab != target_tab {
             self.select_tab(target_tab, cx);
@@ -245,6 +259,7 @@ impl AppView {
 
     pub(super) fn select_tab(&mut self, tab: MainTab, cx: &mut Context<Self>) {
         self.clear_orch_overlay(cx);
+        self.workspace_review = None;
         let changed = self.active_tab != tab;
         if changed {
             self.chat.update(cx, |c, cx| {
@@ -396,6 +411,7 @@ impl AppView {
 
     fn close_current_tab(&mut self, cx: &mut Context<Self>) {
         self.clear_orch_overlay(cx);
+        self.workspace_review = None;
         if !self.dismiss_top_overlay() {
             match self.active_tab {
                 MainTab::Chat => {
@@ -466,9 +482,10 @@ impl AppView {
             ShellAction::PrevTab => self.cycle_terminal_session(-1, cx),
             ShellAction::SelectProject(ordinal) => self.select_project_ordinal(ordinal, cx),
             ShellAction::ToggleSidebar => self.toggle_sidebar(cx),
+            ShellAction::OpenBrowser => self.open_browser(None, cx),
             ShellAction::ToggleTheme => self.toggle_theme(cx),
             ShellAction::OpenSettings => {
-                self.settings_open = true; self.clear_orch_overlay(cx);
+                self.settings_open = true; self.clear_orch_overlay(cx); self.workspace_review = None;
                 self.status = "Settings opened".to_string();
                 cx.notify();
             }
@@ -834,11 +851,6 @@ impl AppView {
             }
             return;
         }
-        if is_esc && self.orch.update(cx, |ui, _| ui.request_cancel()).is_some() {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         if let Some(mut state) = self.context_menu.take() {
             cx.stop_propagation();
             let key = menu_ui::key_from_name(&event.keystroke.key);
@@ -868,7 +880,7 @@ impl AppView {
                 }
                 MenuOutcome::Pick { id, .. } if id == "settings.panel" => {
                     self.menu_open = false;
-                    self.settings_open = true; self.clear_orch_overlay(cx);
+                    self.settings_open = true; self.clear_orch_overlay(cx); self.workspace_review = None;
                 }
                 MenuOutcome::Pick { id, action } => {
                     self.apply_menu_effect(actions::menu_effect_for(&id, action), window, cx);
@@ -890,11 +902,54 @@ impl AppView {
                 self.dismiss_update(cx);
                 return;
             }
+            if self.workspace_review.is_some() {
+                if self.review.update(cx, |view, cx| view.dismiss_inline_panel(cx)) {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                self.close_workspace_review(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.dismiss_active_plugin_overlay(cx) {
                 cx.stop_propagation();
                 cx.notify();
                 return;
             }
+            let in_review = self.orch.read(cx).active_worker_id().is_some()
+                && self.orch.read(cx).worker_overlay_mode()
+                    == crate::orchestration_ui::WorkerOverlayMode::Review;
+            if in_review && self.review.update(cx, |view, cx| view.dismiss_inline_panel(cx)) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.orch.read(cx).overlay_open() {
+                self.orch.update(cx, |ui, cx| {
+                    if let Some(action) = ui.request_cancel() {
+                        ui.emit_actions(vec![action], cx);
+                    }
+                });
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let review_visible = self.workspace_review.is_some()
+            || (self.orch.read(cx).active_worker_id().is_some()
+                && self.orch.read(cx).worker_overlay_mode()
+                    == crate::orchestration_ui::WorkerOverlayMode::Review);
+        if !is_esc
+            && review_visible
+            && !self.settings_open
+            && !self.update_dialog_open
+            && self
+                .review
+                .update(cx, |view, cx| view.handle_navigation_key(event, window, cx))
+        {
+            cx.stop_propagation();
+            return;
         }
         let action = actions::action_for_keystroke(&event.keystroke);
         let overlays_open = self.settings_open
@@ -905,7 +960,8 @@ impl AppView {
             || self.confirm_dialog.is_some()
             || self.close_prompt.is_some()
             || self.alert_dialog.is_some()
-            || self.context_menu.is_some();
+            || self.context_menu.is_some()
+            || self.workspace_review.is_some();
         let terminal_active = self.active_tab == MainTab::Terminal && !overlays_open;
         if let KeyIntercept::Dispatch(action) = actions::intercept_decision(action, overlays_open, terminal_active) {
             cx.stop_propagation();

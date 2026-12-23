@@ -1,0 +1,29 @@
+[package]
+name = "mt-gpui-browser"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "MultiTerminals' standalone single-instance local WebView2 browser window"
+
+[lib]
+name = "mt_gpui_browser"
+path = "src/lib.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-kit = "1.0.0"
+gpui-component = "1.0.0"
+gpui-webview = "1.0.0"
+wry = "0.57.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+open = "5"
+mt-host = { path = "../mt-host" }
+mt-gpui-theme = { path = "../mt-gpui-theme" }
+mt-gpui-ui = { path = "../mt-gpui-ui" }
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62"

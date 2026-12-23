@@ -5,7 +5,7 @@
 //! plain cargo test run without a window or GPU. The GPUI controller in
 //! [`super::controller`] executes the [`Effect`]s this module produces.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use mt_gpui_chat::model::approval::TuiPermissionPrompt;
 use mt_gpui_chat::model::capabilities::ChatCapabilities;
@@ -38,7 +38,7 @@ mod engine_tests;
 
 pub use approval::{abort_line, MCP_STATUS_REQUEST_ID};
 pub use commands::{
-    fork_target_spec, load_conversation_history_messages, parse_own_command, resolve_fork_point,
+    compact_start_notice, fork_target_spec, load_conversation_history_messages, parse_own_command, resolve_fork_point,
     strip_for_edit, DeliveryStatus, LoadedHistory, OwnCommand,
 };
 pub use helpers::extract_text;
@@ -139,6 +139,23 @@ pub struct PendingCodexTurn {
     pub text: String,
     pub images: Vec<ChatImage>,
     pub send_id: String,
+}
+/// An optimistically echoed user prompt awaiting wire confirmation so normal sends
+/// are not duplicated while mid-turn steers render at the exact wire boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EchoedUser {
+    pub text: String,
+    pub images: Vec<ChatImage>,
+    pub queued: bool,
+}
+
+/// An in-flight Codex `turn/steer` request awaiting its wire `userMessage` item or RPC ack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingCodexSteer {
+    pub req_id: u64,
+    pub text: String,
+    pub images: Vec<ChatImage>,
+    pub accepted: bool,
 }
 /// One live chat session's pure state.
 #[derive(Debug, Clone)]
@@ -333,6 +350,24 @@ pub struct ChatSessionState {
     pub needs_pi_stats_refresh: bool,
     /// True once Pi answered `get_state` (readiness guard).
     pub pi_ready: bool,
+    /// True while a manual or automatic context compaction is running.
+    pub compacting: bool,
+    /// True once the current compaction's outcome (summary or error) has been reported.
+    pub(super) compact_reported: bool,
+    /// True when an in-flight Pi compaction was triggered manually via `/compact`.
+    pub(super) pi_manual_compacting: bool,
+    /// True when `/compact` was requested on Codex before `codex_thread_id` arrived.
+    pub(super) pending_codex_compact: bool,
+    /// True when Codex emitted `thread/tokenUsage/updated` during the active compaction.
+    pub(super) codex_compaction_usage_updated: bool,
+    /// Optimistically echoed Pi/Codex prompts awaiting wire user-message confirmation.
+    pub(super) echoed_users: VecDeque<EchoedUser>,
+    /// In-flight Pi `prompt` request ids sent with `streamingBehavior: "steer"`.
+    pub(super) pi_steer_request_ids: HashSet<String>,
+    /// Codex `userMessage` item ids already processed across `item/started` / `item/completed`.
+    pub(super) seen_codex_user_items: HashSet<String>,
+    /// In-flight Codex `turn/steer` requests awaiting `userMessage` or next assistant boundary.
+    pub(super) pending_codex_steers: VecDeque<PendingCodexSteer>,
 }
 
 impl ChatSessionState {
@@ -457,6 +492,15 @@ impl ChatSessionState {
             pending_history_replay: false,
             needs_pi_stats_refresh: false,
             pi_ready: false,
+            compacting: false,
+            compact_reported: false,
+            pi_manual_compacting: false,
+            pending_codex_compact: false,
+            codex_compaction_usage_updated: false,
+            echoed_users: VecDeque::new(),
+            pi_steer_request_ids: HashSet::new(),
+            seen_codex_user_items: HashSet::new(),
+            pending_codex_steers: VecDeque::new(),
         };
         // The ledger's tab id is the session's own tab id; the field is set here
         // because `tab_id` was moved into the struct literal above.
@@ -478,7 +522,7 @@ impl ChatSessionState {
         if let Some(code) = self.exited {
             return code.map_or_else(|| "Exited".into(), |c| format!("Exited (code {c})"));
         }
-        if self.busy { return "Working…".into(); }
+        if self.busy { return if self.compacting { "Compacting…".into() } else { "Working…".into() }; }
         if !self.status.trim().is_empty() { return self.status.clone(); }
         "Idle".into()
     }
@@ -495,6 +539,8 @@ impl ChatSessionState {
         self.usage = None; self.pending_tps = None;
         self.messages.clear();
         self.task_dock = Default::default();
+        self.compacting = false; self.compact_reported = false; self.pi_manual_compacting = false; self.codex_compaction_usage_updated = false;
+        self.clear_user_echo_tracking();
     }
 
     fn add_message(&mut self, role: Role, text: impl Into<String>, status: MessageStatus) {
@@ -551,6 +597,44 @@ impl ChatSessionState {
     fn set_usage(&mut self, mut parsed: ChatUsage) {
         if parsed.tps.is_none() { parsed.tps = self.usage.as_ref().and_then(|u| u.tps).or(self.pending_tps); }
         self.usage = Some(parsed);
+    }
+    pub(super) fn apply_compacted_tokens(&mut self, post_tokens: u64) {
+        if post_tokens == 0 { return; }
+        let known = self.usage.as_ref().map(|u| u.window as u64).filter(|w| *w > 0);
+        let window = self.resolve_context_window(known) as f64;
+        let context = post_tokens as f64;
+        let percent = ((context / window.max(1.0)) * 100.0).round().min(100.0);
+        let prev = self.usage.as_ref();
+        self.set_usage(ChatUsage {
+            context,
+            window,
+            percent,
+            input: prev.map_or(context, |u| u.input),
+            output: prev.map_or(0.0, |u| u.output),
+            cache_read: prev.map_or(0.0, |u| u.cache_read),
+            cache_write: prev.map_or(0.0, |u| u.cache_write),
+            tps: prev.and_then(|u| u.tps),
+            cache_hit_rate: prev.and_then(|u| u.cache_hit_rate),
+            estimated: Some(false),
+        });
+    }
+
+    pub(super) fn mark_codex_compacted_usage(&mut self, payload: Option<&Value>) {
+        let updated = std::mem::take(&mut self.codex_compaction_usage_updated);
+        let post = payload.map_or(0, |p| {
+            ["postTokens", "post_tokens", "estimatedTokensAfter", "tokensAfter", "tokens_after"]
+                .into_iter()
+                .map(|k| responses::json_token_count(p.get(k)))
+                .find(|&n| n > 0)
+                .unwrap_or(0)
+        });
+        if post > 0 {
+            self.apply_compacted_tokens(post);
+        } else if !updated {
+            if let Some(u) = self.usage.as_mut() {
+                u.estimated = Some(true);
+            }
+        }
     }
 
     fn replace_background_tasks(&mut self, tasks: &Value) {
@@ -754,14 +838,32 @@ impl ChatSessionState {
         if let Some(run) = msg.subagent.as_mut() { finish_subagent(run, &output, is_error); }
     }
 
-    pub fn echo_user(&mut self, text: &str) { self.echo_user_with_images(text, &[]); }
-    pub fn echo_user_with_images(&mut self, text: &str, images: &[ChatImage]) {
+    pub(super) fn clear_user_echo_tracking(&mut self) {
+        self.echoed_users.clear();
+        self.pi_steer_request_ids.clear();
+        self.seen_codex_user_items.clear();
+        self.pending_codex_steers.clear();
+    }
+
+    pub(super) fn push_user_message(&mut self, text: &str, images: &[ChatImage]) {
         self.task_dock.note_user_prompt();
         self.hint_bar = None;
         self.messages.push(ChatMessage::new(Role::User, text).with_images(images.to_vec()).with_status(MessageStatus::Complete));
         if self.title_auto.is_none() {
             if !mt_gpui_chat::model::find::visible_row("user", text).text.trim().is_empty() { self.seed_title_from(text); }
             else if !images.is_empty() && self.title == "New chat" { self.title = "Image chat".into(); }
+        }
+    }
+
+    pub fn echo_user(&mut self, text: &str) { self.echo_user_with_images(text, &[]); }
+    pub fn echo_user_with_images(&mut self, text: &str, images: &[ChatImage]) {
+        self.push_user_message(text, images);
+        if matches!(self.agent, AgentKind::Pi | AgentKind::Codex) {
+            self.echoed_users.push_back(EchoedUser {
+                text: text.to_string(),
+                images: images.to_vec(),
+                queued: false,
+            });
         }
     }
 
@@ -775,6 +877,7 @@ impl ChatSessionState {
         let was_busy = self.busy;
         self.busy = busy;
         if !busy {
+            self.compacting = false;
             self.finish_streaming(MessageStatus::Complete);
             self.finish_reasoning(MessageStatus::Complete);
             self.settle_running();
@@ -830,6 +933,11 @@ impl ChatSessionState {
     }
 
     pub fn flush_pending_codex_turn(&mut self) -> Vec<Effect> {
+        if self.pending_codex_compact {
+            let Some(thread) = self.codex_thread_id.clone() else { return Vec::new(); };
+            self.pending_codex_compact = false;
+            return vec![self.send_codex_request("thread/compact/start", json!({"threadId": thread}))];
+        }
         let Some(p) = self.pending_codex_turn.take() else { return Vec::new(); };
         if self.codex_thread_id.is_none() { self.pending_codex_turn = Some(p); return Vec::new(); }
         self.build_send_effects(&p.text, &p.images, &p.send_id)

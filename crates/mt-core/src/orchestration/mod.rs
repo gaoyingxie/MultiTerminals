@@ -50,6 +50,8 @@ use self::types::{PersistedOrchState, Registry};
 
 const BRIDGE_SCRIPT_NAME: &str = "mt-orch.mjs";
 const BRIDGE_SCRIPT_SOURCE: &str = include_str!("../../../../extensions/mt-orch.mjs");
+const BROWSER_SCRIPT_NAME: &str = "mt-browser.mjs";
+const BROWSER_SCRIPT_SOURCE: &str = include_str!("../../../../extensions/mt-browser.mjs");
 const STALL_WATCHDOG_POLL_MS: u64 = 250;
 const STALL_WATCHDOG_CHECK_EVERY_MS: u64 = 5_000;
 
@@ -58,6 +60,7 @@ pub struct OrchestrationService {
     token: String,
     pub(super) addr: SocketAddr,
     bridge_script: Option<PathBuf>,
+    browser_script: Option<PathBuf>,
     worktrees_dir: PathBuf,
     store: JsonStore<PersistedOrchState>,
     registry: Mutex<Registry>,
@@ -90,6 +93,7 @@ impl OrchestrationService {
         let service = Arc::new(Self {
             token: random_hex(32), addr,
             bridge_script: crate::pi_ext::ensure_file(data_dir, BRIDGE_SCRIPT_NAME, BRIDGE_SCRIPT_SOURCE, "orch"),
+            browser_script: crate::pi_ext::ensure_file(data_dir, BROWSER_SCRIPT_NAME, BROWSER_SCRIPT_SOURCE, "browser"),
             worktrees_dir: data_dir.join("worktrees"), store, registry: Mutex::new(initial_registry),
             process_lifecycle_lock: Mutex::new(()), runtime, router: build_router(), idle_reap_delay,
             shutdown: Arc::clone(&shutdown), server_thread: Mutex::new(None), watchdog_thread: Mutex::new(None),
@@ -111,6 +115,7 @@ impl OrchestrationService {
     #[cfg(test)] pub fn bridge_script_path(&self) -> Option<&Path> { self.bridge_script.as_deref() }
     #[cfg(test)] pub(super) fn worktrees_dir(&self) -> &Path { &self.worktrees_dir }
     pub fn bridge_command(&self) -> Option<String> { Some(format!("node \"{}\"", self.bridge_script.as_deref()?.display())) }
+    pub fn browser_bridge_command(&self) -> Option<String> { Some(format!("node \"{}\"", self.browser_script.as_deref()?.display())) }
 
     pub fn env_for_launch(&self, ctx: &LaunchContext) -> Vec<(String, String)> {
         let mut envs = vec![
@@ -121,6 +126,8 @@ impl OrchestrationService {
         ];
         if let Some(p) = &self.bridge_script { envs.push(("MT_ORCH_SCRIPT".into(), p.display().to_string())); }
         if let Some(cmd) = self.bridge_command() { envs.push(("MT_ORCH_CMD".into(), cmd)); }
+        if let Some(p) = &self.browser_script { envs.push(("MT_BROWSER_SCRIPT".into(), p.display().to_string())); }
+        if let Some(cmd) = self.browser_bridge_command() { envs.push(("MT_BROWSER_CMD".into(), cmd)); }
         if let Some(wid) = &ctx.worker_id { envs.push(("MT_WORKER_ID".into(), wid.clone())); }
         envs
     }
@@ -243,7 +250,7 @@ impl OrchRuntime for LiveRuntime {
 // Global singleton wired by the shell and consumed by `chat_process`.
 static GLOBAL: OnceLock<Arc<OrchestrationService>> = OnceLock::new();
 
-fn require_global() -> Result<&'static Arc<OrchestrationService>, String> {
+pub(crate) fn require_global() -> Result<&'static Arc<OrchestrationService>, String> {
     GLOBAL.get().ok_or_else(|| "orchestration service is not initialized".to_string())
 }
 
@@ -301,6 +308,7 @@ pub fn reset_circuit_breaker_if_open(parent_session_id: &str) -> bool { GLOBAL.g
 pub fn worktree_diff(worker_id: &str) -> Result<WorktreeDiffSnapshot, String> { require_global()?.worktree_diff(worker_id) }
 pub fn worktree_merge(worker_id: &str) -> Result<WorktreeMergeResult, String> { require_global()?.worktree_merge(worker_id) }
 pub fn resume_worker(worker_id: &str, message: Option<&str>) -> Result<WorkerRecord, String> { require_global()?.resume_worker(worker_id, message) }
+pub fn send_to_worker(worker_id: &str, message: &str) -> Result<WorkerRecord, String> { require_global()?.send_to_worker(worker_id, message) }
 pub fn list_runs(parent_session_id: Option<&str>) -> Vec<OrchRun> { GLOBAL.get().map(|s| s.list_runs(parent_session_id)).unwrap_or_default() }
 pub fn list_tasks(parent_session_id: Option<&str>, run_id: Option<&str>, ready_only: bool) -> Vec<OrchTask> {
     GLOBAL.get().map(|s| s.list_tasks(parent_session_id, run_id, ready_only)).unwrap_or_default()
@@ -331,6 +339,21 @@ pub fn build_claude_system_prompt(role: OrchRole) -> String {
             "Before ending your turn always run done --summary TEXT [--status completed or failed] [--artifacts PATHS] (pass - with stdin for multi-line text)."
         ).to_string(),
     }
+}
+
+/// Single-line, cmd.exe-safe browser bridge appendix for non-bot Claude/Codex sessions.
+pub fn browser_system_prompt() -> Option<String> {
+    GLOBAL.get()?;
+    Some(build_browser_system_prompt())
+}
+
+pub fn build_browser_system_prompt() -> String {
+    concat!(
+        "MultiTerminals Local Browser: run node with env var MT_BROWSER_SCRIPT (or MT_BROWSER_CMD) to control the built-in WebView2 browser (default policy allows localhost, 127.0.0.1, and [::1] only). ",
+        "Commands: status, open [URL], navigate URL, snapshot, click SELECTOR, type SELECTOR TEXT, console, screenshot [--out PATH]. ",
+        "Write commands return structured effects with newly emitted consoleErrors and httpErrors (HTTP 4xx/5xx)."
+    )
+    .to_string()
 }
 
 pub(super) fn trim_opt(raw: Option<&str>) -> Option<String> {

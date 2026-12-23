@@ -113,6 +113,11 @@ pub(super) fn agent_guidance(agent: Agent, orch: Option<&crate::orchestration::L
     if let Some(prompt) = orch.and_then(|ctx| crate::orchestration::claude_system_prompt(ctx.role)) {
         prompts.push(prompt);
     }
+    if bot_id.is_none() && orch.is_some() {
+        if let Some(prompt) = crate::orchestration::browser_system_prompt() {
+            prompts.push(prompt);
+        }
+    }
     // The folder's own name is its scope: `ensure_session_dir` chose it, and the text must name the folder `MT_CHAT_VISUALS_DIR` points at.
     if let Some(prompt) = visuals_dir
         .and_then(Path::file_name)
@@ -239,11 +244,18 @@ pub(super) fn spawn_agent(
         for (key, value) in crate::host_spi::env_for_session(bot_id, &spec.tab_id) {
             command.env(key, value);
         }
+        command
+            .env_remove("MT_BROWSER_CMD")
+            .env_remove("MT_BROWSER_SCRIPT");
     }
     if agent == Agent::Pi {
         // The chat entry is one fixed set of parts, so a part this chat did not ask for is switched off by clearing the variable it gates on: a stale `MT_*` inherited from whatever shell launched this app must not turn on guidance that belongs to a parent's session.
         if orch.is_none() {
-            command.env_remove("MT_ORCH_ROLE").env_remove("MT_ORCH_CMD");
+            command
+                .env_remove("MT_ORCH_ROLE")
+                .env_remove("MT_ORCH_CMD")
+                .env_remove("MT_BROWSER_CMD")
+                .env_remove("MT_BROWSER_SCRIPT");
         }
         if visuals_dir.is_none() {
             command.env_remove("MT_CHAT_VISUALS_DIR");

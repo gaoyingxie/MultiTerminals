@@ -335,9 +335,9 @@ fn chat_hook_slot() -> &'static Mutex<Option<Arc<dyn ChatSessionHook>>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-fn http_ext_slot() -> &'static Mutex<Option<Arc<dyn HttpExtension>>> {
-    static SLOT: OnceLock<Mutex<Option<Arc<dyn HttpExtension>>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+fn http_ext_slot() -> &'static Mutex<Vec<Arc<dyn HttpExtension>>> {
+    static SLOT: OnceLock<Mutex<Vec<Arc<dyn HttpExtension>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn orch_item_hook_slot() -> &'static Mutex<Option<Arc<dyn OrchItemHook>>> {
@@ -396,7 +396,7 @@ pub fn register_chat_hook(hook: Arc<dyn ChatSessionHook>) {
 }
 
 pub fn register_http_extension(ext: Arc<dyn HttpExtension>) {
-    *http_ext_slot().lock_or_recover() = Some(ext);
+    http_ext_slot().lock_or_recover().push(ext);
 }
 
 pub fn register_orch_item_hook(hook: Arc<dyn OrchItemHook>) {
@@ -449,7 +449,7 @@ fn chat_hook() -> Option<Arc<dyn ChatSessionHook>> {
     chat_hook_slot().lock_or_recover().clone()
 }
 
-fn http_extension() -> Option<Arc<dyn HttpExtension>> {
+fn http_extensions() -> Vec<Arc<dyn HttpExtension>> {
     http_ext_slot().lock_or_recover().clone()
 }
 
@@ -534,7 +534,12 @@ pub fn dispatch_http(
     headers: &HashMap<String, String>,
     body: &[u8],
 ) -> Option<(u16, String)> {
-    http_extension().and_then(|ext| ext.dispatch_http(method, path, query, headers, body))
+    for ext in http_extensions() {
+        if let Some(response) = ext.dispatch_http(method, path, query, headers, body) {
+            return Some(response);
+        }
+    }
+    None
 }
 
 pub fn check_http_policy(
@@ -542,10 +547,10 @@ pub fn check_http_policy(
     method: &str,
     path: &str,
 ) -> Result<(), String> {
-    match http_extension() {
-        Some(ext) => ext.check_http_policy(session_id, method, path),
-        None => Ok(()),
+    for ext in http_extensions() {
+        ext.check_http_policy(session_id, method, path)?;
     }
+    Ok(())
 }
 
 pub fn resolve_owner_for_session(session_id: &str) -> Option<String> {
@@ -674,5 +679,74 @@ pub fn on_step_exit(
     let observer = step_session_observer_slot().lock_or_recover().clone();
     if let Some(observer) = observer {
         observer.on_step_exit(tab_id, code, stderr_tail, reason, last_text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PrefixHttpExt {
+        prefix: &'static str,
+        body: &'static str,
+        deny_path: Option<&'static str>,
+    }
+
+    impl HttpExtension for PrefixHttpExt {
+        fn dispatch_http(
+            &self,
+            _method: &str,
+            path: &str,
+            _query: &str,
+            _headers: &HashMap<String, String>,
+            _body: &[u8],
+        ) -> Option<(u16, String)> {
+            path.starts_with(self.prefix)
+                .then(|| (200, self.body.to_string()))
+        }
+
+        fn check_http_policy(
+            &self,
+            _session_id: Option<&str>,
+            _method: &str,
+            path: &str,
+        ) -> Result<(), String> {
+            if self.deny_path == Some(path) {
+                return Err(format!("blocked by {}", self.prefix));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn multiple_http_extensions_dispatch_by_route_and_chain_policy_checks() {
+        register_http_extension(Arc::new(PrefixHttpExt {
+            prefix: "/v1/host-spi-test-a/",
+            body: r#"{"ok":true,"ext":"a"}"#,
+            deny_path: Some("/v1/host-spi-test-denied"),
+        }));
+        register_http_extension(Arc::new(PrefixHttpExt {
+            prefix: "/v1/host-spi-test-b/",
+            body: r#"{"ok":true,"ext":"b"}"#,
+            deny_path: Some("/v1/host-spi-test-denied-b"),
+        }));
+
+        let headers = HashMap::new();
+        assert_eq!(
+            dispatch_http("GET", "/v1/host-spi-test-a/ping", "", &headers, &[]),
+            Some((200, r#"{"ok":true,"ext":"a"}"#.to_string()))
+        );
+        assert_eq!(
+            dispatch_http("GET", "/v1/host-spi-test-b/ping", "", &headers, &[]),
+            Some((200, r#"{"ok":true,"ext":"b"}"#.to_string()))
+        );
+        assert_eq!(
+            dispatch_http("GET", "/v1/host-spi-test-unmatched", "", &headers, &[]),
+            None
+        );
+
+        assert!(check_http_policy(None, "GET", "/v1/host-spi-test-a/ping").is_ok());
+        assert!(check_http_policy(None, "POST", "/v1/host-spi-test-denied").is_err());
+        assert!(check_http_policy(None, "POST", "/v1/host-spi-test-denied-b").is_err());
     }
 }

@@ -569,10 +569,63 @@ impl ChatWorkspace {
                     // MCP and skills share one panel now; `/mcp` opens it.
                     self.open_capabilities(tab_id, cx);
                 }
+                OwnCommand::Compact { instructions } if !self.sessions[index].state.started => {
+                    if self.sessions[index].state.exited.is_some() {
+                        // Fall through to run_own_command for the standard exited notice.
+                    } else if self.sessions[index].state.compacting {
+                        self.sessions[index].state.add_system("Compaction is already in progress.");
+                        self.sync_session(index, cx);
+                        cx.notify();
+                        return;
+                    } else if self.sessions[index].state.busy {
+                        self.sessions[index].state.add_system("Wait for this turn to finish before compacting.");
+                        self.sync_session(index, cx);
+                        cx.notify();
+                        return;
+                    } else if self.sessions[index].opening {
+                        let slot = &mut self.sessions[index];
+                        slot.pending_compact = Some(instructions.clone());
+                        slot.state.busy = true;
+                        slot.state.compacting = true;
+                        slot.state.compact_reported = false;
+                        slot.state.status = "Compacting…".to_string();
+                        slot.state.add_system(engine::compact_start_notice(slot.state.agent, instructions.as_deref()));
+                        self.sync_session(index, cx);
+                        cx.notify();
+                        return;
+                    } else {
+                        let resumable_existing = !self.sessions[index].state.side
+                            && self.sessions[index].state.conversation_id.as_deref().is_some_and(|id| {
+                                resumable_conversation(self.sessions[index].state.agent, &self.sessions[index].state.cwd, id)
+                            });
+                        if !resumable_existing {
+                            self.sessions[index].state.add_system("Nothing to compact yet — send a message first.");
+                            self.sync_session(index, cx);
+                            cx.notify();
+                            return;
+                        }
+                        let spec = self.sessions[index].state.restart_spec(&self.sessions[index].state.tab_id, None);
+                        let slot = &mut self.sessions[index];
+                        slot.pending_compact = Some(instructions.clone());
+                        slot.state.busy = true;
+                        slot.state.compacting = true;
+                        slot.state.compact_reported = false;
+                        slot.state.status = "Compacting…".to_string();
+                        slot.state.add_system(engine::compact_start_notice(slot.state.agent, instructions.as_deref()));
+                        self.sync_session(index, cx);
+                        self.spawn_open(tab_id.to_string(), spec);
+                        cx.notify();
+                        return;
+                    }
+                }
                 _ => {}
             }
             if let Some(effects) = self.sessions[index].state.run_own_command(&text, true) {
+                if let Some(send_id) = self.sessions[index].state.pending_send.clone() {
+                    self.arm_settle_timer(tab_id, send_id);
+                }
                 self.sync_session(index, cx);
+                self.persist_ledger(index);
                 self.execute_effects(tab_id, effects, cx);
                 cx.notify();
                 return;
@@ -1373,9 +1426,10 @@ impl ChatWorkspace {
             return;
         }
         let tab_id = slot.state.tab_id.clone();
-        let entry = slot.state.queue.remove(index);
-        slot.state.sync_delivery_mirror();
-        let effects = slot.state.steer(&entry.text);
+        let effects = slot.state.steer_queued(index);
+        if let Some(send_id) = slot.state.pending_send.clone() {
+            self.arm_settle_timer(&tab_id, send_id);
+        }
         self.sync_session(self.active, cx);
         self.persist_ledger(self.active);
         self.execute_effects(&tab_id, effects, cx);

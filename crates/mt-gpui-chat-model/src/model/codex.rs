@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::model::types::{ChatCommand, ChatPermission, ChatRowModel, ChatUsage, JournalRecord, ModelChoice};
+use crate::model::types::{ChatCommand, ChatImage, ChatPermission, ChatRowModel, ChatUsage, JournalRecord, ModelChoice};
 use crate::model::util::{
     compile_regex, js_is_space, obj_get, obj_list, obj_num, obj_str, parse_timestamp_ms,
     NON_WS_CLASS, WS_CLASS,
@@ -525,6 +525,42 @@ fn user_content(content: Option<&Value>) -> Vec<Value> {
     }).collect()
 }
 
+/// Extract visible user text and image attachments from a Codex `userMessage` item,
+/// stripping system preambles such as `<environment_context>` and `# AGENTS.md instructions`.
+pub fn codex_user_message_parts(item: &Value) -> (String, Vec<ChatImage>) {
+    let blocks = user_content(item.get("content"));
+    if !blocks.is_empty() {
+        let mut text = String::new();
+        let mut images = Vec::new();
+        for block in blocks {
+            match block.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = block.get("text").and_then(Value::as_str) {
+                        text.push_str(t);
+                    }
+                }
+                Some("image") => {
+                    if let Some(data) = block.get("data").and_then(Value::as_str) {
+                        let mime = block
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        images.push(ChatImage::new(data, mime));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return (text, images);
+    }
+    let fallback = item.get("text").and_then(Value::as_str).unwrap_or("");
+    let head = fallback.trim_start();
+    if fallback.is_empty() || PREAMBLES.iter().any(|pre| head.starts_with(pre)) {
+        (String::new(), Vec::new())
+    } else {
+        (fallback.to_string(), Vec::new())
+    }
+}
 fn entry_of(item: Option<&Map<String, Value>>) -> String {
     ["clientId", "client_id", "id"].iter()
         .map(|k| obj_str(item, k))
@@ -1574,5 +1610,31 @@ mod tests {
             "notepad C:\\a.txt"
         );
         assert_eq!(codex_command_line(&json!("")), "");
+    }
+
+    #[test]
+    fn codex_user_message_parts_extracts_text_images_and_skips_preambles() {
+        let item = json!({
+            "id": "u1",
+            "type": "userMessage",
+            "content": [
+                { "type": "text", "text": "<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>" },
+                { "type": "text", "text": "check this screenshot" },
+                { "type": "image", "url": "data:image/png;base64,QUJD" }
+            ]
+        });
+        let (text, images) = codex_user_message_parts(&item);
+        assert_eq!(text, "check this screenshot");
+        assert_eq!(images, vec![ChatImage::new("QUJD", "image/png")]);
+
+        let fallback = json!({ "id": "u2", "type": "userMessage", "text": "plain steer" });
+        let (fb_text, fb_images) = codex_user_message_parts(&fallback);
+        assert_eq!(fb_text, "plain steer");
+        assert!(fb_images.is_empty());
+
+        let preamble_only = json!({ "id": "u3", "type": "userMessage", "text": "# AGENTS.md instructions" });
+        let (pre_text, pre_images) = codex_user_message_parts(&preamble_only);
+        assert!(pre_text.is_empty());
+        assert!(pre_images.is_empty());
     }
 }

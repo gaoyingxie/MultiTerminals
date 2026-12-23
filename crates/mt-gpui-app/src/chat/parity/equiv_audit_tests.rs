@@ -391,7 +391,10 @@ fn p1_4_codex_thread_filter_resolved_request_id_and_multi_assistant_rows() {
 #[test]
 fn p1_9_unowned_slash_commands_are_not_swallowed() {
     let mut claude = live_session(AgentKind::Claude);
-    assert!(claude.run_own_command("/compact", true).is_none());
+    assert_eq!(
+        claude.run_own_command("/compact", true),
+        Some(vec![Effect::SendPrompt { agent: AgentKind::Claude, text: "/compact".into() }])
+    );
     assert!(claude.run_own_command("/review", true).is_none());
     assert!(claude.run_own_command("/fork", true).is_none());
     assert!(claude.run_own_command("/thinking high", true).is_none());

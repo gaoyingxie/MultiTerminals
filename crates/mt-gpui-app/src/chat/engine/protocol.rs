@@ -11,7 +11,7 @@ use mt_core::agent_wire::{
 use mt_gpui_chat::model::approval::{
     needs_approval, TuiPermissionMode, TuiPermissionOption, TuiPermissionPrompt,
 };
-use mt_gpui_chat::model::context::{explicit_context_window, prompt_usage};
+use mt_gpui_chat::model::context::{compact_tokens, explicit_context_window, prompt_usage};
 use mt_gpui_chat::model::delivery::SendEvidenceKind;
 use mt_gpui_chat::model::protocol::{codex_request_line, codex_turn_interrupt_params};
 use mt_gpui_chat::model::task_dock::{codex_plan_snapshot, task_snapshot};
@@ -23,9 +23,10 @@ use serde_json::{json, Value};
 use super::approval::{
     parse_claude_questions, parse_codex_questions, question_prompt_for, question_title_for,
 };
-use mt_gpui_chat::model::codex::{codex_diff, codex_tool_end_of, codex_tool_of};
-use mt_gpui_chat::model::persist::content_thinking;
+use mt_gpui_chat::model::codex::{codex_diff, codex_tool_end_of, codex_tool_of, codex_user_message_parts};
+use mt_gpui_chat::model::persist::{content_text, content_thinking};
 use super::helpers::{extract_text, images_of_value, trace_entries, truncate};
+use super::responses::json_token_count;
 use super::{AgentKind, ApprovalKind, ChatSessionState, Effect, PendingApproval};
 
 const QUEUE_HOLD_NOTICE: &str =
@@ -35,6 +36,19 @@ fn str_at<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or("")
 }
 
+fn extract_tag_inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)?;
+    let inner = text[start..start + end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn strip_error_prefix(text: &str) -> &str {
+    let t = text.trim();
+    t.strip_prefix("Error:").or_else(|| t.strip_prefix("error:")).map_or(t, str::trim)
+}
 pub(super) fn non_empty<'a>(v: Option<&'a Value>) -> Option<&'a str> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
@@ -100,12 +114,18 @@ impl ChatSessionState {
         // Pre-hooks for record headers that agent_wire folds or omits.
         match (self.agent, kind) {
             (AgentKind::Pi, "message_start") => {
-                if str_at(record, "/message/role") == "assistant" {
-                    self.begin_reasoning_message();
-                    self.note_busy(true);
-                    self.speed_clock_open(); self.streamed_text.clear();
-                    self.stream_model = self.assistant_record_model(record);
-                    self.settle_pending_send(SendEvidenceKind::Taken, "");
+                match str_at(record, "/message/role") {
+                    "assistant" => {
+                        self.echoed_users.retain(|e| e.queued);
+                        self.begin_reasoning_message();
+                        self.note_busy(true);
+                        self.speed_clock_open();
+                        self.streamed_text.clear();
+                        self.stream_model = self.assistant_record_model(record);
+                        self.settle_pending_send(SendEvidenceKind::Taken, "");
+                    }
+                    "user" => self.apply_pi_user_message(record),
+                    _ => {}
                 }
                 return Vec::new();
             }
@@ -197,7 +217,11 @@ impl ChatSessionState {
                             self.push_assistant_delta(&delta);
                         }
                         AgentKind::Codex => {
-                            self.push_assistant_delta_with_id(record.pointer("/params/itemId").and_then(Value::as_str), &delta);
+                            let item_id = record.pointer("/params/itemId").and_then(Value::as_str);
+                            if !self.pending_codex_steers.is_empty() && !self.has_codex_assistant_item(item_id) {
+                                self.flush_accepted_codex_steers();
+                            }
+                            self.push_assistant_delta_with_id(item_id, &delta);
                         }
                         AgentKind::Pi => { self.streamed_text.push_str(&delta); self.push_assistant_delta(&delta); }
                     }
@@ -265,6 +289,7 @@ impl ChatSessionState {
                         self.add_system("Stopped this turn.");
                     }
                     self.note_busy(false);
+                    self.echoed_users.clear();
                     self.needs_pi_stats_refresh = true;
                     if std::mem::take(&mut self.pi_turn_failed) {
                         self.hold_queue_on_failure(QUEUE_HOLD_NOTICE);
@@ -305,8 +330,15 @@ impl ChatSessionState {
                 if kind == "assistant" {
                     self.finish_reasoning(MessageStatus::Complete);
                     self.reasoning_streamed = false;
-                } else if kind == "user" && extract_text(record.get("message")).contains("[Request interrupted by user]") {
-                    self.add_system("Stopped this turn.");
+                } else if kind == "user" {
+                    let text = extract_text(record.get("message"));
+                    if text.contains("[Request interrupted by user]") {
+                        self.add_system("Stopped this turn.");
+                    } else if let Some(err) = extract_tag_inner(&text, "local-command-stderr") {
+                        self.compacting = false;
+                        self.compact_reported = true;
+                        self.add_error(strip_error_prefix(err));
+                    }
                 } else if kind == "command_lifecycle" {
                     self.apply_claude_command_lifecycle(record);
                 }
@@ -326,6 +358,10 @@ impl ChatSessionState {
                 {
                     self.settle_pending_send(SendEvidenceKind::Taken, "");
                     self.finish_streaming(MessageStatus::Complete);
+                } else if matches!(method, "item/started" | "item/completed")
+                    && str_at(record, "/params/item/type") == "userMessage"
+                {
+                    self.apply_codex_user_message(record, method == "item/started");
                 } else {
                     return self.apply_codex_ui_extension(record, method);
                 }
@@ -396,6 +432,14 @@ impl ChatSessionState {
                 }
             }
             AgentKind::Claude => {
+                let local_failed = record.pointer("/local_command_outcome/kind").and_then(Value::as_str) == Some("failed")
+                    || record.get("local_command_source").and_then(Value::as_str).is_some_and(|s| s.contains("<local-command-stderr>"));
+                if local_failed {
+                    self.compacting = false;
+                    self.compact_reported = true;
+                    if !text.trim().is_empty() { self.add_error(strip_error_prefix(text.trim())); }
+                    return;
+                }
                 if text.is_empty() || (!self.streamed_text.is_empty() && self.streamed_text.contains(text)) {
                     return;
                 }
@@ -429,7 +473,18 @@ impl ChatSessionState {
                 self.start_tool(id, n, args_opt);
             }
             AgentKind::Codex => {
-                if matches!(item_kind, Some("plan" | "reasoning" | "contextCompaction")) {
+                if item_kind == Some("contextCompaction") {
+                    self.busy = true;
+                    self.status = "Compacting…".into();
+                    if !self.compacting {
+                        self.compacting = true;
+                        self.compact_reported = false;
+                        self.codex_compaction_usage_updated = false;
+                        self.add_system("Compacting conversation…");
+                    }
+                    return;
+                }
+                if matches!(item_kind, Some("plan" | "reasoning")) {
                     return;
                 }
                 if let Some(tool) = codex_tool_of(args) {
@@ -512,7 +567,17 @@ impl ChatSessionState {
                 let id_str = id.unwrap_or("");
                 match name.unwrap_or("") {
                     "plan" => self.finish_codex_text_item(id_str, output.get("text").and_then(Value::as_str).unwrap_or("")),
-                    "contextCompaction" => self.add_system("Context compacted."),
+                    "contextCompaction" => {
+                        self.compacting = false;
+                        self.compact_reported = true;
+                        if is_error {
+                            self.codex_compaction_usage_updated = false;
+                            self.add_error("Compacting conversation failed.");
+                        } else {
+                            self.mark_codex_compacted_usage(Some(output));
+                            self.add_system("Context compacted.");
+                        }
+                    }
                     "reasoning" => self.finish_codex_reasoning_item(id_str, output),
                     _ => self.finish_codex_tool_item(id_str, output),
                 }
@@ -567,6 +632,11 @@ impl ChatSessionState {
                 self.current_codex_turn_id = None;
                 self.codex_interrupt_requested = false;
                 let was_busy = self.busy;
+                self.compacting = false;
+                self.compact_reported = false;
+                self.codex_compaction_usage_updated = false;
+                self.flush_accepted_codex_steers();
+                self.clear_user_echo_tracking();
                 self.note_busy(false);
                 self.speed_clock_reset();
                 match stop_reason {
@@ -595,6 +665,38 @@ impl ChatSessionState {
     }
 
     // --------------------------------------------------- Pi UI-only extensions
+
+    fn consume_echoed_user(&mut self, text: &str, images: &[mt_gpui_chat::model::types::ChatImage], allow_expanded_tail: bool) -> bool {
+        if let Some(pos) = self.echoed_users.iter().position(|e| {
+            (e.text == text || e.text.trim() == text.trim()) && e.images == images
+        }) {
+            self.echoed_users.remove(pos);
+            return true;
+        }
+        if allow_expanded_tail
+            && self.messages.last().is_some_and(|m| m.role == Role::User)
+            && self.echoed_users.front().is_some_and(|e| e.images == images)
+        {
+            self.echoed_users.pop_front();
+            return true;
+        }
+        false
+    }
+
+    fn apply_pi_user_message(&mut self, record: &Value) {
+        let content = record.pointer("/message/content");
+        let text = content_text(content);
+        let images = images_of_value(content);
+        if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        if self.consume_echoed_user(&text, &images, true) {
+            return;
+        }
+        self.finish_streaming(MessageStatus::Complete);
+        self.finish_reasoning(MessageStatus::Complete);
+        self.push_user_message(&text, &images);
+    }
 
     fn apply_pi_message_end_blocks(&mut self, record: &Value) {
         if !self.reasoning_streamed {
@@ -649,13 +751,44 @@ impl ChatSessionState {
                     self.effort = Some(level.to_string());
                 }
             }
-            "compaction_end" => {
-                let summary = str_at(record, "/result/summary");
-                if summary.is_empty() {
-                    self.add_system("Context compacted.");
-                } else {
-                    self.add_system(format!("Context compacted: {}", truncate(summary, 240)));
+            "compaction_start" => {
+                self.busy = true;
+                self.status = "Compacting…".into();
+                if !self.compacting {
+                    self.compacting = true;
+                    self.compact_reported = false;
+                    self.add_system("Compacting conversation…");
                 }
+            }
+            "compaction_end" => {
+                let was_manual = std::mem::take(&mut self.pi_manual_compacting)
+                    || record.get("reason").and_then(Value::as_str) == Some("manual");
+                self.compacting = false;
+                self.compact_reported = true;
+                let aborted = record.get("aborted").and_then(Value::as_bool) == Some(true);
+                let err = non_empty(record.get("errorMessage"));
+                if aborted {
+                    self.add_system("Compaction cancelled.");
+                } else if let Some(msg) = err {
+                    let clean = msg.strip_prefix("Compaction failed: ").unwrap_or(msg);
+                    self.add_error(format!("Compacting conversation failed: {clean}"));
+                } else {
+                    let result = record.get("result");
+                    let before = json_token_count(result.and_then(|r| r.get("tokensBefore")));
+                    let after = json_token_count(result.and_then(|r| r.get("estimatedTokensAfter")));
+                    if after > 0 { self.apply_compacted_tokens(after); }
+                    let summary = str_at(record, "/result/summary");
+                    let range = if before > 0 && after > 0 {
+                        format!(" ({} → {} tokens)", compact_tokens(before), compact_tokens(after))
+                    } else { String::new() };
+                    if summary.is_empty() {
+                        self.add_system(format!("Context compacted{range}."));
+                    } else {
+                        self.add_system(format!("Context compacted{range}: {}", truncate(summary, 240)));
+                    }
+                }
+                self.needs_pi_stats_refresh = true;
+                if was_manual { self.note_busy(false); }
             }
             "auto_retry_start" => self.status = "Retrying…".to_string(),
             "session_info_changed" => {
@@ -854,6 +987,9 @@ impl ChatSessionState {
         ) || subtype == "interrupted";
         let superseded = record.get("superseded").and_then(Value::as_bool) == Some(true);
         let failed = !interrupted && !superseded && stop_reason == TurnStopReason::Error;
+        let was_compacting = self.compacting;
+        let compact_reported = std::mem::take(&mut self.compact_reported);
+        let is_compact_cmd = record.get("local_command").and_then(Value::as_str) == Some("compact");
         self.note_busy(false);
         if failed {
             let msg = non_empty(record.get("result"))
@@ -863,6 +999,17 @@ impl ChatSessionState {
             self.refuse_pending_send(msg);
         } else {
             self.settle_pending_send(SendEvidenceKind::Taken, "");
+            if (is_compact_cmd || was_compacting) && !compact_reported {
+                if let Some(res) = non_empty(record.get("result")) {
+                    if res.starts_with("Error:") || res.starts_with("error:") {
+                        self.add_error(strip_error_prefix(res));
+                    } else {
+                        self.add_system(res);
+                    }
+                } else {
+                    self.add_system("Context compacted.");
+                }
+            }
         }
         let raw_usage = record.get("usage").or_else(|| record.pointer("/message/usage"));
         if let Some(usage) = raw_usage {
@@ -961,6 +1108,55 @@ impl ChatSessionState {
 
     // ------------------------------------------------ Codex UI-only extensions
 
+    fn apply_codex_user_message(&mut self, record: &Value, is_started: bool) {
+        let Some(item) = record.pointer("/params/item") else {
+            return;
+        };
+        let id = str_at(item, "/id");
+        if is_started && id.is_empty() {
+            return;
+        }
+        if !id.is_empty() && !self.seen_codex_user_items.insert(id.to_string()) {
+            return;
+        }
+        let (text, images) = codex_user_message_parts(item);
+        if text.trim().is_empty() && images.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.pending_codex_steers.iter().position(|s| {
+            (s.text == text || s.text.trim() == text.trim()) && s.images == images
+        }) {
+            self.pending_codex_steers.remove(pos);
+        }
+        if self.consume_echoed_user(&text, &images, false) {
+            return;
+        }
+        self.finish_streaming(MessageStatus::Complete);
+        self.finish_reasoning(MessageStatus::Complete);
+        self.push_user_message(&text, &images);
+    }
+
+    fn has_codex_assistant_item(&self, id: Option<&str>) -> bool {
+        match id.filter(|v| !v.is_empty()) {
+            Some(id) => self.messages.iter().rev().any(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id)),
+            None => self.messages.last().is_some_and(|m| m.role == Role::Assistant && m.status == MessageStatus::Streaming),
+        }
+    }
+
+    fn flush_accepted_codex_steers(&mut self) {
+        let mut remaining = std::collections::VecDeque::new();
+        while let Some(steer) = self.pending_codex_steers.pop_front() {
+            if steer.accepted {
+                self.finish_streaming(MessageStatus::Complete);
+                self.finish_reasoning(MessageStatus::Complete);
+                self.echo_user_with_images(&steer.text, &steer.images);
+            } else {
+                remaining.push_back(steer);
+            }
+        }
+        self.pending_codex_steers = remaining;
+    }
+
     fn push_codex_reasoning_delta(&mut self, item_id: &str, block: u64, delta: &str) {
         let key = format!("{item_id}:reasoning:{block}");
         self.streamed_reasoning.insert(key.clone());
@@ -975,6 +1171,9 @@ impl ChatSessionState {
                 .then(|| self.messages.iter().rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id)))
                 .flatten()
                 .or_else(|| self.messages.iter().rposition(|m| m.role == Role::Assistant && m.status == MessageStatus::Streaming));
+            if target.is_none() {
+                self.flush_accepted_codex_steers();
+            }
             if let Some(idx) = target {
                 let row = &mut self.messages[idx];
                 row.text = text.to_string();
@@ -1057,6 +1256,9 @@ impl ChatSessionState {
             if let Some(mut parsed) = prompt_usage(&normalized, window) {
                 parsed.estimated = Some(false);
                 self.set_usage(parsed);
+                if self.compacting {
+                    self.codex_compaction_usage_updated = true;
+                }
             }
             let reasoning = last.get("reasoningOutputTokens").or_else(|| last.get("reasoning_output_tokens")).and_then(Value::as_f64).unwrap_or(0.0);
             self.speed_apply_live((output - reasoning).max(0.0));
@@ -1231,6 +1433,14 @@ impl ChatSessionState {
             }
             "enteredReviewMode" => self.add_system("Entered review mode."),
             "exitedReviewMode" => self.add_system("Exited review mode."),
+            "thread/compacted" => {
+                self.compacting = false;
+                if !self.compact_reported {
+                    self.compact_reported = true;
+                    self.mark_codex_compacted_usage(record.get("params"));
+                    self.add_system("Context compacted.");
+                }
+            }
             "mcpServer/status/updated" => {
                 self.apply_codex_mcp_status(record.get("params").unwrap_or(&Value::Null));
             }

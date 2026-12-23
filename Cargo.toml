@@ -6,7 +6,7 @@
 #
 # daemon/ owns the ptys and must NOT link GPUI (see its own manifest);
 # protocol/ is the wire format shared by the app and the daemon.
-members = ["daemon", "protocol", "crates/mt-host", "crates/mt-core", "crates/mt-workspace-model", "crates/mt-gpui-theme", "crates/mt-gpui-ui", "crates/mt-gpui-chat-model", "crates/mt-gpui-chat", "crates/mt-gpui-terminal", "crates/mt-gpui-app", "crates/mt-gpui-shell", "crates/mt-gpui-workflows", "crates/mt-gpui-visual", "crates/mt-gpui-bots", "crates/mt-gpui-groups", "plugins/mt-plugin-bots", "plugins/mt-plugin-groups", "plugins/mt-plugin-workflows"]
+members = ["daemon", "protocol", "crates/mt-host", "crates/mt-core", "crates/mt-workspace-model", "crates/mt-gpui-theme", "crates/mt-gpui-ui", "crates/mt-gpui-chat-model", "crates/mt-gpui-chat", "crates/mt-gpui-terminal", "crates/mt-gpui-app", "crates/mt-gpui-shell", "crates/mt-gpui-workflows", "crates/mt-gpui-visual", "crates/mt-gpui-browser", "crates/mt-gpui-bots", "crates/mt-gpui-groups", "plugins/mt-plugin-bots", "plugins/mt-plugin-groups", "plugins/mt-plugin-workflows"]
 
 # One profile for the whole workspace, and `panic` is deliberately NOT set.
 #
@@ -42,7 +42,7 @@ opt-level = "s"
 
 [package]
 name = "multiterminals"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 publish = false
 description = "A Windows terminal workspace that keeps your shells alive — GPUI native shell (v1)"

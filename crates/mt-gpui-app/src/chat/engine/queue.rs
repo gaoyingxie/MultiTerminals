@@ -8,11 +8,11 @@ use mt_gpui_chat::model::types::ChatImage;
 use mt_gpui_chat::view::state::{ApprovalAction, MessageStatus};
 use serde_json::Value;
 
-use crate::chat::build_send_payload;
+use crate::chat::build_send_payload_with_images;
 
 use super::approval::{abort_line, answer_for};
 use super::helpers::truncate;
-use super::{AgentKind, ChatSessionState, Effect, QueueEntry};
+use super::{AgentKind, ChatSessionState, Effect, PendingCodexSteer, QueueEntry};
 
 impl ChatSessionState {
     // ------------------------------------------------------------ public ops
@@ -49,24 +49,50 @@ impl ChatSessionState {
 
     /// Steer the currently running turn with an immediate mid-turn instruction (P1-14).
     pub fn steer(&mut self, text: &str) -> Vec<Effect> {
+        self.steer_with_images(text, &[])
+    }
+
+    /// Steer the currently running turn with text and optional image attachments.
+    pub fn steer_with_images(&mut self, text: &str, images: &[ChatImage]) -> Vec<Effect> {
         let typed = text.trim();
-        if typed.is_empty() || self.exited.is_some() {
+        if (typed.is_empty() && images.is_empty()) || self.exited.is_some() {
             return Vec::new();
         }
         let text = self.prepare_outgoing(typed);
+        self.steer_prepared(text, images)
+    }
+
+    /// Steer a message that is already prepared and waiting in the local queue.
+    pub fn steer_queued(&mut self, index: usize) -> Vec<Effect> {
+        if index >= self.queue.len() || self.exited.is_some() {
+            return Vec::new();
+        }
+        let entry = self.queue.remove(index);
+        self.sync_delivery_mirror();
+        self.steer_prepared(entry.text, &entry.images)
+    }
+
+    fn steer_prepared(&mut self, text: String, images: &[ChatImage]) -> Vec<Effect> {
+        if text.trim().is_empty() && images.is_empty() {
+            return Vec::new();
+        }
         if !self.busy && self.approval.is_none() {
-            return self.start_prompt(&text);
+            return self.start_prompt_with_images(&text, images);
         }
         match self.agent {
             AgentKind::Pi => {
                 let req_id = self.next_id("steer");
-                vec![Effect::SendLine(pi_prompt_line(&req_id, &text, &[], Some("steer")))]
+                self.pi_steer_request_ids.insert(req_id.clone());
+                vec![Effect::SendLine(pi_prompt_line(&req_id, &text, images, Some("steer")))]
             }
             AgentKind::Claude => {
                 let control_id = self.next_id("steer");
                 let (interrupt_line, purpose) = claude_interrupt_request(&control_id, true);
                 self.controls.track_with_id(control_id, purpose, Self::now_ms() as u64);
-                let user_line = build_send_payload(AgentKind::Claude, &text);
+                let user_line = build_send_payload_with_images(AgentKind::Claude, &text, images);
+                self.finish_streaming(MessageStatus::Complete);
+                self.finish_reasoning(MessageStatus::Complete);
+                self.echo_user_with_images(&text, images);
                 vec![Effect::SendLine(interrupt_line), Effect::SendLine(user_line)]
             }
             AgentKind::Codex => {
@@ -74,7 +100,13 @@ impl ChatSessionState {
                     (self.codex_thread_id.clone(), self.current_codex_turn_id.clone())
                 {
                     let req_id = self.next_codex_request("turn/steer");
-                    let input = Self::codex_input_items(&text, &[]);
+                    let input = Self::codex_input_items(&text, images);
+                    self.pending_codex_steers.push_back(PendingCodexSteer {
+                        req_id,
+                        text,
+                        images: images.to_vec(),
+                        accepted: false,
+                    });
                     vec![Effect::SendLine(codex_request_line(
                         req_id,
                         "turn/steer",
@@ -82,7 +114,7 @@ impl ChatSessionState {
                     ))]
                 } else {
                     let id = self.mint_queue_id();
-                    self.queue.push(QueueEntry { id, text, images: Vec::new() });
+                    self.queue.push(QueueEntry { id, text, images: images.to_vec() });
                     self.sync_delivery_mirror();
                     Vec::new()
                 }
@@ -224,12 +256,19 @@ impl ChatSessionState {
 
     pub fn on_send_failed(&mut self, error: &str) {
         self.note_busy(false);
+        self.compacting = false;
+        self.pi_manual_compacting = false;
+        self.pending_codex_compact = false;
         self.refuse_pending_send(error);
         self.add_error(format!("Sending failed: {error}"));
     }
 
     pub fn on_exit(&mut self, code: Option<i32>) {
         self.busy = false;
+        self.compacting = false;
+        self.compact_reported = false;
+        self.pi_manual_compacting = false;
+        self.pending_codex_compact = false;
         self.approval = None;
         self.finish_streaming(MessageStatus::Complete);
         self.exited = Some(code);
@@ -240,6 +279,7 @@ impl ChatSessionState {
         self.codex_interrupt_requested = false;
         self.hold_queue_on_exit("The agent process exited; queued messages were held.");
         self.expire_pending_send(true);
+        self.clear_user_echo_tracking();
         let text = match code {
             Some(code) => format!("The {} process exited (code {code}).", self.agent.command()),
             None => format!("The {} process exited.", self.agent.command()),
@@ -257,6 +297,7 @@ impl ChatSessionState {
         self.background_tasks.clear();
         self.pending_send = None;
         self.pending_codex_turn = None;
+        self.clear_user_echo_tracking();
         self.note_open_failure(error);
         self.add_error(error);
         self.status = format!("Failed to start: {error}");

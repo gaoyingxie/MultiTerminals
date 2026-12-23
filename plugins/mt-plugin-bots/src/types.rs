@@ -103,6 +103,15 @@ impl BotSessionRecord {
             s.eq_ignore_ascii_case("cancelled") || s.eq_ignore_ascii_case("canceled") || s.eq_ignore_ascii_case("stopped")
         })
     }
+
+    pub fn is_active_task(&self) -> bool {
+        self.source == BotSessionSource::Task && self.worker_status.as_deref().map(str::trim).is_some_and(|s| {
+            s.eq_ignore_ascii_case("running")
+                || s.eq_ignore_ascii_case("waiting")
+                || s.eq_ignore_ascii_case("waiting_answer")
+                || s.eq_ignore_ascii_case("waiting_approval")
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

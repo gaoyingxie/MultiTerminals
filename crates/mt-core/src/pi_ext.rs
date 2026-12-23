@@ -51,6 +51,7 @@ const PARTS: &[(&str, &str)] = &[
     ("pi-chat.ts", include_str!("../../../extensions/pi-chat.ts")),
     ("pi-subagents.ts", include_str!("../../../extensions/pi-subagents.ts")),
     ("pi-orch.ts", include_str!("../../../extensions/pi-orch.ts")),
+    ("pi-browser.ts", include_str!("../../../extensions/pi-browser.ts")),
     ("pi-visuals.ts", include_str!("../../../extensions/pi-visuals.ts")),
     ("pi-bot.ts", include_str!("../../../extensions/pi-bot.ts")),
     ("pi-readonly-gate.ts", include_str!("../../../extensions/pi-readonly-gate.ts")),
@@ -64,6 +65,7 @@ const CHAT_PARTS: &[&str] = &[
     "pi-title.ts",
     "pi-subagents.ts",
     "pi-orch.ts",
+    "pi-browser.ts",
     "pi-visuals.ts",
     "pi-bot.ts",
     "pi-readonly-gate.ts",
@@ -206,6 +208,7 @@ mod tests {
         for rpc_only in [
             "pi-subagents.ts",
             "pi-orch.ts",
+            "pi-browser.ts",
             "pi-visuals.ts",
             "pi-bot.ts",
             "pi-readonly-gate.ts",

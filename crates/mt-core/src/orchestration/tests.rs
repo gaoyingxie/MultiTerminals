@@ -556,6 +556,18 @@ fn deploys_embedded_scripts_and_builds_cmd_safe_claude_prompts() {
 
     let bridge = svc.bridge_script_path().expect("bridge script written");
     assert!(bridge.is_file());
+    let browser_script = data.join("mt-browser.mjs");
+    assert!(browser_script.is_file(), "mt-browser.mjs should be deployed into data_dir");
+    let envs = svc.env_for_launch(&LaunchContext::coordinator("sess-assets"));
+    assert!(envs.iter().any(|(k, v)| k == "MT_BROWSER_SCRIPT" && v.ends_with("mt-browser.mjs")));
+    assert!(envs.iter().any(|(k, v)| k == "MT_BROWSER_CMD" && v.contains("mt-browser.mjs")));
+    let browser_prompt = build_browser_system_prompt();
+    for forbidden in ['"', '\n', '\r', '%', '!', '&', '|', '<', '>', '^'] {
+        assert!(
+            !browser_prompt.contains(forbidden),
+            "browser system prompt contains cmd.exe unsafe char {forbidden:?}"
+        );
+    }
 
     for role in [OrchRole::Coordinator, OrchRole::Worker] {
         let prompt = build_claude_system_prompt(role);

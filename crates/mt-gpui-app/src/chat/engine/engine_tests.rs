@@ -1746,3 +1746,429 @@ fn restored_history_keeps_explicit_models_and_falls_back_to_current_model() {
     assert_eq!(pi.messages[0].model.as_ref().map(|m| m.id.as_str()), Some("explicit"));
     assert_eq!(pi.messages[1].model.as_ref().map(|m| m.id.as_str()), Some("fallback-model"));
 }
+
+#[test]
+fn compact_command_parses_case_insensitively_and_trims_instructions() {
+    assert_eq!(parse_own_command("/compact"), Some(OwnCommand::Compact { instructions: None }));
+    assert_eq!(parse_own_command("  /COMPACT  "), Some(OwnCommand::Compact { instructions: None }));
+    assert_eq!(
+        parse_own_command("  /Compact   keep auth decisions  "),
+        Some(OwnCommand::Compact { instructions: Some("keep auth decisions".into()) })
+    );
+    assert_eq!(
+        parse_own_command("/compact\tfocus on tests"),
+        Some(OwnCommand::Compact { instructions: Some("focus on tests".into()) })
+    );
+}
+
+#[test]
+fn claude_compact_sends_normalized_prompt_handles_status_boundary_usage_and_result() {
+    let mut claude = ChatSessionState::new("c-compact", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    claude.model = Some("claude-opus-5-5[1m]".into());
+    claude.observe_usage_with_window(
+        &json!({ "input": 428_100.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0 }),
+        Some(1_000_000),
+        Some("claude-opus-5-5[1m]"),
+    );
+    assert_eq!(claude.usage.as_ref().map(|u| u.context as u64), Some(428_100));
+
+    let effects = claude.run_own_command("  /COMPACT   keep auth decisions  ", true).unwrap();
+    assert_eq!(
+        effects,
+        vec![Effect::SendPrompt {
+            agent: AgentKind::Claude,
+            text: "/compact keep auth decisions".into(),
+        }]
+    );
+    assert!(claude.busy && claude.compacting);
+    assert_eq!(claude.status_label(), "Compacting…");
+    assert_eq!(
+        claude.messages.iter().filter(|m| m.text == "Compacting conversation…").count(),
+        1
+    );
+
+    // Repeating status: compacting does not duplicate the system progress notice.
+    claude.apply_record(&json!({ "type": "system", "subtype": "status", "status": "compacting" }));
+    assert_eq!(
+        claude.messages.iter().filter(|m| m.text == "Compacting conversation…").count(),
+        1
+    );
+    // system/init mid-compaction preserves Compacting… status.
+    claude.apply_record(&json!({ "type": "system", "subtype": "init", "session_id": "sid-1" }));
+    assert_eq!(claude.status_label(), "Compacting…");
+
+    // compact_boundary reports token reduction and updates the context meter.
+    claude.apply_record(&json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "compact_metadata": { "trigger": "manual", "pre_tokens": 428_100, "post_tokens": 32_000 }
+    }));
+    assert!(!claude.compacting);
+    assert_eq!(claude.usage.as_ref().map(|u| u.context as u64), Some(32_000));
+    assert_eq!(claude.usage.as_ref().map(|u| u.window as u64), Some(1_000_000));
+    assert!(claude.messages.iter().any(|m| m.role == Role::System && m.text == "Context compacted (manual): 428.1k → 32k tokens."));
+
+    // Trailing result with zero usage settles busy without clobbering the updated meter or duplicating notices.
+    claude.apply_record(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "local_command": "compact",
+        "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 }
+    }));
+    assert!(!claude.busy && !claude.compacting);
+    assert_eq!(claude.status_label(), "Idle");
+    assert_eq!(claude.usage.as_ref().map(|u| u.context as u64), Some(32_000));
+    assert_eq!(
+        claude.messages.iter().filter(|m| m.text.starts_with("Context compacted")).count(),
+        1
+    );
+}
+
+#[test]
+fn claude_compact_errors_surface_from_status_local_command_and_stderr() {
+    let mut claude = ChatSessionState::new("c-err", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    let _ = claude.run_own_command("/compact", true).unwrap();
+
+    // Case 1: local_command_outcome failed on assistant + result (real empty-session response).
+    claude.apply_record(&json!({
+        "type": "assistant",
+        "message": { "role": "assistant", "model": "<synthetic>", "content": [{ "type": "text", "text": "Error: No messages to compact" }] },
+        "local_command_source": "<local-command-stderr>Error: No messages to compact</local-command-stderr>",
+        "local_command_run": { "command": "compact", "args": "" },
+        "local_command_outcome": { "kind": "failed" }
+    }));
+    claude.apply_record(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "local_command": "compact",
+        "result": "Error: No messages to compact"
+    }));
+    assert!(!claude.busy && !claude.compacting);
+    assert!(!claude.messages.iter().any(|m| m.role == Role::Assistant));
+    let errors: Vec<&str> = claude.messages.iter().filter(|m| m.status == MessageStatus::Error).map(|m| m.text.as_str()).collect();
+    assert_eq!(errors, vec!["Error: No messages to compact"]);
+
+    // Case 2: system/status compact_result failed.
+    let mut claude2 = ChatSessionState::new("c-err-2", AgentKind::Claude, "C:/work");
+    claude2.set_started();
+    let _ = claude2.run_own_command("/compact", true).unwrap();
+    claude2.apply_record(&json!({
+        "type": "system",
+        "subtype": "status",
+        "status": null,
+        "compact_result": "failed",
+        "compact_error": "context overflow"
+    }));
+    claude2.apply_record(&json!({ "type": "result", "subtype": "success", "is_error": false, "local_command": "compact" }));
+    assert!(!claude2.busy && !claude2.compacting);
+    assert!(claude2.messages.iter().any(|m| m.status == MessageStatus::Error && m.text.contains("Compacting conversation failed: context overflow")));
+
+    // Case 3: user record carrying <local-command-stderr>.
+    let mut claude3 = ChatSessionState::new("c-err-3", AgentKind::Claude, "C:/work");
+    claude3.set_started();
+    claude3.apply_record(&json!({
+        "type": "user",
+        "message": { "role": "user", "content": "<local-command-stderr>Error: Compact failed</local-command-stderr>" }
+    }));
+    assert!(claude3.messages.iter().any(|m| m.status == MessageStatus::Error && m.text == "Error: Compact failed"));
+}
+
+#[test]
+fn claude_auto_compaction_shows_progress_and_boundary_without_manual_command() {
+    let mut claude = ChatSessionState::new("c-auto", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    claude.apply_record(&json!({ "type": "system", "subtype": "status", "status": "compacting" }));
+    assert!(claude.busy && claude.compacting);
+    assert_eq!(claude.status_label(), "Compacting…");
+    assert!(claude.messages.iter().any(|m| m.text == "Compacting conversation…"));
+
+    claude.apply_record(&json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "compact_metadata": { "trigger": "auto", "pre_tokens": 200_000, "post_tokens": 28_000 }
+    }));
+    assert!(!claude.compacting);
+    assert_eq!(claude.usage.as_ref().map(|u| u.context as u64), Some(28_000));
+    assert!(claude.messages.iter().any(|m| m.text == "Context compacted (auto): 200k → 28k tokens."));
+}
+
+#[test]
+fn pi_compact_sends_rpc_tracks_busy_refreshes_stats_and_handles_failure() {
+    let mut pi = pi_session();
+    let effects = pi.run_own_command("/Compact keep auth", true).unwrap();
+    assert_eq!(effects.len(), 1);
+    let Effect::SendLine(ref raw) = effects[0] else { panic!("expected SendLine") };
+    let sent: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(sent["type"], "compact");
+    assert_eq!(sent["customInstructions"], "keep auth");
+    assert!(pi.busy && pi.compacting);
+    assert_eq!(pi.status_label(), "Compacting…");
+    assert!(pi.messages.iter().any(|m| m.text == "Compacting conversation…"));
+
+    // Duplicate /compact while compacting is blocked with clear feedback.
+    let dup = pi.run_own_command("/compact", true).unwrap();
+    assert!(dup.is_empty());
+    assert!(pi.messages.last().is_some_and(|m| m.text == "Compaction is already in progress."));
+
+    // compaction_start does not duplicate progress notice; compaction_end updates tokens, clears busy, requests stats.
+    pi.apply_record(&json!({ "type": "compaction_start", "reason": "manual" }));
+    assert_eq!(pi.messages.iter().filter(|m| m.text == "Compacting conversation…").count(), 1);
+    pi.apply_record(&json!({
+        "type": "compaction_end",
+        "reason": "manual",
+        "aborted": false,
+        "willRetry": false,
+        "result": { "summary": "Kept auth decisions", "tokensBefore": 80_000, "estimatedTokensAfter": 12_000 }
+    }));
+    assert!(!pi.busy && !pi.compacting);
+    assert!(pi.needs_pi_stats_refresh);
+    assert_eq!(pi.usage.as_ref().map(|u| u.context as u64), Some(12_000));
+    assert!(pi.messages.iter().any(|m| m.text == "Context compacted (80k → 12k tokens): Kept auth decisions"));
+
+    // Trailing compact response requests stats refresh without duplicating the compacted message.
+    let resp_effects = pi.apply_record(&json!({
+        "type": "response",
+        "command": "compact",
+        "success": true,
+        "data": { "summary": "Kept auth decisions", "tokensBefore": 80_000, "estimatedTokensAfter": 12_000 }
+    }));
+    assert!(resp_effects.iter().any(|e| matches!(e, Effect::SendLine(l) if l.contains("\"get_session_stats\""))));
+    assert_eq!(pi.messages.iter().filter(|m| m.text.starts_with("Context compacted")).count(), 1);
+
+    // Failure path: compaction_end errorMessage + response success=false emits a single error and clears busy.
+    let _ = pi.run_own_command("/compact", true).unwrap();
+    assert!(pi.busy && pi.compacting);
+    pi.apply_record(&json!({
+        "type": "compaction_end",
+        "reason": "manual",
+        "aborted": false,
+        "willRetry": false,
+        "errorMessage": "Compaction failed: Nothing to compact (session too small)"
+    }));
+    pi.apply_record(&json!({
+        "type": "response",
+        "command": "compact",
+        "success": false,
+        "error": "Nothing to compact (session too small)"
+    }));
+    assert!(!pi.busy && !pi.compacting);
+    let err_count = pi.messages.iter().filter(|m| m.text.contains("Nothing to compact")).count();
+    assert_eq!(err_count, 1);
+
+    // Abort path: compaction_end aborted=true announces cancellation and clears busy.
+    let _ = pi.run_own_command("/compact", true).unwrap();
+    pi.apply_record(&json!({ "type": "compaction_end", "reason": "manual", "aborted": true, "willRetry": false }));
+    assert!(!pi.busy && !pi.compacting);
+    assert!(pi.messages.last().is_some_and(|m| m.text == "Compaction cancelled."));
+}
+
+#[test]
+fn codex_compact_sends_rpc_handles_instructions_pending_thread_usage_and_errors() {
+    // Unstarted Codex without thread explains why compact cannot run yet.
+    let mut cold = ChatSessionState::new("x-cold", AgentKind::Codex, "C:/work");
+    let cold_eff = cold.run_own_command("/compact", true).unwrap();
+    assert!(cold_eff.is_empty());
+    assert!(cold.messages.last().is_some_and(|m| m.text.contains("not started yet")));
+
+    // Started Codex with thread handshake in flight buffers compact until thread/start answers.
+    let mut x = ChatSessionState::new("x-compact", AgentKind::Codex, "C:/work");
+    x.set_started();
+    let req_id = x.next_codex_request("thread/start");
+    let deferred = x.run_own_command("/COMPACT keep auth", true).unwrap();
+    assert!(deferred.is_empty());
+    assert!(x.busy && x.compacting);
+    assert!(x.messages.iter().any(|m| m.text.contains("does not support custom compact instructions")));
+
+    let flushed = x.apply_record(&json!({ "id": req_id, "result": { "thread": { "id": "th-1" } } }));
+    assert_eq!(flushed.len(), 1);
+    let Effect::SendLine(ref raw) = flushed[0] else { panic!("expected thread/compact/start") };
+    let sent: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(sent["method"], "thread/compact/start");
+    assert_eq!(sent["params"]["threadId"], "th-1");
+
+    // Live compaction turn: item/started (deduped) -> tokenUsage/updated -> item/completed -> turn/completed.
+    x.apply_record(&json!({ "method": "turn/started", "params": { "threadId": "th-1", "turn": { "id": "turn-c" } } }));
+    x.apply_record(&json!({
+        "method": "item/started",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-1", "type": "contextCompaction" } }
+    }));
+    assert_eq!(x.messages.iter().filter(|m| m.text.starts_with("Compacting conversation…")).count(), 1);
+    x.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "th-1",
+            "tokenUsage": {
+                "last": { "totalTokens": 5564, "inputTokens": 0, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": 0 },
+                "modelContextWindow": 950_000
+            }
+        }
+    }));
+    assert_eq!(x.usage.as_ref().map(|u| u.context as u64), Some(5564));
+    assert_eq!(x.usage.as_ref().map(|u| u.window as u64), Some(950_000));
+    x.apply_record(&json!({
+        "method": "item/completed",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-1", "type": "contextCompaction" } }
+    }));
+    assert!(x.messages.iter().any(|m| m.text == "Context compacted."));
+    x.apply_record(&json!({
+        "method": "turn/completed",
+        "params": { "threadId": "th-1", "turn": { "id": "turn-c", "status": "completed" } }
+    }));
+    assert!(!x.busy && !x.compacting);
+
+    // RPC error response for thread/compact/start clears busy and surfaces the error.
+    let eff2 = x.run_own_command("/compact", true).unwrap();
+    let Effect::SendLine(ref raw2) = eff2[0] else { panic!("expected thread/compact/start") };
+    let sent2: Value = serde_json::from_str(raw2).unwrap();
+    let compact_id = sent2["id"].as_u64().unwrap();
+    assert!(x.busy && x.compacting);
+    x.apply_record(&json!({ "id": compact_id, "error": { "code": -32000, "message": "thread busy" } }));
+    assert!(!x.busy && !x.compacting);
+    assert!(x.messages.iter().any(|m| m.status == MessageStatus::Error && m.text.contains("Compacting conversation failed: thread busy")));
+
+    // Busy guard and exited guard block /compact with clear system notices.
+    x.busy = true;
+    let while_busy = x.run_own_command("/compact", true).unwrap();
+    assert!(while_busy.is_empty());
+    assert!(x.messages.last().is_some_and(|m| m.text == "Wait for this turn to finish before compacting."));
+
+    x.on_exit(Some(0));
+    let after_exit = x.run_own_command("/compact", true).unwrap();
+    assert!(after_exit.is_empty());
+    assert!(x.messages.last().is_some_and(|m| m.text == "This session has exited; start a new chat."));
+}
+
+#[test]
+fn begin_compact_after_open_routes_all_three_agents_without_duplicate_notice() {
+    let mut claude = ChatSessionState::new("c-open", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    let eff = claude.begin_compact_after_open(Some("keep api"));
+    assert_eq!(eff, vec![Effect::SendPrompt { agent: AgentKind::Claude, text: "/compact keep api".into() }]);
+    assert!(claude.busy && claude.compacting);
+    assert!(claude.messages.is_empty());
+
+    let mut pi = ChatSessionState::new("p-open", AgentKind::Pi, "C:/work");
+    pi.set_started();
+    let eff = pi.begin_compact_after_open(None);
+    assert_eq!(eff.len(), 1);
+    assert!(matches!(&eff[0], Effect::SendLine(l) if l.contains("\"type\":\"compact\"")));
+    assert!(pi.busy && pi.compacting);
+    assert!(pi.messages.is_empty());
+
+    let mut codex = ChatSessionState::new("x-open", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    let eff = codex.begin_compact_after_open(None);
+    assert!(eff.is_empty());
+    assert!(codex.busy && codex.compacting);
+    // Once thread/started arrives, pending compact flushes immediately.
+    let flushed = codex.apply_record(&json!({ "method": "thread/started", "params": { "thread": { "id": "th-resumed" } } }));
+    assert!(matches!(&flushed[..], [Effect::SendLine(l)] if l.contains("\"thread/compact/start\"") && l.contains("th-resumed")));
+    // Legacy thread/compacted notification also announces completion once.
+    codex.apply_record(&json!({ "method": "thread/compacted", "params": { "threadId": "th-resumed", "turnId": "t1" } }));
+    assert_eq!(codex.messages.iter().filter(|m| m.text == "Context compacted.").count(), 1);
+}
+
+#[test]
+fn compacted_tokens_preserve_prior_usage_breakdown_and_tps() {
+    let mut claude = ChatSessionState::new("c-keep", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    claude.set_usage(ChatUsage {
+        context: 180_000.0,
+        window: 1_000_000.0,
+        percent: 18.0,
+        input: 20_000.0,
+        output: 4_500.0,
+        cache_read: 150_000.0,
+        cache_write: 10_000.0,
+        tps: Some(42.5),
+        cache_hit_rate: Some(83.3),
+        estimated: Some(false),
+    });
+
+    claude.apply_record(&json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "compact_metadata": { "trigger": "manual", "pre_tokens": 180_000, "post_tokens": 35_000 }
+    }));
+    let u = claude.usage.as_ref().expect("usage present after compaction");
+    assert_eq!(u.context as u64, 35_000);
+    assert_eq!(u.window as u64, 1_000_000);
+    assert_eq!(u.percent as u64, 4);
+    assert_eq!(u.input, 20_000.0);
+    assert_eq!(u.output, 4_500.0);
+    assert_eq!(u.cache_read, 150_000.0);
+    assert_eq!(u.cache_write, 10_000.0);
+    assert_eq!(u.tps, Some(42.5));
+    assert_eq!(u.cache_hit_rate, Some(83.3));
+    assert_eq!(u.estimated, Some(false));
+}
+
+#[test]
+fn codex_compaction_marks_stale_usage_estimated_until_token_usage_refreshes() {
+    let mut x = ChatSessionState::new("x-est", AgentKind::Codex, "C:/work");
+    x.set_started();
+    x.codex_thread_id = Some("th-1".into());
+    x.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "th-1",
+            "tokenUsage": {
+                "last": { "totalTokens": 120_000, "inputTokens": 100_000, "cachedInputTokens": 15_000, "outputTokens": 5_000 },
+                "modelContextWindow": 200_000
+            }
+        }
+    }));
+    assert_eq!(x.usage.as_ref().and_then(|u| u.estimated), Some(false));
+
+    // Compaction completes without an intervening thread/tokenUsage/updated -> usage marked estimated.
+    x.apply_record(&json!({
+        "method": "item/started",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-1", "type": "contextCompaction" } }
+    }));
+    x.apply_record(&json!({
+        "method": "item/completed",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-1", "type": "contextCompaction" } }
+    }));
+    assert_eq!(x.usage.as_ref().and_then(|u| u.estimated), Some(true));
+    assert_eq!(x.usage.as_ref().map(|u| u.context as u64), Some(120_000));
+
+    // Subsequent thread/tokenUsage/updated refreshes context and clears estimated flag.
+    x.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "th-1",
+            "tokenUsage": {
+                "last": { "totalTokens": 18_000, "inputTokens": 18_000, "cachedInputTokens": 0, "outputTokens": 0 },
+                "modelContextWindow": 200_000
+            }
+        }
+    }));
+    assert_eq!(x.usage.as_ref().map(|u| u.context as u64), Some(18_000));
+    assert_eq!(x.usage.as_ref().and_then(|u| u.estimated), Some(false));
+
+    // When tokenUsage arrives during compaction, item/completed preserves measured (estimated=false).
+    x.apply_record(&json!({
+        "method": "item/started",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-2", "type": "contextCompaction" } }
+    }));
+    x.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "th-1",
+            "tokenUsage": {
+                "last": { "totalTokens": 9_000, "inputTokens": 9_000, "cachedInputTokens": 0, "outputTokens": 0 },
+                "modelContextWindow": 200_000
+            }
+        }
+    }));
+    x.apply_record(&json!({
+        "method": "item/completed",
+        "params": { "threadId": "th-1", "item": { "id": "cmp-2", "type": "contextCompaction" } }
+    }));
+    assert_eq!(x.usage.as_ref().map(|u| u.context as u64), Some(9_000));
+    assert_eq!(x.usage.as_ref().and_then(|u| u.estimated), Some(false));
+}

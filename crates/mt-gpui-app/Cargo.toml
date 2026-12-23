@@ -1,6 +1,6 @@
 [package]
 name = "mt-gpui-app"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 publish = false
 description = "MultiTerminals' GPUI application shell (Phase 1 skeleton)"
@@ -27,6 +27,7 @@ mt-core = { path = "../mt-core" }
 mt-gpui-terminal = { path = "../mt-gpui-terminal" }
 mt-gpui-chat = { path = "../mt-gpui-chat" }
 mt-gpui-visual = { path = "../mt-gpui-visual" }
+mt-gpui-browser = { path = "../mt-gpui-browser" }
 mt-gpui-bots = { path = "../mt-gpui-bots" }
 mt-gpui-groups = { path = "../mt-gpui-groups" }
 mt-gpui-workflows = { path = "../mt-gpui-workflows" }

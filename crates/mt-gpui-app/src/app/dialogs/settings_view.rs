@@ -77,7 +77,8 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, ShellAction)])] = &[
         ("Previous tab", ShellAction::PrevTab),
     ]),
     ("View & editing", &[
-        ("Toggle sidebar", ShellAction::ToggleSidebar), ("Settings", ShellAction::OpenSettings),
+        ("Toggle sidebar", ShellAction::ToggleSidebar), ("Open browser", ShellAction::OpenBrowser),
+        ("Settings", ShellAction::OpenSettings),
         ("Zoom in", ShellAction::ZoomIn), ("Zoom out", ShellAction::ZoomOut),
         ("Reset zoom", ShellAction::ZoomReset), ("Find in chat", ShellAction::Find),
         ("Copy selection", ShellAction::CopySelection), ("Paste", ShellAction::Paste),

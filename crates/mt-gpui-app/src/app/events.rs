@@ -23,7 +23,8 @@ use crate::chat::{BotChatLaunch, ChatWorkspaceEvent};
 use crate::context_menu::{ContextTarget, OpenerEntry, ShellEntry};
 use crate::host_events::{self, HostNotice};
 use crate::notify;
-use crate::orchestration_ui::{OrchestrationUiAction, OrchestrationUiEvent};
+use crate::orchestration_ui::{OrchestrationUiAction, OrchestrationUiEvent, WorkerOverlayMode};
+use crate::review::{ReviewOutcome, ReviewViewEvent};
 use crate::plugins::headless_requested;
 use crate::terminal::{bytes_to_pty_string, clamp_dimension, resolve_terminal_cwd, TerminalStatus};
 use crate::terminal_agent;
@@ -63,6 +64,364 @@ impl AppView {
             let _ = sender.send(AppMessage::OrchOutcome(Box::new(f())));
         }));
         true
+    }
+
+    fn open_worker_review(&mut self, worker_id: &str, cx: &mut Context<Self>) {
+        self.workspace_review = None;
+        let target = mt_core::review::ReviewTarget::Worker {
+            worker_id: worker_id.to_string(),
+        };
+        let worker_active = self
+            .orch
+            .read(cx)
+            .worker(worker_id)
+            .map(|w| w.status.is_active());
+        self.review
+            .update(cx, |view, cx| view.set_worker_is_active(worker_active, cx));
+        let now_secs = crate::review::current_unix_secs();
+        let needs_load = {
+            let state = self.review.read(cx).state();
+            state.needs_refresh_on_open(&target, now_secs, 15)
+        };
+        if needs_load {
+            self.load_review_snapshot(target, cx);
+        }
+    }
+
+    pub(super) fn open_workspace_review(
+        &mut self,
+        session_id: String,
+        cwd: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_orch_overlay(cx);
+        let resolved_cwd = if !cwd.trim().is_empty() {
+            cwd
+        } else {
+            self.selected_project
+                .as_deref()
+                .and_then(|id| self.workspace.state.projects.iter().find(|p| p.id == id))
+                .map(|p| p.path.clone())
+                .unwrap_or_default()
+        };
+        let title = self
+            .workspace
+            .state
+            .projects
+            .iter()
+            .find(|p| p.path.eq_ignore_ascii_case(&resolved_cwd))
+            .or_else(|| {
+                self.selected_project
+                    .as_deref()
+                    .and_then(|id| self.workspace.state.projects.iter().find(|p| p.id == id))
+            })
+            .map(|p| p.name.clone())
+            .or_else(|| {
+                std::path::Path::new(&resolved_cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Project".to_string());
+        self.workspace_review = Some(WorkspaceReviewOverlay {
+            session_id: session_id.clone(),
+            cwd: resolved_cwd.clone(),
+            title,
+        });
+        let target = mt_core::review::ReviewTarget::Workspace {
+            cwd: resolved_cwd,
+            session_id,
+        };
+        self.status = "Reviewing uncommitted changes…".to_string();
+        self.load_review_snapshot(target, cx);
+    }
+
+    pub(super) fn close_workspace_review(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.workspace_review.take().is_some() {
+            self.status = "Returned to chat".to_string();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn load_review_snapshot(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_request_gen = self.review_request_gen.wrapping_add(1);
+        let request_id = self.review_request_gen;
+        self.review.update(cx, |view, cx| {
+            view.set_target(target.clone(), cx);
+            view.begin_loading(cx);
+        });
+        let Ok(handle) = self.bridge.handle() else {
+            self.review.update(cx, |view, cx| {
+                view.apply_error("Background runtime is unavailable".to_string(), cx);
+            });
+            return;
+        };
+        let sender = self.bridge.sender();
+        drop(handle.spawn_blocking(move || {
+            let result = mt_core::review::load_review_snapshot(&target);
+            let _ = sender.send(AppMessage::ReviewOutcome(Box::new(
+                ReviewOutcome::Snapshot {
+                    target,
+                    request_id,
+                    result,
+                },
+            )));
+        }));
+    }
+
+    fn load_review_single_file(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.review.update(cx, |view, cx| {
+            view.begin_single_file_loading(path.clone(), cx);
+        });
+        let Ok(handle) = self.bridge.handle() else {
+            self.review.update(cx, |view, cx| {
+                view.apply_single_file_error(&path, "Background runtime is unavailable".to_string(), cx);
+            });
+            return;
+        };
+        let sender = self.bridge.sender();
+        drop(handle.spawn_blocking(move || {
+            let result = mt_core::review::load_single_file_diff(&target, &path);
+            let _ = sender.send(AppMessage::ReviewOutcome(Box::new(
+                ReviewOutcome::SingleFile {
+                    target,
+                    path,
+                    result,
+                },
+            )));
+        }));
+    }
+
+    fn send_review_feedback(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        comments: Vec<mt_core::review::ReviewComment>,
+        confirmed_resume: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let comment_count = comments.len();
+        let prompt = mt_core::review::format_review_feedback(&target, &comments, None);
+        if prompt.trim().is_empty() {
+            self.review.update(cx, |view, cx| {
+                view.apply_feedback_error("No non-empty review comments to send.".to_string(), cx);
+            });
+            return;
+        }
+        match &target {
+            mt_core::review::ReviewTarget::Worker { worker_id } => {
+                let worker_active = self
+                    .orch
+                    .read(cx)
+                    .worker(worker_id)
+                    .map(|w| w.status.is_active());
+                if !confirmed_resume && worker_active == Some(false) {
+                    self.review
+                        .update(cx, |view, cx| view.require_resume_confirmation(cx));
+                    return;
+                }
+                let worker_id = worker_id.clone();
+                self.dispatch_worker_feedback(target, worker_id, prompt, comment_count, true, cx);
+            }
+            mt_core::review::ReviewTarget::Workspace { session_id, .. } => {
+                let session_id = session_id.clone();
+                let sent = self
+                    .chat
+                    .update(cx, |chat, cx| chat.send_prompt_to_session(&session_id, &prompt, cx));
+                if sent {
+                    self.review.update(cx, |view, cx| {
+                        if view.state().target == target {
+                            view.apply_feedback_sent(comment_count, true, Some("active chat"), cx);
+                        }
+                    });
+                    self.workspace_review = None;
+                    if self.active_tab != MainTab::Chat {
+                        self.active_tab = MainTab::Chat;
+                    }
+                    let noun = if comment_count == 1 {
+                        "comment"
+                    } else {
+                        "comments"
+                    };
+                    let msg = format!("Sent {comment_count} review {noun} to chat");
+                    self.status = msg.clone();
+                    self.set_toast(msg, false);
+                } else {
+                    self.status = "Active chat session is no longer open".to_string();
+                    self.review.update(cx, |view, cx| {
+                        if view.state().target == target {
+                            view.apply_feedback_error(
+                                "Active chat session is no longer open.".to_string(),
+                                cx,
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    }
+    fn send_review_conflict_feedback(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        worker_id: String,
+        conflicts: Vec<String>,
+        target_branch: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = mt_core::review::format_conflict_prompt(
+            &worker_id,
+            &conflicts,
+            target_branch.as_deref(),
+        );
+        self.dispatch_worker_feedback(target, worker_id, prompt, conflicts.len(), false, cx);
+    }
+
+    fn dispatch_worker_feedback(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        worker_id: String,
+        prompt: String,
+        comment_count: usize,
+        clear_comments: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(handle) = self.bridge.handle() else {
+            self.review.update(cx, |view, cx| {
+                view.apply_feedback_error("Background runtime is unavailable".to_string(), cx);
+            });
+            return;
+        };
+        let sender = self.bridge.sender();
+        self.status = format!("Sending review feedback to worker {worker_id}…");
+        drop(handle.spawn_blocking(move || {
+            let result = mt_core::orchestration::send_to_worker(&worker_id, &prompt);
+            let _ = sender.send(AppMessage::ReviewOutcome(Box::new(
+                ReviewOutcome::FeedbackSent {
+                    target,
+                    comment_count,
+                    clear_comments,
+                    result,
+                },
+            )));
+        }));
+    }
+
+    fn run_review_merge(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        request: mt_core::review::WorktreeMergeRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(handle) = self.bridge.handle() else {
+            self.review.update(cx, |view, cx| {
+                view.apply_merge_error("Background runtime is unavailable".to_string(), cx);
+            });
+            return;
+        };
+        let sender = self.bridge.sender();
+        self.status = format!("Merging worktree for worker {}…", request.worker_id);
+        drop(handle.spawn_blocking(move || {
+            let result = mt_core::review::merge_worktree_into_base(&request);
+            let _ = sender.send(AppMessage::ReviewOutcome(Box::new(
+                ReviewOutcome::MergeFinished { target, result },
+            )));
+        }));
+    }
+
+    fn run_review_clean(
+        &mut self,
+        target: mt_core::review::ReviewTarget,
+        worker_id: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(handle) = self.bridge.handle() else {
+            self.review.update(cx, |view, cx| {
+                view.apply_clean_error("Background runtime is unavailable".to_string(), cx);
+            });
+            return;
+        };
+        let sender = self.bridge.sender();
+        self.status = format!("Cleaning worktree for worker {worker_id}…");
+        drop(handle.spawn_blocking(move || {
+            let result = mt_core::orchestration::worktree_clean(&worker_id, force);
+            let _ = sender.send(AppMessage::ReviewOutcome(Box::new(
+                ReviewOutcome::CleanFinished { target, result },
+            )));
+        }));
+    }
+
+    pub(super) fn handle_review_event(
+        &mut self,
+        event: &ReviewViewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ReviewViewEvent::Refresh { target } => self.load_review_snapshot(target.clone(), cx),
+            ReviewViewEvent::LoadSingleFile { target, path } => {
+                self.load_review_single_file(target.clone(), path.clone(), cx);
+            }
+            ReviewViewEvent::SendFeedback {
+                target,
+                comments,
+                confirmed_resume,
+            } => {
+                self.send_review_feedback(
+                    target.clone(),
+                    comments.clone(),
+                    *confirmed_resume,
+                    cx,
+                );
+            }
+            ReviewViewEvent::SendConflictFeedback {
+                target,
+                worker_id,
+                conflicts,
+                target_branch,
+            } => {
+                self.send_review_conflict_feedback(
+                    target.clone(),
+                    worker_id.clone(),
+                    conflicts.clone(),
+                    target_branch.clone(),
+                    cx,
+                );
+            }
+            ReviewViewEvent::OpenWorkerChat { worker_id } => {
+                self.status = format!("Viewing worker {worker_id}");
+                self.orch.update(cx, |ui, cx| {
+                    ui.fire_action(
+                        OrchestrationUiAction::SetWorkerOverlayMode {
+                            worker_id: worker_id.clone(),
+                            mode: WorkerOverlayMode::Chat,
+                        },
+                        cx,
+                    );
+                });
+            }
+            ReviewViewEvent::MergeWorktree { target, request } => {
+                self.run_review_merge(target.clone(), request.clone(), cx);
+            }
+            ReviewViewEvent::CleanWorktree {
+                target,
+                worker_id,
+                force,
+            } => {
+                self.run_review_clean(target.clone(), worker_id.clone(), *force, cx);
+            }
+        }
     }
 
     fn sync_terminal_naming(&self, session_id: &str, cwd: Option<String>, set_link_cwd: bool, cx: &mut Context<Self>) {
@@ -185,13 +544,144 @@ impl AppView {
                     OrchOutcome::Stop { result } => ui.apply_stop_result(result),
                     OrchOutcome::StopAll { stopped } => ui.apply_stop_all_result(stopped),
                     OrchOutcome::Resume { worker_id, result } => ui.apply_resume_result(&worker_id, result),
-                    OrchOutcome::Diff { worker_id, result } => ui.apply_diff_result(&worker_id, result),
                     OrchOutcome::Merge { worker_id, result } => ui.apply_merge_result(&worker_id, result),
                     OrchOutcome::Clean { worker_id, force, result } => ui.apply_clean_result(&worker_id, force, result),
                     OrchOutcome::Gate { result } => ui.apply_gate_result(result),
                     OrchOutcome::Breaker { parent_session_id, changed } => ui.apply_breaker_reset(&parent_session_id, changed),
                 });
             }
+            AppMessage::ReviewOutcome(outcome) => match *outcome {
+                ReviewOutcome::Snapshot {
+                    target,
+                    request_id,
+                    result,
+                } => {
+                    if request_id == self.review_request_gen {
+                        let worker_active = match &target {
+                            mt_core::review::ReviewTarget::Worker { worker_id } => self
+                                .orch
+                                .read(cx)
+                                .worker(worker_id)
+                                .map(|w| w.status.is_active()),
+                            mt_core::review::ReviewTarget::Workspace { .. } => None,
+                        };
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                match result {
+                                    Ok(snap) => {
+                                        view.apply_snapshot(snap, cx);
+                                        view.set_worker_is_active(worker_active, cx);
+                                    }
+                                    Err(err) => view.apply_error(err, cx),
+                                }
+                            }
+                        });
+                    }
+                }
+                ReviewOutcome::SingleFile {
+                    target,
+                    path,
+                    result,
+                } => {
+                    self.review.update(cx, |view, cx| {
+                        if view.state().target == target {
+                            match result {
+                                Ok(file) => view.apply_single_file(file, cx),
+                                Err(err) => view.apply_single_file_error(&path, err, cx),
+                            }
+                        }
+                    });
+                }
+                ReviewOutcome::FeedbackSent {
+                    target,
+                    comment_count,
+                    clear_comments,
+                    result,
+                } => match result {
+                    Ok(worker) => {
+                        let label = worker.title.clone();
+                        self.status = format!("Sent review feedback to {label}");
+                        self.orch.update(cx, |ui, cx| {
+                            ui.apply_worker_changed(worker);
+                            cx.notify();
+                        });
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_feedback_sent(
+                                    comment_count,
+                                    clear_comments,
+                                    Some(&label),
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        self.status = format!("Send review feedback failed: {err}");
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_feedback_error(err, cx);
+                            }
+                        });
+                    }
+                },
+                ReviewOutcome::MergeFinished { target, result } => match result {
+                    Ok(outcome) => {
+                        let should_sync = matches!(
+                            outcome,
+                            mt_core::review::MergeOutcome::Merged { .. }
+                        );
+                        self.status = match &outcome {
+                            mt_core::review::MergeOutcome::Merged { message, .. }
+                            | mt_core::review::MergeOutcome::NothingToMerge { message }
+                            | mt_core::review::MergeOutcome::DirtyMainRepo { message, .. }
+                            | mt_core::review::MergeOutcome::BranchMismatch { message, .. }
+                            | mt_core::review::MergeOutcome::RepoMergeInProgress { message, .. }
+                            | mt_core::review::MergeOutcome::Conflicts { message, .. } => {
+                                message.clone()
+                            }
+                        };
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_merge_outcome(outcome, cx);
+                            }
+                        });
+                        if should_sync {
+                            self.orch.update(cx, |ui, cx| ui.sync(cx));
+                        }
+                    }
+                    Err(err) => {
+                        self.status = format!("Merge failed: {err}");
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_merge_error(err, cx);
+                            }
+                        });
+                    }
+                },
+                ReviewOutcome::CleanFinished { target, result } => match result {
+                    Ok(worker) => {
+                        self.status = format!("Cleaned worktree for {}", worker.title);
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_clean_success(cx);
+                            }
+                        });
+                        self.orch.update(cx, |ui, cx| {
+                            ui.apply_worker_changed(worker);
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        self.status = format!("Worktree cleanup failed: {err}");
+                        self.review.update(cx, |view, cx| {
+                            if view.state().target == target {
+                                view.apply_clean_error(err, cx);
+                            }
+                        });
+                    }
+                },
+            },
             AppMessage::HostNotice(notice) => self.apply_host_notice(notice, cx),
             AppMessage::ContinuationTranscript { session_id, source, transcript } => {
                 self.finish_continuation_prep(session_id, source, transcript, cx);
@@ -218,6 +708,9 @@ impl AppView {
                 if changed {
                     self.persist_state();
                 }
+            }
+            AppMessage::BrowserElementPick(pick) => {
+                self.pending_browser_pick = Some(*pick);
             }
         }
         cx.notify();
@@ -328,6 +821,19 @@ impl AppView {
             HostNotice::OrchRefresh { .. } => {
                 self.refresh_plugin_surfaces(cx);
                 self.sync_bot_workers(cx);
+                let review_worker_id = self
+                    .review
+                    .read(cx)
+                    .state()
+                    .target_worker_id()
+                    .map(str::to_string);
+                if let Some(wid) = review_worker_id {
+                    let active = self.orch.read(cx).worker(&wid).map(|w| w.status.is_active());
+                    self.review.update(cx, |view, cx| {
+                        view.mark_snapshot_stale(cx);
+                        view.set_worker_is_active(active, cx);
+                    });
+                }
             }
             HostNotice::CloseRequested => self.pending_exit_request = true,
         }
@@ -343,6 +849,23 @@ impl AppView {
         let OrchestrationUiEvent::Action(action) = event;
         match action.clone() {
             OrchestrationUiAction::OpenWorker { worker_id } => self.status = format!("Viewing worker {worker_id}"),
+            OrchestrationUiAction::OpenWorkerReview { worker_id } => {
+                self.status = format!("Reviewing worker {worker_id}");
+                self.open_worker_review(&worker_id, cx);
+            }
+            OrchestrationUiAction::OpenWorkerMerge { worker_id } => {
+                self.status = format!("Merging worker {worker_id}");
+                self.open_worker_review(&worker_id, cx);
+                self.review.update(cx, |view, cx| view.open_merge_panel(cx));
+            }
+            OrchestrationUiAction::SetWorkerOverlayMode { worker_id, mode } => {
+                if mode == WorkerOverlayMode::Review {
+                    self.status = format!("Reviewing worker {worker_id}");
+                    self.open_worker_review(&worker_id, cx);
+                } else {
+                    self.status = format!("Viewing worker {worker_id}");
+                }
+            }
             OrchestrationUiAction::CloseWorker | OrchestrationUiAction::CloseSummary | OrchestrationUiAction::Cancel => {}
             OrchestrationUiAction::OpenSummary { session_id } => self.status = format!("Workers summary for {session_id}"),
             OrchestrationUiAction::OpenWorktreePath { path, .. } => self.open_path_status(&path),
@@ -380,12 +903,6 @@ impl AppView {
             OrchestrationUiAction::DecideGate { task_id, approved, note } => {
                 self.spawn_orch_outcome(move || OrchOutcome::Gate {
                     result: mt_core::orchestration::decide_gate(&task_id, approved, note.as_deref()),
-                });
-            }
-            OrchestrationUiAction::WorktreeDiff { worker_id } => {
-                self.spawn_orch_outcome(move || {
-                    let result = mt_core::orchestration::worktree_diff(&worker_id);
-                    OrchOutcome::Diff { worker_id, result }
                 });
             }
             OrchestrationUiAction::WorktreeMerge { worker_id } => {
@@ -939,6 +1456,9 @@ impl AppView {
                     mt_core::log::log("bots", "persist bot binding failed", Some(&err));
                 }
             }
+            ChatWorkspaceEvent::OpenReview { tab_id, cwd } => {
+                self.open_workspace_review(tab_id.clone(), cwd.clone(), cx);
+            }
         }
         cx.notify();
     }
@@ -1015,6 +1535,7 @@ impl AppView {
     }
 
     pub(super) fn chat_workspace_visible(&self, cx: &mut Context<Self>) -> bool {
+        if self.workspace_review.is_some() { return false; }
         if self.active_tab == MainTab::Chat { return true; }
         if self.active_tab != MainTab::Bots { return false; }
         let bot_id = self.chat.read(cx).active_bot_id();
@@ -1385,6 +1906,11 @@ impl AppView {
             }
             mutated = true;
             self.chat.update(cx, |c, cx| c.attach_paths(&drops, window, cx));
+        }
+        if let Some(pick) = self.pending_browser_pick.take() {
+            if self.apply_browser_element_pick(pick, window, cx) {
+                mutated = true;
+            }
         }
         let activities = self.chat.update(cx, |c, _| c.take_bot_thread_activities());
         self.plugins.bots.update(cx, |v, cx| {

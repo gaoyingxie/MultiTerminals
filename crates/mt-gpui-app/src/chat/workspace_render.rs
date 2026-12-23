@@ -92,15 +92,17 @@ pub(super) fn bot_main_reset_bot_id(bot_id: Option<&str>, bot_is_main: bool) -> 
 pub(super) enum ToolbarButton {
     Find,
     History,
+    Review,
     SideChat,
     Capabilities,
     Continue,
 }
 
 /// The toolbar's buttons, in draw order.
-pub(super) const TOOLBAR_BUTTONS: [ToolbarButton; 5] = [
+pub(super) const TOOLBAR_BUTTONS: [ToolbarButton; 6] = [
     ToolbarButton::Find,
     ToolbarButton::History,
+    ToolbarButton::Review,
     ToolbarButton::SideChat,
     ToolbarButton::Capabilities,
     ToolbarButton::Continue,
@@ -111,6 +113,7 @@ impl ToolbarButton {
         match self {
             ToolbarButton::Find => "chat-find-open".into(),
             ToolbarButton::History => "chat-history".into(),
+            ToolbarButton::Review => "chat-review".into(),
             ToolbarButton::SideChat => format!("chat-panel-{:?}", SidePanel::Side),
             ToolbarButton::Capabilities => "chat-capabilities".into(),
             ToolbarButton::Continue => "chat-continue".into(),
@@ -121,6 +124,7 @@ impl ToolbarButton {
         match self {
             ToolbarButton::Find => IconName::Search,
             ToolbarButton::History => IconName::Clock,
+            ToolbarButton::Review => IconName::GitPullRequest,
             ToolbarButton::SideChat => IconName::PanelRight,
             ToolbarButton::Capabilities => IconName::Sparkles,
             ToolbarButton::Continue => IconName::CornerUpRight,
@@ -131,6 +135,7 @@ impl ToolbarButton {
         match self {
             ToolbarButton::Find => "Find in chat (Ctrl+F)",
             ToolbarButton::History => "Resume a past session",
+            ToolbarButton::Review => "Review git changes",
             ToolbarButton::SideChat => "Side chat",
             ToolbarButton::Capabilities => "MCP servers and skills",
             ToolbarButton::Continue => "Continue in a new session…",
@@ -310,7 +315,11 @@ impl ChatWorkspace {
         }
 
         let cap_warn = self.active_slot().is_some_and(|s| s.state.capability_pill_has_warning());
+        let is_bot = self.active_is_bot();
         for button in TOOLBAR_BUTTONS {
+            if button == ToolbarButton::Review && is_bot {
+                continue;
+            }
             let tip: SharedString = match button {
                 ToolbarButton::Capabilities if cap_warn => format!("{cap_summary} — some MCP servers need attention").into(),
                 ToolbarButton::Capabilities if !cap_summary.is_empty() => cap_summary.clone().into(),
@@ -325,6 +334,14 @@ impl ChatWorkspace {
             right = right.child(toolbar_icon_button(button.id().into(), button.icon(), tip, color, hover_bg, cx, move |this, _, window, cx| match button {
                 ToolbarButton::Find => this.open_find(window, cx),
                 ToolbarButton::History => this.open_resume_picker_for_active(cx),
+                ToolbarButton::Review => {
+                    if let Some(slot) = this.active_slot() {
+                        cx.emit(ChatWorkspaceEvent::OpenReview {
+                            tab_id: slot.state.tab_id.clone(),
+                            cwd: slot.state.cwd.clone(),
+                        });
+                    }
+                }
                 ToolbarButton::SideChat => if this.panel != Some(SidePanel::Side) { this.open_side_panel(window, cx); } else { this.toggle_panel(SidePanel::Side, cx); },
                 ToolbarButton::Capabilities => this.toggle_capabilities(window, cx),
                 ToolbarButton::Continue => this.begin_continuation(cx),

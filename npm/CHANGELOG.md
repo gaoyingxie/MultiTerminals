@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.6
+
+（2026-12-23）Native Diff Review loop, standalone WebView2 Local Browser with Design Mode and CDP agent bridge, `/compact` & Steer fixes, and Bot recovery hardening.
+
+- **Native Diff Review view & safe worktree merge**：added a virtual-scrolled GPUI Review view (`mt-core` bounded diff engine + worker overlay & project Chat toolbar entry) with inline line comments sent straight back to the worker/Chat, guarded Merge / Squash / Cherry-pick actions, keyboard flow polish, and removal of the legacy diff drawer.
+- **Standalone WebView2 Local Browser & Design Mode**：added a single-instance WebView2 browser window (`Ctrl+Shift+B` / titlebar Globe) with an isolated profile, Console drawer, and Design Mode element picker that injects selected DOM context directly into Chat.
+- **In-process `/v1/browser/*` CDP bridge & `mt-browser` CLI**：exposed bounded local CDP browser control endpoints and the `mt-browser` CLI so agents can navigate, inspect, capture screenshots, and drive the local browser directly.
+- **Fixed `/compact` and active-turn Steer across Claude, Pi, and Codex**：unified `/compact` execution, compaction feedback, and post-compaction usage updates across all three agents; fixed in-flight Steer user message bubbles and image attachments in the Chat timeline.
+- **Hardened Bot orphan recovery watchdog**：excluded Bot items that still have active Task workers attached from orphan recovery so running work is never prematurely reset.
+
 ## 1.0.5
 
 （2026-12-23）Bot reliability, Owner Answer delivery tracking, tidy-up memory snapshots, and sidebar and profile polish.

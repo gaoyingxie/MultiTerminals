@@ -223,7 +223,7 @@ impl OrchestrationService {
         if changed { self.persist_state(); }
     }
 
-    fn read_worker_worktree(&self, worker_id: &str, active_hint: Option<&str>) -> Result<(String, WorkerWorktree), String> {
+    pub(crate) fn read_worker_worktree(&self, worker_id: &str, active_hint: Option<&str>) -> Result<(String, WorkerWorktree), String> {
         let reg = self.registry.lock_or_recover();
         let w = reg.workers.get(worker_id).ok_or_else(|| format!("unknown worker: {worker_id}"))?;
         if let Some(hint) = active_hint.filter(|_| w.status.is_active()) {
@@ -244,6 +244,10 @@ impl OrchestrationService {
         self.runtime.emit_event(OrchEvent::WorkerUpdated { worker: updated.clone() });
         self.persist_state();
         Ok(updated)
+    }
+
+    pub(crate) fn mark_worktree_merged(&self, worker_id: &str) -> Result<WorkerRecord, String> {
+        self.update_worktree_flag(worker_id, |w| w.merged = true)
     }
 }
 
@@ -315,12 +319,19 @@ fn git_worktree_diff(worker_id: &str, wt: &WorkerWorktree) -> Result<WorktreeDif
     let mut diff = git_stdout(wt_path, &["diff", &wt.base_commit]).unwrap_or_default();
     for file in &untracked {
         if diff.len() >= MAX_WORKTREE_DIFF_BYTES { break; }
-        if let Ok(bytes) = fs::read(wt_path.join(file)) {
+        if let Ok(preview) = crate::review::snapshot::read_untracked_bounded(&wt_path.join(file)) {
             diff.push_str(&format!("\ndiff --git a/{file} b/{file}\nnew file\n--- /dev/null\n+++ b/{file}\n"));
-            for line in String::from_utf8_lossy(&bytes).lines().take(200) {
-                diff.push('+');
-                diff.push_str(line);
-                diff.push('\n');
+            if preview.is_binary {
+                diff.push_str("Binary file (untracked)\n");
+            } else {
+                for line in preview.lines.iter().take(200) {
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+                if preview.truncated || preview.lines.len() > 200 {
+                    diff.push_str("+… [untracked file preview truncated]\n");
+                }
             }
         }
     }

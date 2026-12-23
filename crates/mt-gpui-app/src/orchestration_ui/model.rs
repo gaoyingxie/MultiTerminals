@@ -13,7 +13,6 @@ use mt_core::events::{
 use mt_core::orchestration::{
     CircuitBreakerSnapshot, OrchRun, OrchTask, ParentNoticeSnapshot, RunStatus, TaskStatus,
     WakeItem, WakeKind, WorkerRecord, WorkerStatus, WorkerUsage, WorkerWorktree,
-    WorktreeDiffSnapshot,
 };
 use mt_core::types::Session;
 
@@ -967,13 +966,10 @@ pub struct WorkerPanelFeedback {
     pub needs_force_clean: bool,
 }
 
-/// Per-worker transient UI state (busy keys, inline diff drawer, feedback).
+/// Per-worker transient UI state (busy keys, feedback).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkerUiState {
     pub busy_actions: HashSet<String>,
-    pub open_diffs: HashSet<String>,
-    pub loading_diffs: HashSet<String>,
-    pub diffs: HashMap<String, WorktreeDiffSnapshot>,
     pub feedback: HashMap<String, WorkerPanelFeedback>,
 }
 
@@ -999,10 +995,6 @@ pub struct WorkerCardActions {
     pub resume_busy: bool,
     pub resume_label: String,
     pub has_worktree_actions: bool,
-    pub can_diff: bool,
-    pub diff_open: bool,
-    pub diff_loading: bool,
-    pub diff_label: String,
     pub can_merge: bool,
     pub merge_busy: bool,
     pub merge_label: String,
@@ -1012,13 +1004,6 @@ pub struct WorkerCardActions {
     pub can_open_path: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct DiffDrawerModel {
-    pub snapshot: Option<WorktreeDiffSnapshot>,
-    pub stat_text: String,
-    pub files: Vec<String>,
-    pub code: String,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkerCardModel {
@@ -1035,7 +1020,6 @@ pub struct WorkerCardModel {
     pub detail_is_error: bool,
     pub actions: WorkerCardActions,
     pub feedback: Option<WorkerPanelFeedback>,
-    pub diff: Option<DiffDrawerModel>,
     pub cost_text: String,
     pub client: String,
     pub model_label: Option<String>,
@@ -1063,46 +1047,6 @@ pub fn worker_worktree_pill(worker: &WorkerRecord) -> Option<String> {
     })
 }
 
-pub fn diff_drawer_model(
-    worker_id: &str,
-    ui: &WorkerUiState,
-) -> Option<DiffDrawerModel> {
-    if !ui.open_diffs.contains(worker_id) {
-        return None;
-    }
-    let snapshot = ui.diffs.get(worker_id).cloned();
-    let (stat_text, files, code) = match &snapshot {
-        Some(diff) => {
-            let files_n = diff.changed_files.len();
-            let commits_n = diff.commit_count;
-            let stat = format!(
-                "{files_n} file{} · {commits_n} commit{}{}",
-                if files_n == 1 { "" } else { "s" },
-                if commits_n == 1 { "" } else { "s" },
-                if diff.has_uncommitted {
-                    " · uncommitted changes"
-                } else {
-                    ""
-                }
-            );
-            let code = if !diff.diff.is_empty() {
-                diff.diff.clone()
-            } else if !diff.stat.is_empty() {
-                diff.stat.clone()
-            } else {
-                "(no changes)".to_string()
-            };
-            (stat, diff.changed_files.clone(), code)
-        }
-        None => (String::new(), Vec::new(), String::new()),
-    };
-    Some(DiffDrawerModel {
-        snapshot,
-        stat_text,
-        files,
-        code,
-    })
-}
 
 pub fn build_worker_card(
     worker: &WorkerRecord,
@@ -1150,8 +1094,6 @@ pub fn build_worker_card(
     let resume_busy = ui.busy("resume", &worker.id);
     let merge_busy = ui.busy("merge", &worker.id);
     let clean_busy = ui.busy("clean", &worker.id);
-    let diff_open = ui.open_diffs.contains(&worker.id);
-    let diff_loading = ui.loading_diffs.contains(&worker.id);
     let actions = WorkerCardActions {
         active,
         can_stop: active,
@@ -1164,16 +1106,6 @@ pub fn build_worker_card(
             "Resume".to_string()
         },
         has_worktree_actions: worktree_live.is_some(),
-        can_diff: worktree_live.is_some(),
-        diff_open,
-        diff_loading,
-        diff_label: if diff_loading {
-            "Loading…".to_string()
-        } else if diff_open {
-            "Hide Diff".to_string()
-        } else {
-            "Diff".to_string()
-        },
         can_merge: worktree_live.is_some()
             && !worktree_live.as_ref().is_some_and(|wt| wt.merged)
             && !active,
@@ -1193,7 +1125,6 @@ pub fn build_worker_card(
         can_open_path: worktree_live.is_some(),
     };
     let feedback = ui.feedback.get(&worker.id).cloned();
-    let diff = diff_drawer_model(&worker.id, ui);
     WorkerCardModel {
         worker_id: worker.id.clone(),
         title: worker.title.clone(),
@@ -1208,7 +1139,6 @@ pub fn build_worker_card(
         detail_is_error: worker.status == WorkerStatus::Failed,
         actions,
         feedback,
-        diff,
         cost_text,
         client: worker.agent.clone(),
         model_label,
@@ -2144,39 +2074,9 @@ mod tests {
     }
 
     #[test]
-    fn feedback_and_diff_drawer_semantics() {
+    fn worker_card_feedback_semantics() {
         let worker = WorkerRecord { worktree: Some(WorkerWorktree { repo_root: "r".into(), path: "p".into(), branch: "wt".into(), base_branch: None, base_commit: "abc".into(), merged: false, cleaned: false }), ..worker("w1") };
         let mut ui = WorkerUiState::default();
-        ui.open_diffs.insert("w1".into());
-        let card = build_worker_card(&worker, &ui, 100);
-        let drawer = card.diff.unwrap();
-        assert_eq!(drawer.snapshot, None);
-        assert_eq!(drawer.stat_text, "");
-        assert_eq!(drawer.code, "");
-        assert_eq!(card.actions.diff_label, "Hide Diff");
-
-        ui.loading_diffs.insert("w1".into());
-        assert_eq!(build_worker_card(&worker, &ui, 100).actions.diff_label, "Loading…");
-        ui.diffs.insert("w1".into(), WorktreeDiffSnapshot {
-            worker_id: "w1".into(),
-            branch: "wt".into(),
-            worktree_path: "p".into(),
-            repo_root: "r".into(),
-            base_commit: "abc".into(),
-            changed_files: vec!["a.rs".into(), "b.rs".into()],
-            stat: "2 files".into(),
-            diff: "diff --git".into(),
-            truncated: false,
-            has_uncommitted: true,
-            commit_count: 1,
-            merged: false,
-            cleaned: false,
-        });
-        let drawer = build_worker_card(&worker, &ui, 100).diff.unwrap();
-        assert_eq!(drawer.stat_text, "2 files · 1 commit · uncommitted changes");
-        assert_eq!(drawer.files, vec!["a.rs", "b.rs"]);
-        assert_eq!(drawer.code, "diff --git");
-
         ui.feedback.insert("w1".into(), WorkerPanelFeedback {
             kind: FeedbackKind::Warn,
             text: "conflict".into(),

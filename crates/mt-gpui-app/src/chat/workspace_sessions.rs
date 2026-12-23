@@ -444,6 +444,7 @@ impl ChatWorkspace {
             snapshot,
             pending_prompt: None,
             pending_images: Vec::new(),
+            pending_compact: None,
             login_notified: false,
             last_bot_activity: None,
             worker_id: None,

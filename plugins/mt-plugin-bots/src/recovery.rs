@@ -2,15 +2,15 @@
 
 use std::collections::HashSet;
 
-use mt_host::host_spi::HostSessionState;
+use mt_host::host_spi::{HostSessionState, HostWorkerRecord};
 use mt_host::lock::LockOrRecover;
 use mt_host::log::log;
 use mt_host::mint_id;
 
 use crate::delivery_queue::BotDeliveryKind;
 use crate::types::{
-    BotAutomationRunStatus, BotItem, BotItemAuthor, BotItemStatus, BotItemUpdate, BotStatus,
-    BotWakeEvent,
+    BotAutomationRunStatus, BotItem, BotItemAuthor, BotItemLinkKind, BotItemStatus, BotItemUpdate,
+    BotRecord, BotSessionRecord, BotStatus, BotWakeEvent,
 };
 use crate::BotsService;
 
@@ -25,6 +25,7 @@ pub const MAX_ORPHAN_WAKES_PER_SWEEP: usize = 3;
 #[derive(Debug, Default)]
 pub(crate) struct LiveWork {
     pub live_run_item_ids: HashSet<String>,
+    pub live_worker_item_ids: HashSet<String>,
     pub queued_item_ids: HashSet<String>,
 }
 
@@ -33,8 +34,76 @@ pub(crate) fn is_orphaned_working_item(item: &BotItem, live: &LiveWork, session_
         && now.saturating_sub(item.updated_at) >= ORPHAN_GRACE_MS
         && !session_busy
         && !live.live_run_item_ids.contains(&item.id)
+        && !live.live_worker_item_ids.contains(&item.id)
         && !live.queued_item_ids.contains(&item.id)
         && !item.updates.iter().rev().any(|u| u.text == ORPHAN_NOTE && now.saturating_sub(u.created_at) < ORPHAN_RETRY_MS)
+}
+
+fn item_has_active_task_worker(
+    item: &BotItem,
+    bots: &[BotRecord],
+    workers: &[HostWorkerRecord],
+) -> bool {
+    let worker_status = |wid: &str| workers.iter().find(|w| w.id == wid).map(|w| w.status);
+
+    // 1. Live orchestration worker bound directly via `bot_item_id`.
+    if workers.iter().any(|w| {
+        w.status.is_active()
+            && w.bot_item_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| id == item.id)
+    }) {
+        return true;
+    }
+
+    let bot = bots.iter().find(|b| b.id == item.bot_id);
+    let session_is_live = |s: &BotSessionRecord| -> bool {
+        if s.archived || !s.is_active_task() {
+            return false;
+        }
+        match s.worker_id.as_deref().and_then(worker_status) {
+            Some(status) => status.is_active(),
+            None => true,
+        }
+    };
+
+    // 2. Worker explicitly linked on `item.links` (`BotItemLinkKind::Worker`).
+    if item.links.iter().any(|link| {
+        if link.kind != BotItemLinkKind::Worker {
+            return false;
+        }
+        let wid = link.r#ref.trim();
+        if wid.is_empty() {
+            return false;
+        }
+        if let Some(status) = worker_status(wid) {
+            return status.is_active();
+        }
+        bot.is_some_and(|b| {
+            b.sessions
+                .iter()
+                .any(|s| s.worker_id.as_deref() == Some(wid) && session_is_live(s))
+        })
+    }) {
+        return true;
+    }
+
+    // 3. Item directly assigned to an active Task session (`item.session_id`).
+    item.session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+        .is_some_and(|sid| {
+            bot.is_some_and(|b| {
+                b.sessions.iter().any(|s| {
+                    (s.id == sid
+                        || s.session_id == sid
+                        || s.worker_id.as_deref() == Some(sid))
+                        && session_is_live(s)
+                })
+            })
+        })
 }
 
 pub(crate) fn orphan_wake_prompt(item: &BotItem) -> String {
@@ -53,39 +122,77 @@ fn note_update(text: &str, now: u64) -> BotItemUpdate {
 
 impl BotsService {
     pub fn recover_after_restart(&self, now: u64) -> usize {
-        let (settled, notified_items) = {
+        let workers = mt_host::host_spi::list_workers(None);
+        self.recover_after_restart_with_workers(now, &workers)
+    }
+
+    pub(crate) fn recover_after_restart_with_workers(&self, now: u64, workers: &[HostWorkerRecord]) -> usize {
+        let active_worker_ids: HashSet<&str> = workers
+            .iter()
+            .filter(|w| w.status.is_active())
+            .map(|w| w.id.as_str())
+            .collect();
+        let (settled_runs, settled_tasks, notified_items) = {
             let mut inner = self.inner.lock_or_recover();
-            let (mut settled, mut item_ids, mut auto_ids) = (0usize, Vec::new(), Vec::new());
+            let (mut settled_runs, mut item_ids, mut auto_ids) = (0usize, Vec::new(), Vec::new());
             for run in inner.runs.iter_mut().filter(|r| r.status == BotAutomationRunStatus::Running) {
                 run.status = BotAutomationRunStatus::Failed;
                 run.error = Some(INTERRUPTED_RUN_ERROR.into());
                 run.finished_at = Some(now);
                 run.duration_ms = now.saturating_sub(run.started_at);
-                settled += 1;
+                settled_runs += 1;
                 if let Some(iid) = run.item_id.clone().filter(|id| !id.is_empty()) { item_ids.push(iid); }
                 auto_ids.push(run.automation_id.clone());
             }
-            if settled == 0 { return 0; }
-            for auto in inner.automations.iter_mut().filter(|a| auto_ids.iter().any(|id| id == &a.id)) {
-                auto.last_run_at = Some(now);
-                auto.last_status = Some(BotAutomationRunStatus::Failed);
-                auto.last_summary = Some(INTERRUPTED_RUN_ERROR.into());
-                auto.updated_at = now;
+            let mut settled_tasks = 0usize;
+            for bot in &mut inner.bots {
+                let mut bot_dirty = false;
+                for session in &mut bot.sessions {
+                    if !session.is_active_task() {
+                        continue;
+                    }
+                    let live_in_orch = session
+                        .worker_id
+                        .as_deref()
+                        .is_some_and(|wid| active_worker_ids.contains(wid));
+                    if live_in_orch {
+                        continue;
+                    }
+                    session.worker_status = Some("interrupted".to_string());
+                    session.updated_at = now;
+                    settled_tasks += 1;
+                    bot_dirty = true;
+                }
+                if bot_dirty {
+                    bot.updated_at = now;
+                }
             }
+            if settled_runs == 0 && settled_tasks == 0 { return 0; }
             let mut notified = 0usize;
-            for item in inner.items.iter_mut().filter(|i| item_ids.iter().any(|id| id == &i.id)) {
-                item.updates.push(note_update(INTERRUPTED_RUN_NOTE, now));
-                notified += 1;
+            if settled_runs > 0 {
+                for auto in inner.automations.iter_mut().filter(|a| auto_ids.iter().any(|id| id == &a.id)) {
+                    auto.last_run_at = Some(now);
+                    auto.last_status = Some(BotAutomationRunStatus::Failed);
+                    auto.last_summary = Some(INTERRUPTED_RUN_ERROR.into());
+                    auto.updated_at = now;
+                }
+                for item in inner.items.iter_mut().filter(|i| item_ids.iter().any(|id| id == &i.id)) {
+                    item.updates.push(note_update(INTERRUPTED_RUN_NOTE, now));
+                    notified += 1;
+                }
+                if let Err(e) = self.persist_automations_locked(&inner) { log("bots", "failed to persist recovered runs", Some(&e)); }
+                if notified > 0 {
+                    if let Err(e) = self.persist_items_locked(&inner) { log("bots", "failed to persist item notes after recovery", Some(&e)); }
+                }
             }
-            if let Err(e) = self.persist_automations_locked(&inner) { log("bots", "failed to persist recovered runs", Some(&e)); }
-            if notified > 0 {
-                if let Err(e) = self.persist_items_locked(&inner) { log("bots", "failed to persist item notes after recovery", Some(&e)); }
+            if settled_tasks > 0 {
+                if let Err(e) = self.persist_registry_locked(&inner) { log("bots", "failed to persist recovered task sessions", Some(&e)); }
             }
-            (settled, notified)
+            (settled_runs, settled_tasks, notified)
         };
-        log("bots", &format!("recovered {settled} interrupted run(s), {notified_items} item note(s)"), None);
+        log("bots", &format!("recovered {settled_runs} interrupted run(s), {settled_tasks} task session(s), {notified_items} item note(s)"), None);
         self.emit_changed("runs_recovered");
-        settled
+        settled_runs + settled_tasks
     }
 
     pub fn sweep_orphaned_items(&self, now: u64) -> usize {
@@ -94,11 +201,27 @@ impl BotsService {
 
     pub(crate) fn sweep_orphaned_items_with<P, S>(&self, now: u64, probe_state: P, send_fn: S) -> usize
     where P: Fn(&str) -> HostSessionState, S: Fn(&str, &str, &str) -> Result<(), String> {
+        let workers = mt_host::host_spi::list_workers(None);
+        self.sweep_orphaned_items_with_workers(now, &workers, probe_state, send_fn)
+    }
+
+    pub(crate) fn sweep_orphaned_items_with_workers<P, S>(
+        &self,
+        now: u64,
+        workers: &[HostWorkerRecord],
+        probe_state: P,
+        send_fn: S,
+    ) -> usize
+    where P: Fn(&str) -> HostSessionState, S: Fn(&str, &str, &str) -> Result<(), String> {
         if !self.is_enabled() { return 0; }
         let candidates: Vec<(BotItem, String, String)> = {
             let inner = self.inner.lock_or_recover();
             let live = LiveWork {
                 live_run_item_ids: inner.runs.iter().filter(|r| r.status == BotAutomationRunStatus::Running).filter_map(|r| r.item_id.clone()).collect(),
+                live_worker_item_ids: inner.items.iter()
+                    .filter(|item| item.status == BotItemStatus::Working && item_has_active_task_worker(item, &inner.bots, workers))
+                    .map(|item| item.id.clone())
+                    .collect(),
                 queued_item_ids: inner.delivery_queue.entries().iter().filter_map(|d| d.item_id.clone()).collect(),
             };
             inner.items.iter().filter_map(|item| {
@@ -114,7 +237,10 @@ impl BotsService {
                 let mut inner = self.inner.lock_or_recover();
                 let still_working = inner.items.iter().any(|i| i.id == item.id && i.status == BotItemStatus::Working);
                 let queued = inner.delivery_queue.entries().iter().any(|d| d.item_id.as_deref() == Some(item.id.as_str()));
-                if still_working && !queued {
+                let has_live_worker = inner.items.iter().find(|i| i.id == item.id).is_some_and(|cur| {
+                    item_has_active_task_worker(cur, &inner.bots, workers)
+                });
+                if still_working && !queued && !has_live_worker {
                     if let Some(cur) = inner.items.iter_mut().find(|i| i.id == item.id) {
                         cur.updates.push(note_update(ORPHAN_NOTE, now));
                         if let Err(e) = self.persist_items_locked(&inner) { log("bots", "failed to persist orphan item note", Some(&e)); }
@@ -339,6 +465,9 @@ mod tests {
         assert!(!is_orphaned_working_item(&item, &live, false, now));
         let mut live = LiveWork::default();
         live.live_run_item_ids.insert(item.id.clone());
+        assert!(!is_orphaned_working_item(&item, &live, false, now));
+        let mut live = LiveWork::default();
+        live.live_worker_item_ids.insert(item.id.clone());
         assert!(!is_orphaned_working_item(&item, &live, false, now));
 
         // Fresh activity inside the grace window never trips.
@@ -715,5 +844,337 @@ mod tests {
             });
         }
         assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+    }
+
+    fn sync_task_worker(
+        svc: &BotsService,
+        bot_id: &str,
+        parent_session_id: &str,
+        worker_id: &str,
+        status: &str,
+    ) {
+        svc.sync_worker_session(
+            bot_id,
+            &mt_host::host_spi::BotWorkerSessionSync {
+                worker_id: worker_id.to_string(),
+                parent_session_id: parent_session_id.to_string(),
+                tab_id: format!("orch-{worker_id}"),
+                session_id: format!("conv-{worker_id}"),
+                title: format!("Task {worker_id}"),
+                agent: "pi".to_string(),
+                cwd: "C:/work".to_string(),
+                status: status.to_string(),
+                worktree_path: None,
+            },
+        );
+    }
+
+    fn backdate_item(svc: &BotsService, item_id: &str, updated_at: u64) {
+        let mut inner = svc.inner.lock_or_recover();
+        let stored = inner.items.iter_mut().find(|i| i.id == item_id).unwrap();
+        stored.updated_at = updated_at;
+    }
+
+    #[test]
+    fn active_task_worker_sessions_are_not_orphans() {
+        let dir = temp_dir("active-task-workers");
+        let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
+        let now = now_ms();
+        let stale_ts = now - ORPHAN_GRACE_MS - 1;
+
+        let item_running = bot_with_item(&svc, BotItemStatus::Working, stale_ts);
+        let snap = svc.snapshot();
+        let bot_id = snap.bots[0].id.clone();
+        let main_sid = snap.bots[0].sessions[0].session_id.clone();
+
+        // Active running worker linked to item_running.
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-run", "running");
+        svc.link_worker_to_item(&bot_id, &item_running, "wrk-run", Some("Run worker"))
+            .unwrap();
+        backdate_item(&svc, &item_running, stale_ts);
+
+        // Active waiting_answer worker linked to a second item on the same bot.
+        let item_waiting = svc
+            .create_item(BotItemCreateInput {
+                bot_id: bot_id.clone(),
+                session_id: Some(main_sid.clone()),
+                title: "Waiting on owner".to_string(),
+                description: None,
+                status: Some(BotItemStatus::Working),
+                priority: None,
+                question: None,
+                artifacts: None,
+                kind: None,
+                attachments: None,
+            })
+            .unwrap()
+            .id;
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-wait", "waiting_answer");
+        svc.link_worker_to_item(&bot_id, &item_waiting, "wrk-wait", Some("Wait worker"))
+            .unwrap();
+        backdate_item(&svc, &item_waiting, stale_ts);
+
+        // Item directly owned by an active Task session (`item.session_id == task.id`).
+        let item_task_session = svc
+            .create_item(BotItemCreateInput {
+                bot_id: bot_id.clone(),
+                session_id: Some("orch-wrk-direct".to_string()),
+                title: "Direct task session item".to_string(),
+                description: None,
+                status: Some(BotItemStatus::Working),
+                priority: None,
+                question: None,
+                artifacts: None,
+                kind: None,
+                attachments: None,
+            })
+            .unwrap()
+            .id;
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-direct", "waiting");
+        backdate_item(&svc, &item_task_session, stale_ts);
+
+        // None of the three items with active task workers should trigger orphan recovery.
+        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+        for id in [&item_running, &item_waiting, &item_task_session] {
+            let item = svc.get_item(id).unwrap();
+            assert!(!item.updates.iter().any(|u| u.text == ORPHAN_NOTE));
+        }
+
+        // An unrelated Working item on the same bot without an active worker STILL wakes.
+        let unrelated_id = svc
+            .create_item(BotItemCreateInput {
+                bot_id: bot_id.clone(),
+                session_id: Some(main_sid),
+                title: "Truly orphaned item".to_string(),
+                description: None,
+                status: Some(BotItemStatus::Working),
+                priority: None,
+                question: None,
+                artifacts: None,
+                kind: None,
+                attachments: None,
+            })
+            .unwrap()
+            .id;
+        backdate_item(&svc, &unrelated_id, stale_ts);
+
+        let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sent_ref = Arc::clone(&sent);
+        let send = move |_tab: &str, _agent: &str, prompt: &str| -> Result<(), String> {
+            sent_ref.lock().unwrap().push(prompt.to_string());
+            Ok(())
+        };
+        assert_eq!(svc.sweep_orphaned_items_with(now, idle, send), 1);
+        let prompts = sent.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains(&unrelated_id));
+    }
+
+    #[test]
+    fn finished_stopped_or_archived_task_worker_triggers_orphan_recovery() {
+        for status in ["completed", "failed", "cancelled", "stopped", "interrupted"] {
+            let dir = temp_dir(&format!("terminal-worker-{status}"));
+            let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
+            let now = now_ms();
+            let stale_ts = now - ORPHAN_GRACE_MS - 1;
+            let item_id = bot_with_item(&svc, BotItemStatus::Working, stale_ts);
+            let snap = svc.snapshot();
+            let bot_id = snap.bots[0].id.clone();
+            let main_sid = snap.bots[0].sessions[0].session_id.clone();
+            let wid = format!("wrk-{status}");
+
+            sync_task_worker(&svc, &bot_id, &main_sid, &wid, "running");
+            svc.link_worker_to_item(&bot_id, &item_id, &wid, None).unwrap();
+            backdate_item(&svc, &item_id, stale_ts);
+            assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+
+            sync_task_worker(&svc, &bot_id, &main_sid, &wid, status);
+            assert_eq!(
+                svc.sweep_orphaned_items_with(now, idle, idle_send),
+                1,
+                "status={status} should allow orphan recovery"
+            );
+        }
+
+        // Archived task session (without a live orchestration worker) must also allow recovery.
+        let dir = temp_dir("archived-task-worker");
+        let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
+        let now = now_ms();
+        let stale_ts = now - ORPHAN_GRACE_MS - 1;
+        let item_id = bot_with_item(&svc, BotItemStatus::Working, stale_ts);
+        let snap = svc.snapshot();
+        let bot_id = snap.bots[0].id.clone();
+        let main_sid = snap.bots[0].sessions[0].session_id.clone();
+
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-arch", "running");
+        svc.link_worker_to_item(&bot_id, &item_id, "wrk-arch", None).unwrap();
+        backdate_item(&svc, &item_id, stale_ts);
+        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+
+        {
+            let mut inner = svc.inner.lock_or_recover();
+            let sess = inner.bots[0]
+                .sessions
+                .iter_mut()
+                .find(|s| s.worker_id.as_deref() == Some("wrk-arch"))
+                .unwrap();
+            sess.archived = true;
+        }
+        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 1);
+    }
+
+    #[test]
+    fn live_orchestration_worker_status_controls_orphan_detection() {
+        let dir = temp_dir("live-orch-workers");
+        let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
+        let now = now_ms();
+        let stale_ts = now - ORPHAN_GRACE_MS - 1;
+        let item_id = bot_with_item(&svc, BotItemStatus::Working, stale_ts);
+        let snap = svc.snapshot();
+        let bot_id = snap.bots[0].id.clone();
+        let main_sid = snap.bots[0].sessions[0].session_id.clone();
+
+        // Live orchestration worker bound via `bot_item_id` suppresses orphan wake even without a synced session.
+        let running_worker = mt_host::host_spi::HostWorkerRecord {
+            id: "wrk-live".to_string(),
+            title: "Live worker".to_string(),
+            status: mt_host::host_spi::HostWorkerStatus::Running,
+            parent_session_id: main_sid.clone(),
+            bot_item_id: Some(item_id.clone()),
+        };
+        assert_eq!(
+            svc.sweep_orphaned_items_with_workers(now, &[running_worker], idle, idle_send),
+            0
+        );
+
+        // WaitingAnswer in orchestration also counts as live work.
+        let waiting_worker = mt_host::host_spi::HostWorkerRecord {
+            id: "wrk-live".to_string(),
+            title: "Live worker".to_string(),
+            status: mt_host::host_spi::HostWorkerStatus::WaitingAnswer,
+            parent_session_id: main_sid.clone(),
+            bot_item_id: Some(item_id.clone()),
+        };
+        assert_eq!(
+            svc.sweep_orphaned_items_with_workers(now, &[waiting_worker], idle, idle_send),
+            0
+        );
+
+        // Real-time terminal status in orchestration overrides a stale "running" BotSessionRecord.
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-live", "running");
+        svc.link_worker_to_item(&bot_id, &item_id, "wrk-live", None).unwrap();
+        backdate_item(&svc, &item_id, stale_ts);
+        let failed_worker = mt_host::host_spi::HostWorkerRecord {
+            id: "wrk-live".to_string(),
+            title: "Live worker".to_string(),
+            status: mt_host::host_spi::HostWorkerStatus::Failed,
+            parent_session_id: main_sid,
+            bot_item_id: Some(item_id),
+        };
+        assert_eq!(
+            svc.sweep_orphaned_items_with_workers(now, &[failed_worker], idle, idle_send),
+            1
+        );
+    }
+
+    #[test]
+    fn recover_after_restart_interrupts_stale_task_sessions_and_unblocks_orphan_recovery() {
+        let dir = temp_dir("restart-task-sessions");
+        let svc = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+        let now = now_ms();
+        let stale_ts = now - ORPHAN_GRACE_MS - 1;
+        let item_id = bot_with_item(&svc, BotItemStatus::Working, stale_ts);
+        let snap = svc.snapshot();
+        let bot_id = snap.bots[0].id.clone();
+        let main_sid = snap.bots[0].sessions[0].session_id.clone();
+
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-stale-run", "running");
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-stale-wait", "waiting_answer");
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-stale-arch", "running");
+        sync_task_worker(&svc, &bot_id, &main_sid, "wrk-already-done", "completed");
+        svc.link_worker_to_item(&bot_id, &item_id, "wrk-stale-run", None).unwrap();
+        {
+            let mut inner = svc.inner.lock_or_recover();
+            let arch = inner.bots[0]
+                .sessions
+                .iter_mut()
+                .find(|s| s.worker_id.as_deref() == Some("wrk-stale-arch"))
+                .unwrap();
+            arch.archived = true;
+            inner.items.iter_mut().find(|i| i.id == item_id).unwrap().updated_at = stale_ts;
+            svc.persist_registry_locked(&inner).unwrap();
+            svc.persist_items_locked(&inner).unwrap();
+        }
+        drop(svc);
+
+        // Simulate app restart by reloading from disk.
+        let reloaded = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+        assert_eq!(reloaded.recover_after_restart(now), 3);
+
+        let bot = reloaded.get_bot(&bot_id).unwrap();
+        for wid in ["wrk-stale-run", "wrk-stale-wait", "wrk-stale-arch"] {
+            let sess = bot
+                .sessions
+                .iter()
+                .find(|s| s.worker_id.as_deref() == Some(wid))
+                .unwrap();
+            assert_eq!(
+                sess.worker_status.as_deref(),
+                Some("interrupted"),
+                "{wid} must be marked interrupted on restart"
+            );
+        }
+        let done = bot
+            .sessions
+            .iter()
+            .find(|s| s.worker_id.as_deref() == Some("wrk-already-done"))
+            .unwrap();
+        assert_eq!(done.worker_status.as_deref(), Some("completed"));
+
+        // Orphan sweep now wakes the Working item whose pre-restart worker died.
+        assert_eq!(reloaded.sweep_orphaned_items_with(now, idle, idle_send), 1);
+
+        // Interrupted status survives another reload and is not re-recovered.
+        drop(reloaded);
+        let reloaded_again = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+        assert_eq!(reloaded_again.recover_after_restart(now + 1_000), 0);
+        let bot_again = reloaded_again.get_bot(&bot_id).unwrap();
+        assert_eq!(
+            bot_again
+                .sessions
+                .iter()
+                .find(|s| s.worker_id.as_deref() == Some("wrk-stale-run"))
+                .unwrap()
+                .worker_status
+                .as_deref(),
+            Some("interrupted")
+        );
+
+        // A worker that is genuinely live in orchestration is never clobbered by restart recovery.
+        sync_task_worker(&reloaded_again, &bot_id, &main_sid, "wrk-fresh", "running");
+        let fresh_worker = mt_host::host_spi::HostWorkerRecord {
+            id: "wrk-fresh".to_string(),
+            title: "Fresh worker".to_string(),
+            status: mt_host::host_spi::HostWorkerStatus::Running,
+            parent_session_id: main_sid,
+            bot_item_id: None,
+        };
+        assert_eq!(
+            reloaded_again.recover_after_restart_with_workers(now + 2_000, &[fresh_worker]),
+            0
+        );
+        assert_eq!(
+            reloaded_again
+                .get_bot(&bot_id)
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.worker_id.as_deref() == Some("wrk-fresh"))
+                .unwrap()
+                .worker_status
+                .as_deref(),
+            Some("running")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

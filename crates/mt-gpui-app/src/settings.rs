@@ -65,6 +65,14 @@ impl AppTheme {
             AppTheme::Light => mt_gpui_visual::VisualTheme::Light,
         }
     }
+
+    /// Standalone local browser window theme mirrors the shell's Graphite scheme.
+    pub fn browser_theme(self) -> mt_gpui_browser::BrowserTheme {
+        match self {
+            AppTheme::Dark => mt_gpui_browser::BrowserTheme::Dark,
+            AppTheme::Light => mt_gpui_browser::BrowserTheme::Light,
+        }
+    }
 }
 
 impl From<Theme> for AppTheme {

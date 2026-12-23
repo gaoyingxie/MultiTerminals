@@ -36,6 +36,7 @@ pub mod notify;
 pub mod persist;
 pub mod platform;
 pub mod plugins;
+pub mod review;
 pub mod settings;
 pub mod sound;
 pub mod terminal;

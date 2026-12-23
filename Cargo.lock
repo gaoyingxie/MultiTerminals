@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4838,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpui-app"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "arboard",
  "flume",
@@ -4847,6 +4847,7 @@ dependencies = [
  "gpui-kit",
  "mt-core",
  "mt-gpui-bots",
+ "mt-gpui-browser",
  "mt-gpui-chat",
  "mt-gpui-groups",
  "mt-gpui-shell",
@@ -4888,6 +4889,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "mt-gpui-browser"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "gpui",
+ "gpui-component",
+ "gpui-kit",
+ "gpui-webview",
+ "image",
+ "mt-gpui-theme",
+ "mt-gpui-ui",
+ "mt-host",
+ "open",
+ "serde",
+ "serde_json",
+ "webview2-com",
+ "windows-core 0.62.2",
+ "wry",
 ]
 
 [[package]]
@@ -4936,7 +4958,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpui-shell"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "mt-core",
  "mt-gpui-theme",
@@ -5066,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "multiterminals"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "mt-gpui-app",
 ]

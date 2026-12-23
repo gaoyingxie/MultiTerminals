@@ -807,6 +807,7 @@ impl AppView {
         self.flush_bot_bindings_sync(cx);
         self.capture_window_bounds(window);
         self.persist_state_now();
+        mt_gpui_browser::close(cx);
     }
 
     pub(super) fn on_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

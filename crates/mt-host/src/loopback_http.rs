@@ -705,7 +705,13 @@ impl<S> Router<S> {
                 .with_header("Allow", allowed_methods.join(", "));
         }
 
-        HttpErr::not_found(format!("unknown route: {} {}", req.method, req.path)).into_response()
+        let mut msg = format!("unknown route: {} {}", req.method, req.path);
+        if req.path == "/v1/browser" || req.path.starts_with("/v1/browser/") {
+            msg.push_str(
+                " (this MultiTerminals build has no browser bridge; update the app to use mt-browser)",
+            );
+        }
+        HttpErr::not_found(msg).into_response()
     }
 
     /// Read one HTTP/1.1 request from `stream`, dispatch it, and write the JSON response.
@@ -1021,5 +1027,22 @@ mod tests {
         assert_eq!(parsed["ok"], json!(true));
         assert_eq!(parsed["who"], json!("alice"));
         assert_eq!(parsed["echo"], json!("pong"));
+    }
+
+    #[test]
+    fn browser_route_404_includes_upgrade_hint_while_other_routes_stay_plain() {
+        let router = Router::<()>::new();
+        let browser_req = Request::new("GET", "/v1/browser/status", HashMap::new(), Vec::new());
+        let browser_resp = router.dispatch(&(), browser_req);
+        assert_eq!(browser_resp.status, 404);
+        let body = browser_resp.body.to_string();
+        assert!(body.contains("unknown route: GET /v1/browser/status"));
+        assert!(body.contains("this MultiTerminals build has no browser bridge; update the app to use mt-browser"));
+
+        let other_req = Request::new("GET", "/v1/other", HashMap::new(), Vec::new());
+        let other_resp = router.dispatch(&(), other_req);
+        assert_eq!(other_resp.status, 404);
+        let other_body = other_resp.body.to_string();
+        assert!(!other_body.contains("has no browser bridge"));
     }
 }

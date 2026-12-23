@@ -525,6 +525,7 @@ struct SessionSlot {
     snapshot: ChatSnapshot,
     pending_prompt: Option<String>,
     pending_images: Vec<ChatImage>,
+    pending_compact: Option<Option<String>>,
     /// One-shot guard for the pi sign-in attention notice.
     login_notified: bool,
     /// Last bot thread activity reported (working, attention).
@@ -604,6 +605,8 @@ pub enum ChatWorkspaceEvent {
     ResetBotMain { bot_id: String },
     /// Open/focus another thread of the same Bot from the History picker.
     OpenBotThread { bot_id: String, thread_id: String },
+    /// Open the shared code review surface for the active project chat session.
+    OpenReview { tab_id: String, cwd: String },
 }
 
 /// The terminal-side handoff payload for a regular chat session switched back
@@ -1484,6 +1487,38 @@ impl ChatWorkspace {
         view.update(cx, |view, cx| view.paste_file_paths(paths, window, cx));
         self.sync_session(index, cx);
         cx.notify();
+    }
+
+    /// Attach a browser Design Mode element PNG and formatted Markdown context
+    /// directly to the active chat's composer and focus it.
+    pub fn attach_browser_element(
+        &mut self,
+        name: &str,
+        png_bytes: &[u8],
+        markdown: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let index = self.active;
+        let Some(slot) = self.sessions.get(index) else {
+            return Err("No active chat session.".to_string());
+        };
+        let view = slot.view.clone();
+        if !png_bytes.is_empty() {
+            let attach_result = view.update(cx, |view, cx| {
+                view.attach_image_bytes(name, Some("image/png"), png_bytes, cx)
+            });
+            if let Err(err) = attach_result {
+                return Err(err.message().to_string());
+            }
+        }
+        view.update(cx, |view, cx| {
+            view.append_composer_block(markdown, window, cx);
+            view.focus_composer(window, cx);
+        });
+        self.sync_session(index, cx);
+        cx.notify();
+        Ok(())
     }
 
     fn active_slot(&self) -> Option<&SessionSlot> {
