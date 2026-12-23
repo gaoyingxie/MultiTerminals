@@ -3,7 +3,7 @@
 #   pwsh -NoProfile -File scripts/gpui-pty-smoke.ps1
 #   pwsh -NoProfile -File scripts/gpui-pty-smoke.ps1 -NoBuild
 #
-# Builds `multiterminals-daemon` from src-tauri/ (or uses MT_DAEMON_EXE), then runs
+# Builds `multiterminals-daemon` from the workspace root (or uses MT_DAEMON_EXE), then runs
 # the `daemon_pty_smoke` integration test against an isolated daemon whose data
 # directory and shell cwd live under a private temp root. The test must observe
 # GPUI_PTY_OK parsed from real PTY output and print GPUI_PTY_SMOKE_PASS.
@@ -20,7 +20,6 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 $root = Split-Path -Parent $PSScriptRoot
-$tauri = Join-Path $root 'src-tauri'
 $exitCode = 1
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("mt-gpui-pty-smoke-" + $PID + "-" + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
 $savedDaemon = $env:MT_DAEMON_EXE
@@ -31,17 +30,17 @@ try {
   $daemon = $env:MT_DAEMON_EXE
   if ([string]::IsNullOrWhiteSpace($daemon)) {
     $targetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-      Join-Path $tauri 'target'
+      Join-Path $root 'target'
     } elseif ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
       $env:CARGO_TARGET_DIR
     } else {
-      Join-Path $tauri $env:CARGO_TARGET_DIR
+      Join-Path $root $env:CARGO_TARGET_DIR
     }
     $daemon = Join-Path $targetDir 'debug\multiterminals-daemon.exe'
 
     if (-not $NoBuild) {
       Write-Host "Building multiterminals-daemon..."
-      Push-Location $tauri
+      Push-Location $root
       try {
         & cargo build -p multiterminals-daemon
         $buildCode = $LASTEXITCODE
@@ -69,7 +68,7 @@ try {
 
   Write-Host "Running daemon_pty_smoke against $($env:MT_DAEMON_EXE) (tmp $tmpRoot)"
   $lines = New-Object System.Collections.Generic.List[string]
-  Push-Location $tauri
+  Push-Location $root
   try {
     & cargo test -p mt-gpui-terminal --test daemon_pty_smoke -- --nocapture --test-threads=1 2>&1 | ForEach-Object {
       $line = "$_"

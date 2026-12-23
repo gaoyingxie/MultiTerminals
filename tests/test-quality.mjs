@@ -63,11 +63,11 @@ check('finds banned patterns only in code, not comments or strings', () => {
 check('scans every workspace member including daemon, protocol and root entry', () => {
   const files = collectRustFiles().map((file) => file.replaceAll('\\', '/'))
   for (const suffix of [
-    '/src-tauri/daemon/src/sessions.rs',
-    '/src-tauri/protocol/src/lib.rs',
-    '/src-tauri/src/main.rs',
-    '/src-tauri/plugins/mt-plugin-bots/src/lib.rs',
-    '/src-tauri/crates/mt-core/src/state_file.rs',
+    '/daemon/src/sessions.rs',
+    '/protocol/src/lib.rs',
+    '/src/main.rs',
+    '/plugins/mt-plugin-bots/src/lib.rs',
+    '/crates/mt-core/src/state_file.rs',
   ]) {
     assert.ok(files.some((file) => file.endsWith(suffix)), `missing ${suffix}`)
   }
@@ -94,12 +94,12 @@ check('detects scroll handlers that touch ListState and would re-entrantly borro
 })
 
 check('treats external *_tests.rs, ported_tests/ and perf_guard.rs modules as test-only', () => {
-  assert.equal(isTestOnlyFile('src-tauri/crates/demo/src/view/state_tests.rs'), true)
-  assert.equal(isTestOnlyFile('src-tauri/crates/demo/src/tests.rs'), true)
-  assert.equal(isTestOnlyFile('src-tauri/crates/mt-gpui-chat/src/ported_tests/mod.rs'), true)
-  assert.equal(isTestOnlyFile('src-tauri/crates/mt-gpui-chat/src/ported_tests/case_a.rs'), true)
-  assert.equal(isTestOnlyFile('src-tauri/plugins/mt-plugin-bots/src/perf_guard.rs'), true)
-  assert.equal(isTestOnlyFile('src-tauri/crates/demo/src/state.rs'), false)
+  assert.equal(isTestOnlyFile('crates/demo/src/view/state_tests.rs'), true)
+  assert.equal(isTestOnlyFile('crates/demo/src/tests.rs'), true)
+  assert.equal(isTestOnlyFile('crates/mt-gpui-chat/src/ported_tests/mod.rs'), true)
+  assert.equal(isTestOnlyFile('crates/mt-gpui-chat/src/ported_tests/case_a.rs'), true)
+  assert.equal(isTestOnlyFile('plugins/mt-plugin-bots/src/perf_guard.rs'), true)
+  assert.equal(isTestOnlyFile('crates/demo/src/state.rs'), false)
 })
 
 check('productionPart masks only test-annotated items and preserves later code', () => {
@@ -143,7 +143,7 @@ check('ratchet rejects stale baseline entries and oversized count/max-lines regr
     default_file_lines: 2500,
     max_oversized_files: 99,
     max_file_lines: 99999,
-    file_lines: { 'src-tauri/crates/mt-core/src/does_not_exist.rs': 3000 },
+    file_lines: { 'crates/mt-core/src/does_not_exist.rs': 3000 },
   })
   assert.equal(staleMissing.ok, false)
   assert.ok(staleMissing.violations.some((v) => v.includes('stale baseline entry') && v.includes('does_not_exist.rs')))
@@ -153,7 +153,7 @@ check('ratchet rejects stale baseline entries and oversized count/max-lines regr
     default_file_lines: 2500,
     max_oversized_files: 99,
     max_file_lines: 99999,
-    file_lines: { 'src-tauri/src/main.rs': 2600 },
+    file_lines: { 'src/main.rs': 2600 },
   })
   assert.equal(staleUnderDefault.ok, false)
   assert.ok(staleUnderDefault.violations.some((v) => v.includes('stale baseline entry') && v.includes('main.rs')))

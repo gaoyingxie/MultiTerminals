@@ -165,7 +165,7 @@ for /f "delims=" %%p in ('npm.cmd view multi-terminals@%VERSION% version 2^>nul'
 if /i "%ON_NPM%"=="%VERSION%" (
   echo.
   echo   multi-terminals@%VERSION% is already published at %REGISTRY%.
-  echo   Bump package.json, src-tauri/Cargo.toml and src-tauri/crates/mt-gpui-app/Cargo.toml first.
+  echo   Bump package.json, Cargo.toml and crates/mt-gpui-app/Cargo.toml first.
   echo.
   call :wait
   exit /b 1

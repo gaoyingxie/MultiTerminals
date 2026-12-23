@@ -59,11 +59,11 @@ function walkRustFiles(dir, out = []) {
 
 export function collectRustFiles(root = projectRoot) {
   return [
-    ...walkRustFiles(path.join(root, 'src-tauri', 'crates')),
-    ...walkRustFiles(path.join(root, 'src-tauri', 'plugins')),
-    ...walkRustFiles(path.join(root, 'src-tauri', 'src')),
-    ...walkRustFiles(path.join(root, 'src-tauri', 'daemon')),
-    ...walkRustFiles(path.join(root, 'src-tauri', 'protocol')),
+    ...walkRustFiles(path.join(root, 'crates')),
+    ...walkRustFiles(path.join(root, 'plugins')),
+    ...walkRustFiles(path.join(root, 'src')),
+    ...walkRustFiles(path.join(root, 'daemon')),
+    ...walkRustFiles(path.join(root, 'protocol')),
   ]
 }
 

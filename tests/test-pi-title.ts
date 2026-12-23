@@ -1,17 +1,17 @@
 /**
- * Unit checks for `src-tauri/pi-title.ts`, the pi extension this app loads into
+ * Unit checks for `extensions/pi-title.ts`, the pi extension this app loads into
  * every pi tab it starts.
  *
  * The module is pure apart from `ctx.ui.setTitle` and the unref'd republish timers,
  * so a fake `pi` and a fake context pin the behaviour without a running pi. What
  * matters is the contract the app's tab labels rest on: the title is `π - <task>`
- * — the shape `src-tauri/crates/mt-gpui-terminal/src/agent_state.rs` parses — and it
+ * — the shape `crates/mt-gpui-terminal/src/agent_state.rs` parses — and it
  * comes from the session name, else the first user message, which is exactly what
  * pi's own resume list shows. A session with neither publishes nothing, so pi's
  * `π - <folder>` stands and the tab keeps its folder name instead of inventing a task.
  *
  * The second half is the record that lets a pi tab come back into its session after a
- * reboot (`src-tauri/crates/mt-core/src/pi_session.rs`): `<data dir>/pi-sessions/<pid>.json`,
+ * reboot (`crates/mt-core/src/pi_session.rs`): `<data dir>/pi-sessions/<pid>.json`,
  * written on every `session_start` and removed on `session_shutdown`. The run points
  * `MT_USER_DATA_DIR` at a throwaway directory first — the same override the app honours
  * and the e2e harness uses — so nothing lands in the real profile.
@@ -35,7 +35,7 @@ import multiTerminalsTitle, {
   type PiExtensionApi,
   type PiSessionEntry,
   type PiTitleContext,
-} from '../src-tauri/pi-title.ts'
+} from '../extensions/pi-title.ts'
 import { check, passedCount } from './check.ts'
 
 /** pi's own id shape, so a record in these checks looks like a real one. */

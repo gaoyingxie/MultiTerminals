@@ -1,5 +1,5 @@
 /**
- * Unit checks for `src-tauri/pi-subagents.ts`, the extension that republishes
+ * Unit checks for `extensions/pi-subagents.ts`, the extension that republishes
  * pi's background subagents into the RPC stream.
  *
  * The roster is the only thing this extension owns; the status frame around it
@@ -11,7 +11,7 @@
  * Run: node --experimental-strip-types tests/test-pi-status.ts
  */
 
-import { BackgroundRoster } from '../src-tauri/pi-subagents.ts'
+import { BackgroundRoster } from '../extensions/pi-subagents.ts'
 import { check, passedCount } from './check.ts'
 
 function expect(label: string, ok: boolean, detail = ''): void {

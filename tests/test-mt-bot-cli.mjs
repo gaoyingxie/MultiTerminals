@@ -6,7 +6,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
-const MT_BOT_SCRIPT = path.join(ROOT, 'src-tauri', 'mt-bot.mjs')
+const MT_BOT_SCRIPT = path.join(ROOT, 'extensions', 'mt-bot.mjs')
 
 function runCli(args, env) {
   return new Promise((resolve) => {

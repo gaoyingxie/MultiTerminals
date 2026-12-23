@@ -68,7 +68,7 @@ for (const file of report.files) console.log(`  ${String(file.size).padStart(9)}
 // The whole reason this package is a subdirectory and not the repository root: the
 // tarball should carry the app, not the source that builds it. Assert it rather than
 // trusting the `files` field, since a stray entry stays silent until someone looks.
-const unwanted = report.files.filter((file) => /^(src|src-tauri|tests|docs|scripts|\.agent|\.claude)\//.test(file.path))
+const unwanted = report.files.filter((file) => /^(src|crates|plugins|daemon|protocol|extensions|conpty|icons|nsis|tests|docs|scripts|\.agent|\.claude)\//.test(file.path))
 if (unwanted.length > 0) {
   console.error(`\nrefusing to publish: the tarball carries source paths (${unwanted.map((f) => f.path).join(', ')})`)
   process.exit(1)

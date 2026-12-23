@@ -9,26 +9,15 @@ dist/
 # that can be stale — the one that ships must be the one `npm run build` just produced.
 npm/*.exe
 
-# Rust build output. `target/` is gigabytes of build output; `gen/` is the
-# capability schema tauri-build regenerates on every build.
-src-tauri/target/
-src-tauri/gen/
+# Rust build output. `target/` is gigabytes of build output.
+/target/
 
-# The daemon as `bundle.externalBin` wants it: `daemon-<target-triple>.exe`, put
-# there by `npm run build:daemon` (which `beforeBuildCommand` runs). Generated
-# rather than committed: a checked-in copy that ships last week's daemon is stale.
-src-tauri/binaries/
-
-# Generated shim output. Never committed: a checked-in copy can go stale and no
-# longer match what the build produces.
-src-tauri/shim/
-
-# Icon output derived from src-tauri/icons/icon.svg. The generator went with the Electron
+# Icon output derived from icons/icon.svg. The generator went with the Electron
 # build (README, "应用图标是怎么生成的"), so what is ignored here is the extra sizes
 # it used to emit. The source of record — icon.svg — stays committed, and so do
 # icon.ico and icon.png, so a fresh clone can package without regenerating first.
-src-tauri/icons/generated/
-src-tauri/icons/icon-sheet.png
+/icons/generated/
+/icons/icon-sheet.png
 
 # tsc writes these despite noEmit when composite is on
 *.tsbuildinfo

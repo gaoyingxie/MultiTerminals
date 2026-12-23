@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="src-tauri/icons/icon.png" alt="MultiTerminals 图标" width="64" valign="middle" /></a> MultiTerminals
+  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="icons/icon.png" alt="MultiTerminals 图标" width="64" valign="middle" /></a> MultiTerminals
 </h1>
 
 <p align="center">
@@ -109,10 +109,10 @@ npm run build   # 输出 release\MultiTerminals_<version>_x64-setup.exe 与 SHA2
 npm run verify  # 纯 Node 测试 + typecheck
 ```
 
-开发运行窗口：`cargo run -p multiterminals --manifest-path src-tauri/Cargo.toml`。打包与发布脚本见 [AGENTS.md](AGENTS.md)。
+开发运行窗口：`cargo run -p multiterminals`。打包与发布脚本见 [AGENTS.md](AGENTS.md)。
 
 </details>
 
 ## 许可证
 
-MultiTerminals 以 [MIT License](LICENSE) 开源。内置的 ConPTY 二进制来自 Microsoft 的 MIT 许可包，未做修改直接分发；上游声明见 [src-tauri/conpty/NOTICE.txt](src-tauri/conpty/NOTICE.txt)。
+MultiTerminals 以 [MIT License](LICENSE) 开源。内置的 ConPTY 二进制来自 Microsoft 的 MIT 许可包，未做修改直接分发；上游声明见 [conpty/NOTICE.txt](conpty/NOTICE.txt)。

@@ -10,7 +10,7 @@ import piReadonlyGate, {
   evaluateToolCall,
   memoryPathAllowed,
   parseExecutionPolicy,
-} from '../src-tauri/pi-readonly-gate.ts'
+} from '../extensions/pi-readonly-gate.ts'
 
 function withEnv(
   vars: Record<string, string | undefined>,
@@ -46,11 +46,11 @@ test('commandAllowed permits safe git, gh, search, and wrapped read-only command
   const allowed = [
     'git status',
     'git status --short --branch',
-    'git -C src-tauri status',
+    'git -C crates status',
     'git --no-pager log -n 5 --oneline',
     'git log -n 5 --format="%h %s"',
     'git show HEAD --stat',
-    'git show HEAD:src-tauri/Cargo.toml',
+    'git show HEAD:Cargo.toml',
     'git diff --stat',
     'git diff --stat HEAD~1',
     'git branch',
@@ -77,7 +77,7 @@ test('commandAllowed permits safe git, gh, search, and wrapped read-only command
     'where git',
     'which rg',
     'ls -la src',
-    'dir src-tauri',
+    'dir crates',
     'cat README.md',
     'head -n 20 README.md',
     'tail -n 20 README.md',

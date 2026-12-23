@@ -206,7 +206,7 @@ function runLiveAgent({ agent, cwd, prompt, readOnly, botHome, timeoutMs }) {
     cmd = process.platform === 'win32' ? 'pi.cmd' : 'pi'
     args = ['--no-session', '-p', prompt]
     if (readOnly) {
-      const gatePath = join(REPO_ROOT, 'src-tauri', 'pi-readonly-gate.ts')
+      const gatePath = join(REPO_ROOT, 'extensions', 'pi-readonly-gate.ts')
       args = ['-e', gatePath, ...args]
     }
   } else if (agent === 'claude') {

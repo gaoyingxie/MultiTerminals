@@ -1,5 +1,5 @@
 /**
- * Unit checks for `src-tauri/pi-chat.ts`, the pi extension that writes the journal
+ * Unit checks for `extensions/pi-chat.ts`, the pi extension that writes the journal
  * the chat view reads.
  *
  * The extension is pure except for the filesystem, and the filesystem half is the
@@ -30,7 +30,7 @@ import {
   snapshotEntries,
   tailEntries,
   type PiChatContext,
-} from '../src-tauri/pi-chat.ts'
+} from '../extensions/pi-chat.ts'
 import { check, passedCount } from './check.ts'
 
 const SESSION_ID = '01a17c10-face-76ed-b4d0-0a0bf6290086'

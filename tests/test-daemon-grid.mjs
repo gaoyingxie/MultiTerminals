@@ -1,7 +1,7 @@
 // The grid a client asks for is the grid the pty ends up with — including for a
 // session the daemon already held.
 //
-//   cd src-tauri && cargo build -p multiterminals-daemon
+//   cargo build -p multiterminals-daemon
 //   node tests/test-daemon-grid.mjs
 //
 // Why this is its own suite: it is the one part of the open-a-terminal handshake
@@ -54,7 +54,7 @@ const projectRoot = path.resolve(here, '..')
 /**
  * The daemon this run floods.
  *
- *   npm run test:daemon-grid    # `src-tauri/target/debug/multiterminals-daemon.exe`
+ *   npm run test:daemon-grid    # `target/debug/multiterminals-daemon.exe`
  *
  * No app and no shell are involved — this suite IS a daemon client, which is why it is the
  * scale test the migration's phase 1 asks for ("8 terminals streaming at once: nothing crashes, nothing drops"). It used to
@@ -63,7 +63,7 @@ const projectRoot = path.resolve(here, '..')
  */
 const daemonEntry =
   process.env.MT_DAEMON_EXE ??
-  path.join(projectRoot, 'src-tauri', 'target', 'debug', 'multiterminals-daemon.exe')
+  path.join(projectRoot, 'target', 'debug', 'multiterminals-daemon.exe')
 
 /**
  * Windows PowerShell, by absolute path.
@@ -149,7 +149,7 @@ const grid = (g) => (g === null ? 'no answer' : `${g.cols}x${g.rows}`)
 async function main() {
   if (!existsSync(daemonEntry)) {
     console.error(
-      `no daemon at ${daemonEntry} — run: cd src-tauri && cargo build -p multiterminals-daemon`,
+      `no daemon at ${daemonEntry} — run: cargo build -p multiterminals-daemon`,
     )
     process.exit(1)
   }

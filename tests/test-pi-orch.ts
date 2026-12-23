@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import piOrch, { buildGuidance } from '../src-tauri/pi-orch.ts'
+import piOrch, { buildGuidance } from '../extensions/pi-orch.ts'
 
 test('buildGuidance returns coordinator and worker prompts and ignores unknown roles', () => {
   const coord = buildGuidance('coordinator', 'node "C:\\data\\mt-orch.mjs"')

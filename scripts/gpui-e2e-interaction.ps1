@@ -28,14 +28,13 @@ if (-not $AllowVisibleWindow) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$srcTauri = Join-Path $root 'src-tauri'
 $out = if ([string]::IsNullOrWhiteSpace($OutDir)) { Join-Path $root 'docs\gpui-e2e' } else { $OutDir }
-$targetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { Join-Path $srcTauri 'target' } else { $env:CARGO_TARGET_DIR }
+$targetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { Join-Path $root 'target' } else { $env:CARGO_TARGET_DIR }
 $appExe = Join-Path $targetDir 'debug\multiterminals.exe'
 $daemonExe = Join-Path $targetDir 'debug\multiterminals-daemon.exe'
 
 if (-not $NoBuild) {
-  Push-Location $srcTauri
+  Push-Location $root
   try {
     & cargo build -p multiterminals -p multiterminals-daemon --locked --offline
     $buildCode = $LASTEXITCODE

@@ -9,14 +9,14 @@
 //   1. cargo build --release -p multiterminals (the thin root package around mt-gpui-app;
 //      its target/release/multiterminals.exe is the production binary)
 //      (and -p multiterminals-daemon when the release daemon is missing)
-//   2. stages the installed layout in src-tauri/target/release/nsis/gpui:
+//   2. stages the installed layout in target/release/nsis/gpui:
 //        MultiTerminals.exe   <- multiterminals.exe
 //        daemon.exe           <- multiterminals-daemon.exe
 //        conpty/{conpty.dll,OpenConsole.exe,NOTICE.txt}
 //        installer.nsi + utils.nsh + BOM-prefixed English.nsh / SimpChinese.nsh
 //        installer-defines.nsh (version, staged paths, icon, output path)
 //   3. finds makensis (MAKENSIS env -> PATH -> %LOCALAPPDATA%\tauri\NSIS\Bin)
-//      and compiles it into src-tauri/target/release/bundle/nsis/
+//      and compiles it into target/release/bundle/nsis/
 //        MultiTerminals_<version>_x64-setup.exe
 //   4. reuses scripts/collect-release.mjs to copy the installer and SHA256-<ver>.txt
 //      into release/, keeping the existing npm/update contract intact.
@@ -28,9 +28,8 @@ import { fileURLToPath } from 'node:url'
 import { collectRelease } from './collect-release.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
-const srcTauri = path.join(projectRoot, 'src-tauri')
-const releaseDir = path.join(srcTauri, 'target', 'release')
-const nsisSourceDir = path.join(srcTauri, 'nsis')
+const releaseDir = path.join(projectRoot, 'target', 'release')
+const nsisSourceDir = path.join(projectRoot, 'nsis')
 const stageDir = path.join(releaseDir, 'nsis', 'gpui')
 const bundleDir = path.join(releaseDir, 'bundle', 'nsis')
 
@@ -152,14 +151,14 @@ function buildBinaries({ skipBuild }) {
   }
 
   console.log('Building the GPUI release binary (multiterminals)...')
-  run('cargo', ['build', '--release', '-p', 'multiterminals'], { cwd: srcTauri })
+  run('cargo', ['build', '--release', '-p', 'multiterminals'], { cwd: projectRoot })
   requireFile(app)
 
   if (existsSync(daemon)) {
     console.log(`Reusing existing daemon release binary: ${daemon}`)
   } else {
     console.log('Building the release daemon (missing from target/release)...')
-    run('cargo', ['build', '--release', '-p', 'multiterminals-daemon'], { cwd: srcTauri })
+    run('cargo', ['build', '--release', '-p', 'multiterminals-daemon'], { cwd: projectRoot })
     requireFile(daemon)
   }
   return { app, daemon }
@@ -187,10 +186,10 @@ function main() {
 
   const { app, daemon } = buildBinaries({ skipBuild })
 
-  const conptyDir = path.join(projectRoot, 'src-tauri', 'conpty')
+  const conptyDir = path.join(projectRoot, 'conpty')
   const conptyFiles = ['conpty.dll', 'OpenConsole.exe', 'NOTICE.txt']
   for (const name of conptyFiles) requireFile(path.join(conptyDir, name), 'bundled ConPTY resources are incomplete')
-  const icon = requireFile(path.join(srcTauri, 'icons', 'icon.ico'), 'installer icon is missing')
+  const icon = requireFile(path.join(projectRoot, 'icons', 'icon.ico'), 'installer icon is missing')
 
   console.log(`Staging installer files in ${stageDir}`)
   rmSync(stageDir, { recursive: true, force: true })

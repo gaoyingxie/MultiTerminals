@@ -19,8 +19,8 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const read = (...parts) => readFileSync(path.join(projectRoot, ...parts), 'utf8')
 const currentVersion = JSON.parse(read('package.json')).version
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const nsi = read('src-tauri', 'nsis', 'installer.nsi')
-const utils = read('src-tauri', 'nsis', 'utils.nsh')
+const nsi = read('nsis', 'installer.nsi')
+const utils = read('nsis', 'utils.nsh')
 const npmCli = read('npm', 'bin', 'multi-terminals.mjs')
 
 let checks = 0
@@ -116,13 +116,13 @@ check('installer waits out a lingering app and retries the main exe replacement'
 })
 
 check('update helper waits for the app PID and preserves a failed staging directory', () => {
-  const update = read('src-tauri', 'crates', 'mt-core', 'src', 'update.rs')
+  const update = read('crates', 'mt-core', 'src', 'update.rs')
   assert.ok(update.includes('Wait-Process -Id {pid} -Timeout 30'))
   assert.ok(!update.split('#[cfg(test)]')[0].includes('Start-Sleep -Milliseconds 2500'))
   assert.ok(update.includes('installer failed with exit code $($p.ExitCode); keeping staged installer'))
   assert.ok(update.includes('if ($ok) {{'))
   assert.ok(update.includes('try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}'))
-  const app = read('src-tauri', 'crates', 'mt-gpui-app', 'src', 'app.rs')
+  const app = read('crates', 'mt-gpui-app', 'src', 'app.rs')
   assert.ok(app.includes('let installing = matches!(phase, UpdatePhase::Installing { .. });'))
   assert.ok(app.includes('if out.send(AppMessage::UpdatePhase(phase)).is_err() || installing {'))
 })
@@ -144,8 +144,8 @@ check('language staging fills placeholder and adds exactly one BOM', () => {
   assert.ok(!once.includes('{{product_name}}'))
   assert.equal(prepareLanguageFile(once), once)
   // The checked-in language files stay BOM-less; only the staged copies get the BOM.
-  assert.ok(!read('src-tauri', 'nsis', 'English.nsh').startsWith('\uFEFF'))
-  assert.ok(!read('src-tauri', 'nsis', 'SimpChinese.nsh').startsWith('\uFEFF'))
+  assert.ok(!read('nsis', 'English.nsh').startsWith('\uFEFF'))
+  assert.ok(!read('nsis', 'SimpChinese.nsh').startsWith('\uFEFF'))
 })
 
 
@@ -159,14 +159,14 @@ check('package-gpui builds the default multiterminals binary and stages it as Mu
 })
 
 check('root multiterminals package is a thin GPUI entry with no Tauri deps', () => {
-  const manifest = read('src-tauri', 'Cargo.toml')
+  const manifest = read('Cargo.toml')
   const pkgSection = manifest.slice(manifest.indexOf('[package]'), manifest.indexOf('[dependencies]'))
   assert.match(pkgSection, /name = "multiterminals"/)
   assert.ok(pkgSection.includes(`version = "${currentVersion}"`))
   const nonComment = manifest.split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).join('\n')
-  assert.ok(!/tauri/i.test(nonComment), 'src-tauri/Cargo.toml still depends on tauri')
+  assert.ok(!/tauri/i.test(nonComment), 'Cargo.toml still depends on tauri')
   assert.ok(manifest.includes('mt-gpui-app = { path = "crates/mt-gpui-app" }'))
-  const main = read('src-tauri', 'src', 'main.rs')
+  const main = read('src', 'main.rs')
   assert.ok(main.includes('mt_gpui_app::app::run'))
   assert.ok(main.includes('"usage: multiterminals [--smoke]"'))
   assert.ok(main.includes('--smoke'))
@@ -190,20 +190,20 @@ check('version manifests agree across package.json, npm, Cargo and changelog', (
   const version = escapeRegExp(currentVersion)
   assert.match(currentVersion, /^\d+\.\d+\.\d+$/)
   assert.equal(JSON.parse(read('npm', 'package.json')).version, currentVersion)
-  assert.equal(readVersion('src-tauri/Cargo.toml'), currentVersion)
-  assert.equal(readVersion('src-tauri/crates/mt-gpui-app/Cargo.toml'), currentVersion)
-  assert.equal(readVersion('src-tauri/crates/mt-gpui-shell/Cargo.toml'), currentVersion)
-  assert.equal(readVersion('src-tauri/crates/mt-core/Cargo.toml'), currentVersion)
+  assert.equal(readVersion('Cargo.toml'), currentVersion)
+  assert.equal(readVersion('crates/mt-gpui-app/Cargo.toml'), currentVersion)
+  assert.equal(readVersion('crates/mt-gpui-shell/Cargo.toml'), currentVersion)
+  assert.equal(readVersion('crates/mt-core/Cargo.toml'), currentVersion)
   assert.match(
-    read('src-tauri', 'Cargo.lock'),
+    read('Cargo.lock'),
     new RegExp(`\\[\\[package\\]\\]\\r?\\nname = "multiterminals"\\r?\\nversion = "${version}"`),
   )
   assert.equal(JSON.parse(read('package-lock.json')).version, currentVersion)
   assert.match(read('npm', 'CHANGELOG.md'), new RegExp(`^## ${version}$`, 'm'))
 })
 
-check('src-tauri/icons/icon.ico is a valid multi-size Windows icon (16/32/48/256)', () => {
-  const ico = readFileSync(path.join(projectRoot, 'src-tauri', 'icons', 'icon.ico'))
+check('icons/icon.ico is a valid multi-size Windows icon (16/32/48/256)', () => {
+  const ico = readFileSync(path.join(projectRoot, 'icons', 'icon.ico'))
   assert.ok(ico.length >= 6, 'icon.ico is truncated')
   assert.equal(ico.readUInt16LE(0), 0, 'ICONDIR reserved must be 0')
   assert.equal(ico.readUInt16LE(2), 1, 'ICONDIR type must be 1 (ICO)')
@@ -226,8 +226,8 @@ check('src-tauri/icons/icon.ico is a valid multi-size Windows icon (16/32/48/256
   }
 })
 
-check('src-tauri/build.rs embeds icons/icon.ico as RT_GROUP_ICON (ID 1) into multiterminals.exe', () => {
-  const buildRs = read('src-tauri', 'build.rs')
+check('build.rs embeds icons/icon.ico as RT_GROUP_ICON (ID 1) into multiterminals.exe', () => {
+  const buildRs = read('build.rs')
   assert.ok(buildRs.includes('cargo:rerun-if-changed=icons/icon.ico'))
   assert.ok(buildRs.includes('const RT_ICON: u16 = 3'))
   assert.ok(buildRs.includes('const RT_GROUP_ICON: u16 = 14'))
@@ -236,14 +236,14 @@ check('src-tauri/build.rs embeds icons/icon.ico as RT_GROUP_ICON (ID 1) into mul
 })
 
 check('mt-gpui-app sets runtime Win32 window icons via WM_SETICON (ICON_BIG/ICON_SMALL)', () => {
-  const winIcon = read('src-tauri', 'crates', 'mt-gpui-app', 'src', 'app', 'win_icon.rs')
+  const winIcon = read('crates', 'mt-gpui-app', 'src', 'app', 'win_icon.rs')
   assert.ok(winIcon.includes('APP_ICON_RESOURCE_ID: u16 = 1'))
   assert.ok(winIcon.includes('LoadImageW'))
   assert.ok(winIcon.includes('WM_SETICON'))
   assert.ok(winIcon.includes('ICON_BIG'))
   assert.ok(winIcon.includes('ICON_SMALL'))
   assert.ok(winIcon.includes('SetClassLongPtrW'))
-  const appRs = read('src-tauri', 'crates', 'mt-gpui-app', 'src', 'app.rs')
+  const appRs = read('crates', 'mt-gpui-app', 'src', 'app.rs')
   assert.ok(appRs.includes('mod win_icon;'))
   assert.ok(appRs.includes('win_icon::apply_window_icon'))
 })

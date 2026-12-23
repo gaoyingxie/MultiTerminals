@@ -47,16 +47,16 @@ function cargoVersion(file) {
 }
 
 // The version lives in three manifests that all have to agree, and each one is load
-// bearing: `package.json` names the installer, `src-tauri/Cargo.toml` is the
+// bearing: `package.json` names the installer, `Cargo.toml` is the
 // `multiterminals` binary's manifest (and what `mt-core::runtime` / the update check
 // report at runtime), and `mt-gpui-app/Cargo.toml` is the GPUI shell binary.
 // (The old Tauri `tauri.conf.json` retired in Phase 5.)
 const manifests = [
   ['package.json', readJson(path.join(projectRoot, 'package.json')).version],
-  ['src-tauri/Cargo.toml', cargoVersion(path.join(projectRoot, 'src-tauri', 'Cargo.toml'))],
+  ['Cargo.toml', cargoVersion(path.join(projectRoot, 'Cargo.toml'))],
   [
-    'src-tauri/crates/mt-gpui-app/Cargo.toml',
-    cargoVersion(path.join(projectRoot, 'src-tauri', 'crates', 'mt-gpui-app', 'Cargo.toml')),
+    'crates/mt-gpui-app/Cargo.toml',
+    cargoVersion(path.join(projectRoot, 'crates', 'mt-gpui-app', 'Cargo.toml')),
   ],
 ]
 

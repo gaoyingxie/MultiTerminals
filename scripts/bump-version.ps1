@@ -12,11 +12,11 @@
 # rule does not cover (a 1.0.0, a jump past a rewrite).
 #
 # WHY THESE FILES. `scripts/sync-npm-package.mjs` refuses to pack while
-# package.json / src-tauri/Cargo.toml / src-tauri/crates/mt-gpui-app/Cargo.toml
+# package.json / Cargo.toml / crates/mt-gpui-app/Cargo.toml
 # disagree, so bumping one of them alone is a release that cannot be built.
 # npm/package.json is the manifest that is actually published, and it carries its
 # own copy. mt-gpui-shell and mt-core carry the version the update check and
-# runtime report, and src-tauri/Cargo.lock holds all four package versions: cargo
+# runtime report, and Cargo.lock holds all four package versions: cargo
 # writes them back on the next build, so leaving them alone turns one bump into
 # two unrelated diffs.
 #
@@ -101,14 +101,14 @@ $checksumPattern = '(SHA256-)' + $escaped + '(\.txt)'
 $edits = @(
   @{ File = 'package.json';                              Pattern = $json;              Replacement = $manifestReplacement }
   @{ File = 'npm/package.json';                          Pattern = $json;              Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/Cargo.toml';                      Pattern = $cargo;             Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/crates/mt-gpui-app/Cargo.toml';   Pattern = $cargo;             Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/crates/mt-gpui-shell/Cargo.toml'; Pattern = $cargo;             Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/crates/mt-core/Cargo.toml';       Pattern = $cargo;             Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/Cargo.lock'; Pattern = '(name = "multiterminals"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/Cargo.lock'; Pattern = '(name = "mt-core"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/Cargo.lock'; Pattern = '(name = "mt-gpui-app"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
-  @{ File = 'src-tauri/Cargo.lock'; Pattern = '(name = "mt-gpui-shell"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
+  @{ File = 'Cargo.toml';                      Pattern = $cargo;             Replacement = $manifestReplacement }
+  @{ File = 'crates/mt-gpui-app/Cargo.toml';   Pattern = $cargo;             Replacement = $manifestReplacement }
+  @{ File = 'crates/mt-gpui-shell/Cargo.toml'; Pattern = $cargo;             Replacement = $manifestReplacement }
+  @{ File = 'crates/mt-core/Cargo.toml';       Pattern = $cargo;             Replacement = $manifestReplacement }
+  @{ File = 'Cargo.lock'; Pattern = '(name = "multiterminals"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
+  @{ File = 'Cargo.lock'; Pattern = '(name = "mt-core"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
+  @{ File = 'Cargo.lock'; Pattern = '(name = "mt-gpui-app"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
+  @{ File = 'Cargo.lock'; Pattern = '(name = "mt-gpui-shell"\r?\nversion = ")' + $escaped + '"'; Replacement = $manifestReplacement }
   @{ File = 'README.md';          Pattern = $installerPattern; Replacement = $readmeReplacement }
   @{ File = 'README.md';          Pattern = $checksumPattern;  Replacement = $readmeReplacement }
   @{ File = 'README.zh-CN.md';    Pattern = $installerPattern; Replacement = $readmeReplacement }

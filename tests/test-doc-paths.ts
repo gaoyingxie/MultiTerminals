@@ -16,10 +16,10 @@ const HISTORICAL = '当时的路径'
 
 /** A path-shaped token in prose: repository paths, root files, and root-level batch scripts. */
 const PATH_IN_PROSE =
-  /(?:^|[\s`([<*])(?:\.\\)?((?:src|src-tauri|tests|scripts|docs|npm|\.agent|\.claude)\/[A-Za-z0-9._/-]+|(?:package\.json|package-lock\.json|rust-toolchain\.toml|LICENSE|[A-Za-z0-9_-]+\.bat))/g
+  /(?:^|[\s`([<*])(?:\.\\)?((?:src|crates|plugins|daemon|protocol|extensions|conpty|icons|nsis|tests|scripts|docs|npm|\.agent|\.claude)\/[A-Za-z0-9._/-]+|(?:package\.json|package-lock\.json|rust-toolchain\.toml|LICENSE|[A-Za-z0-9_-]+\.bat))/g
 
 /** Paths produced by the build, so a clean checkout does not have them. */
-const GENERATED = /^(?:src-tauri\/target|src-tauri\/\.cache|\.cache|node_modules|release|dist)\//
+const GENERATED = /^(?:target|\.cache|node_modules|release|dist)\//
 
 export function stalePathsIn(
   doc: string,
@@ -139,11 +139,11 @@ const missingScripts = texts.flatMap(([doc, text]) => missingNpmScriptsIn(doc, t
 const brokenLinks = texts.flatMap(([doc, text]) =>
   brokenLinksIn(doc, text, (repoPath) => existsSync(join(ROOT, normalize(repoPath)))),
 )
-const rootCargo = readFileSync(join(ROOT, 'src-tauri', 'Cargo.toml'), 'utf8')
+const rootCargo = readFileSync(join(ROOT, 'Cargo.toml'), 'utf8')
 const memberList = /members\s*=\s*\[([^\]]+)\]/s.exec(rootCargo)?.[1] ?? ''
 const cargoPackages = new Set(['multiterminals'])
 for (const match of memberList.matchAll(/"([^"]+)"/g)) {
-  const manifest = readFileSync(join(ROOT, 'src-tauri', match[1], 'Cargo.toml'), 'utf8')
+  const manifest = readFileSync(join(ROOT, match[1], 'Cargo.toml'), 'utf8')
   const name = /^name\s*=\s*"([^"]+)"/m.exec(manifest)?.[1]
   if (name) cargoPackages.add(name)
 }
@@ -197,9 +197,9 @@ const spy = (token: string) => {
   }
 }
 check('a path that exists is not reported, and was actually looked up', () => {
-  const probe = spy('src-tauri/src/main.rs')
-  assert.deepEqual(stalePathsIn('d.md', 'see `src-tauri/src/main.rs:12`', probe.known), [])
-  assert.deepEqual(probe.seen, ['src-tauri/src/main.rs'])
+  const probe = spy('src/main.rs')
+  assert.deepEqual(stalePathsIn('d.md', 'see `src/main.rs:12`', probe.known), [])
+  assert.deepEqual(probe.seen, ['src/main.rs'])
 })
 check('root-level batch scripts are reported and present ones are looked up', () => {
   const probe = spy('publish-npm.bat')
@@ -216,20 +216,20 @@ check('a generated path is skipped while prose paths are still checked', () =>
   assert.deepEqual(
     stalePathsIn(
       'd.md',
-      'src-tauri/target/release/multiterminals.exe\nsrc-tauri/gone.rs',
+      'target/release/multiterminals.exe\nsrc/gone.rs',
       () => false,
     ),
-    ['d.md:2  src-tauri/gone.rs'],
+    ['d.md:2  src/gone.rs'],
   ),
 )
 check('a URL and a Windows path are not repository paths', () =>
   assert.deepEqual(
     stalePathsIn(
       'd.md',
-      'https://example.com/src/a.ts and C:\\src\\a.ts\nsrc-tauri/gone.rs',
+      'https://example.com/src/a.ts and C:\\src\\a.ts\ndaemon/gone.rs',
       () => false,
     ),
-    ['d.md:2  src-tauri/gone.rs'],
+    ['d.md:2  daemon/gone.rs'],
   ),
 )
 check('missing npm scripts are reported and present ones are quiet', () => {

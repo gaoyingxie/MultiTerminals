@@ -5,6 +5,6 @@
   "max_oversized_files": 1,
   "max_file_lines": 2728,
   "file_lines": {
-    "src-tauri/plugins/mt-plugin-bots/src/tests.rs": 2728
+    "plugins/mt-plugin-bots/src/tests.rs": 2728
   }
 }

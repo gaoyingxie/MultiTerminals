@@ -9,9 +9,9 @@ rem   bump-version.bat 1.0.0         set an explicit version
 rem   bump-version.bat --no-pause    do not wait for a key at the end
 rem
 rem It rewrites the version only, in the files that have to agree:
-rem package.json, npm\package.json, src-tauri\Cargo.toml,
-rem src-tauri\crates\mt-gpui-app\Cargo.toml, mt-gpui-shell and mt-core
-rem Cargo.toml plus their entries in src-tauri\Cargo.lock, and the installer
+rem package.json, npm\package.json, Cargo.toml,
+rem crates\mt-gpui-app\Cargo.toml, mt-gpui-shell and mt-core
+rem Cargo.toml plus their entries in Cargo.lock, and the installer
 rem filenames in README.md and README.zh-CN.md. Nothing is built, committed or
 rem published: the changelog, commit and build stay manual steps.
 rem
@@ -99,9 +99,9 @@ echo     bump-version.bat ^<version^>     set an explicit version, e.g. 1.0.0
 echo     bump-version.bat --dry-run     print the edits without writing them
 echo     bump-version.bat --no-pause    skip the final "press any key"
 echo.
-echo   Files touched: package.json, npm\package.json, src-tauri\Cargo.toml,
-echo   src-tauri\crates\mt-gpui-app\Cargo.toml, mt-gpui-shell/Cargo.toml,
-echo   mt-core/Cargo.toml, src-tauri\Cargo.lock, README.md, README.zh-CN.md.
+echo   Files touched: package.json, npm\package.json, Cargo.toml,
+echo   crates\mt-gpui-app\Cargo.toml, mt-gpui-shell/Cargo.toml,
+echo   mt-core/Cargo.toml, Cargo.lock, README.md, README.zh-CN.md.
 echo.
 call :wait
 exit /b 0

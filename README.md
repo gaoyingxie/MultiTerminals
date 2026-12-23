@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="src-tauri/icons/icon.png" alt="MultiTerminals" width="64" valign="middle" /></a> MultiTerminals
+  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="icons/icon.png" alt="MultiTerminals" width="64" valign="middle" /></a> MultiTerminals
 </h1>
 
 <p align="center">
@@ -109,10 +109,10 @@ npm run build   # release\MultiTerminals_<version>_x64-setup.exe + SHA256-<versi
 npm run verify  # pure-Node tests + typecheck
 ```
 
-Dev window: `cargo run -p multiterminals --manifest-path src-tauri/Cargo.toml`. Packaging and release scripts are documented in [AGENTS.md](AGENTS.md).
+Dev window: `cargo run -p multiterminals`. Packaging and release scripts are documented in [AGENTS.md](AGENTS.md).
 
 </details>
 
 ## License
 
-MultiTerminals is released under the [MIT License](LICENSE). Bundled ConPTY binaries are redistributed unmodified from Microsoft's MIT-licensed package; see [src-tauri/conpty/NOTICE.txt](src-tauri/conpty/NOTICE.txt).
+MultiTerminals is released under the [MIT License](LICENSE). Bundled ConPTY binaries are redistributed unmodified from Microsoft's MIT-licensed package; see [conpty/NOTICE.txt](conpty/NOTICE.txt).

@@ -54,14 +54,13 @@ if (-not $AllowVisibleWindow) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
-$tauri = Join-Path $root 'src-tauri'
 
 if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-  $targetDir = Join-Path $tauri 'target'
+  $targetDir = Join-Path $root 'target'
 } elseif ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
   $targetDir = $env:CARGO_TARGET_DIR
 } else {
-  $targetDir = Join-Path $tauri $env:CARGO_TARGET_DIR
+  $targetDir = Join-Path $root $env:CARGO_TARGET_DIR
 }
 $releaseDir = Join-Path $targetDir 'release'
 $examplesDir = Join-Path $releaseDir 'examples'
@@ -121,7 +120,7 @@ function Wait-Captured($cap, [int]$timeoutMs) {
 
 if (-not $NoBuild) {
   Write-Host 'Building release app and perf examples (offline, locked)...'
-  Push-Location $tauri
+  Push-Location $root
   try {
     & cargo build --release -p multiterminals --locked --offline
     if ($LASTEXITCODE -ne 0) { throw "cargo build -p multiterminals failed (exit $LASTEXITCODE)" }

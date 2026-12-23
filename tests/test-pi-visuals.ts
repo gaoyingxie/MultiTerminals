@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import piVisuals, { buildAskingGuidance, buildVisualsGuidance } from '../src-tauri/pi-visuals.ts'
+import piVisuals, { buildAskingGuidance, buildVisualsGuidance } from '../extensions/pi-visuals.ts'
 
 test('buildVisualsGuidance returns compact inline visual prompt and ignores blank dirs', () => {
   const dir = 'C:\\Users\\alice\\AppData\\Roaming\\MultiTerminals\\chat-visuals\\sess-1234'

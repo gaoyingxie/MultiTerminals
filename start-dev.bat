@@ -65,7 +65,7 @@ if errorlevel 1 (
 )
 
 rem Dev gets a data directory of its own. The shell allows ONE instance per data
-rem directory (src-tauri/crates/mt-core/src/single_instance.rs), and dev used to take
+rem directory (crates/mt-core/src/single_instance.rs), and dev used to take
 rem the default profile — the same one the installed app uses. With MultiTerminals
 rem already running, a dev launch found that profile claimed, asked the existing
 rem window to come forward and exited 0. The separate profile also keeps a dev
@@ -102,7 +102,7 @@ if not exist "%MT_USER_DATA_DIR%\workspace.json" (
 
 rem `call` matters: without it, control never returns to this script and the
 rem error check below would never run.
-call cargo.exe run -p multiterminals --manifest-path src-tauri\Cargo.toml
+call cargo.exe run -p multiterminals
 set "code=%ERRORLEVEL%"
 
 echo.

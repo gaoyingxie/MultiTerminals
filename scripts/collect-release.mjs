@@ -7,7 +7,7 @@ const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 
 export function collectRelease({ builtAfter = 0 } = {}) {
   const { version } = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8'))
-  const source = path.join(projectRoot, 'src-tauri', 'target', 'release', 'bundle', 'nsis')
+  const source = path.join(projectRoot, 'target', 'release', 'bundle', 'nsis')
   const installers = readdirSync(source).filter((name) =>
     name.startsWith(`MultiTerminals_${version}_`) && name.endsWith('-setup.exe') &&
     statSync(path.join(source, name)).isFile() &&

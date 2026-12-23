@@ -84,10 +84,10 @@ const trackedFiles = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'u
   .split(/\r?\n/)
   .filter(Boolean)
 
-const rootManifest = parseCargoManifest(read('src-tauri/Cargo.toml'))
+const rootManifest = parseCargoManifest(read('Cargo.toml'))
 const memberManifests = new Map(
   rootManifest.members.map((member) => {
-    const rel = `src-tauri/${member}/Cargo.toml`
+    const rel = `${member}/Cargo.toml`
     return [member, parseCargoManifest(read(rel))]
   }),
 )
@@ -131,7 +131,7 @@ check('root package depends only on mt-gpui-app and never enables panic=abort', 
 
 check('the retired Tauri / Electron / renderer stack has no tracked files or deps', () => {
   for (const file of trackedFiles) {
-    assert.ok(!/^(?:src\/(?:renderer|plugins|shared)\/|src-tauri\/(?:tauri\.conf\.json|capabilities\/|shim\/)|vite\.config\.)/.test(file), `retired path tracked: ${file}`)
+    assert.ok(!/^(?:src\/(?:renderer|plugins|shared)\/|src-tauri\/|vite\.config\.)/.test(file), `retired path tracked: ${file}`)
     assert.ok(!/\.(?:tsx|vue)$/.test(file), `retired UI source tracked: ${file}`)
   }
   const rootPkg = JSON.parse(read('package.json'))

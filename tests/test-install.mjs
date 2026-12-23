@@ -39,7 +39,7 @@ const projectRoot = path.resolve(here, '..')
 const version = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version
 const installerName = `MultiTerminals_${version}_x64-setup.exe`
 
-const release = path.join(projectRoot, 'src-tauri', 'target', 'release')
+const release = path.join(projectRoot, 'target', 'release')
 const stage = path.join(release, 'nsis', 'gpui')
 const releaseDir = path.join(projectRoot, 'release')
 const installer = path.join(releaseDir, installerName)
@@ -163,7 +163,7 @@ check(
 )
 
 // ---- 5. private daemon copy contract (mt-core::runtime) ----------------------
-const runtimeSource = readFileSync(path.join(projectRoot, 'src-tauri', 'crates', 'mt-core', 'src', 'runtime.rs'), 'utf8')
+const runtimeSource = readFileSync(path.join(projectRoot, 'crates', 'mt-core', 'src', 'runtime.rs'), 'utf8')
 check(
   'mt-core runtime still copies daemon.exe + conpty/ into <data>/runtime/<version>/',
   runtimeSource.includes('const BUNDLED_NAME: &str = "daemon.exe"') &&
@@ -177,7 +177,7 @@ check(
 )
 
 // ---- 6. self-update shutdown/kill/replace contract --------------------------
-const updateSource = readFileSync(path.join(projectRoot, 'src-tauri', 'crates', 'mt-core', 'src', 'update.rs'), 'utf8')
+const updateSource = readFileSync(path.join(projectRoot, 'crates', 'mt-core', 'src', 'update.rs'), 'utf8')
 check(
   'update helper waits for the current PID and keeps a failed install staged for retry',
   updateSource.includes('Wait-Process -Id {pid} -Timeout 30') &&
@@ -186,8 +186,8 @@ check(
     updateSource.includes('if ($ok) {{') &&
     updateSource.includes('try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}'),
 )
-const utilsNsh = readFileSync(path.join(projectRoot, 'src-tauri', 'nsis', 'utils.nsh'), 'utf8')
-const installerNsi = readFileSync(path.join(projectRoot, 'src-tauri', 'nsis', 'installer.nsi'), 'utf8')
+const utilsNsh = readFileSync(path.join(projectRoot, 'nsis', 'utils.nsh'), 'utf8')
+const installerNsi = readFileSync(path.join(projectRoot, 'nsis', 'installer.nsi'), 'utf8')
 check(
   'NSIS app check retries taskkill instead of aborting after one 500ms poll',
   utilsNsh.includes('kill_loop_${UniqueID}') &&
@@ -202,7 +202,7 @@ check(
     installerNsi.includes('IfErrors 0 +2') &&
     installerNsi.includes('Abort "Could not write ${MAINBINARYNAME}.exe"'),
 )
-const appSource = readFileSync(path.join(projectRoot, 'src-tauri', 'crates', 'mt-gpui-app', 'src', 'app.rs'), 'utf8')
+const appSource = readFileSync(path.join(projectRoot, 'crates', 'mt-gpui-app', 'src', 'app.rs'), 'utf8')
 check(
   'update worker finishes its spawn_blocking task once Installing is handed to the UI',
   appSource.includes('let installing = matches!(phase, UpdatePhase::Installing { .. });') &&
