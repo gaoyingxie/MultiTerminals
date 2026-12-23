@@ -103,6 +103,30 @@ check('installer keeps currentUser registry, shortcuts, silent and /UPDATE contr
   assert.ok(nsi.includes('Section Uninstall'))
 })
 
+check('installer waits out a lingering app and retries the main exe replacement', () => {
+  assert.ok(utils.includes('kill_loop_${UniqueID}'))
+  assert.ok(utils.includes('IntOp $R4 $R4 + 1'))
+  assert.ok(utils.includes('${If} $R4 < 60'))
+  assert.ok(utils.includes(`'"$SYSDIR\\taskkill.exe" /IM "\${executableName}" /F'`))
+  assert.ok(utils.includes(`'cmd /c tasklist /FI "IMAGENAME eq \${executableName}" /NH | "$SYSDIR\\find.exe" /I "\${executableName}" >nul'`))
+  assert.ok(nsi.includes('wait_app_file_unlocked:'))
+  assert.ok(nsi.includes('SetFileAttributes "$INSTDIR\\${MAINBINARYNAME}.exe" NORMAL'))
+  assert.ok(nsi.includes('IfErrors 0 +2'))
+  assert.ok(nsi.includes('Abort "Could not write ${MAINBINARYNAME}.exe"'))
+})
+
+check('update helper waits for the app PID and preserves a failed staging directory', () => {
+  const update = read('src-tauri', 'crates', 'mt-core', 'src', 'update.rs')
+  assert.ok(update.includes('Wait-Process -Id {pid} -Timeout 30'))
+  assert.ok(!update.split('#[cfg(test)]')[0].includes('Start-Sleep -Milliseconds 2500'))
+  assert.ok(update.includes('installer failed with exit code $($p.ExitCode); keeping staged installer'))
+  assert.ok(update.includes('if ($ok) {{'))
+  assert.ok(update.includes('try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}'))
+  const app = read('src-tauri', 'crates', 'mt-gpui-app', 'src', 'app.rs')
+  assert.ok(app.includes('let installing = matches!(phase, UpdatePhase::Installing { .. });'))
+  assert.ok(app.includes('if out.send(AppMessage::UpdatePhase(phase)).is_err() || installing {'))
+})
+
 check('installed app exe matches npm CLI APP_EXE case-insensitively', () => {
   const mainName = /!define MAINBINARYNAME "([^"]+)"/.exec(nsi)?.[1]
   const appExe = /const APP_EXE = '([^']+)'/.exec(npmCli)?.[1]

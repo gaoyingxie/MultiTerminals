@@ -58,6 +58,10 @@
   ${IfThen} $PassiveMode != 1 ${|} MessageBox MB_OKCANCEL "$R2" IDOK kill_${UniqueID} IDCANCEL cancel_${UniqueID} ${|}
 
   kill_${UniqueID}:
+    ; A healthy app dies immediately, but a crashed one can stay listed while
+    ; Windows Error Reporting writes its dump (and antivirus scans the exe).
+    StrCpy $R4 0
+  kill_loop_${UniqueID}:
     nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM "${executableName}" /F'
     Pop $0
     Pop $R0
@@ -67,6 +71,10 @@
     Pop $R0
     ${If} $0 != 0
       Goto app_check_done_${UniqueID}
+    ${EndIf}
+    IntOp $R4 $R4 + 1
+    ${If} $R4 < 60
+      Goto kill_loop_${UniqueID}
     ${EndIf}
     IfSilent silent_${UniqueID} ui_${UniqueID}
     silent_${UniqueID}:

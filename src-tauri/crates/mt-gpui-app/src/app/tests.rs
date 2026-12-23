@@ -7,7 +7,7 @@ use crate::close_flow;
 
 use super::dialogs::capability_label;
 use super::sessions::{merge_chat_sessions, same_workspace_path, working_chat_keys};
-use super::render::{empty_project_actions, empty_project_description, session_has_chat_face, EmptyAction};
+use super::render::{empty_project_actions, empty_project_description, empty_row_subtitle, session_has_chat_face, EmptyAction};
 use super::tabs::{project_scope_id, project_strip_entries};
 use super::{main_window_title, AgentEntry, AppMessage, AppView, MainTab};
 
@@ -70,6 +70,16 @@ fn empty_project_description_only_points_at_agents_that_exist() {
         assert!(text.is_ascii(), "UI copy stays English: {text}");
     }
 }
+
+#[test]
+fn empty_row_subtitle_hides_redundant_command_text() {
+    assert_eq!(empty_row_subtitle("Claude", "claude"), None);
+    assert_eq!(empty_row_subtitle("Codex", "codex"), None);
+    assert_eq!(empty_row_subtitle("Pi", "pi"), None);
+    assert_eq!(empty_row_subtitle("Shell", "System default"), Some("System default"));
+    assert_eq!(empty_row_subtitle("Shell", ""), None);
+}
+
 #[test]
 fn main_tabs_expose_five_english_surfaces() {
     assert_eq!(MainTab::ALL.len(), 5);

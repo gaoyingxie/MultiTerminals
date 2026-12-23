@@ -15,7 +15,7 @@ use crate::model::session::{
 use crate::model::startup::StartupCard;
 use crate::model::task_dock::TaskSnapshot;
 use crate::model::timeline::{draws_task_card, folds_tool_run, ChatToolState};
-use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatImage, SubagentStatus, SubagentStep};
+use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatImage, ChatRowModel, ModelChoice, SubagentStatus, SubagentStep};
 use crate::view::attachment::{
     self, validate_image_add, AttachmentError, ImageAttachment, TextAttachment,
     MAX_TEXT_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_COUNT,
@@ -34,6 +34,7 @@ pub struct TimelineItem {
     pub status: MessageStatus,
     pub images: Vec<ChatImage>,
     pub tool: Option<ChatToolState>,
+    pub model: Option<ChatRowModel>,
 }
 
 impl TimelineItem {
@@ -47,6 +48,7 @@ impl TimelineItem {
     pub fn has_images(&self) -> bool { !self.images.is_empty() }
     pub fn image_count(&self) -> usize { self.images.len() }
     pub fn image_labels(&self) -> Vec<String> { self.images.iter().map(ChatImage::label).collect() }
+    pub fn model_label(&self, catalog: &[ModelChoice]) -> Option<String> { (self.role == Role::Assistant).then(|| self.model.as_ref().map(|m| m.label(catalog))).flatten() }
 
     pub fn images_label(&self) -> Option<String> {
         match self.images.len() {
@@ -69,15 +71,11 @@ pub fn build_timeline(messages: &[ChatMessage]) -> Vec<TimelineItem> {
             if item.timestamp_ms.is_none() { item.timestamp_ms = message.timestamp_ms; }
             item.status = message.status;
             if item.tool.is_none() { item.tool = message.tool.clone(); }
+            if message.model.is_some() { item.model = message.model.clone(); }
         } else {
             items.push(TimelineItem {
-                indices: vec![index],
-                role: message.role,
-                text: message.text.clone(),
-                timestamp_ms: message.timestamp_ms,
-                status: message.status,
-                images: message.images.clone(),
-                tool: message.tool.clone(),
+                indices: vec![index], role: message.role, text: message.text.clone(), timestamp_ms: message.timestamp_ms,
+                status: message.status, images: message.images.clone(), tool: message.tool.clone(), model: message.model.clone(),
             });
         }
     }

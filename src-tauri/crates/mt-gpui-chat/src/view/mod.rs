@@ -47,7 +47,7 @@ use crate::model::approval::TuiPermissionPrompt;
 use crate::model::quote::compose_quoted_prompt;
 use crate::model::reply::ChatReplyRef;
 use crate::model::task_dock::TaskSnapshot;
-use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatImage};
+use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatImage, ModelChoice};
 use crate::view::attachment::AttachmentError;
 use crate::view::selection_model::{compose_row_selection, SelectionQuoteModel};
 use crate::view::visual::VisualDirective;
@@ -78,6 +78,7 @@ pub struct ComposerControls {
     pub thinking_label: Option<String>,
     pub effort_label: Option<String>,
     pub permission_label: Option<String>,
+    pub model_catalog: Vec<ModelChoice>,
 }
 
 pub type AttachmentPicker = Rc<dyn Fn(&mut Window, &mut App) -> Vec<String>>;

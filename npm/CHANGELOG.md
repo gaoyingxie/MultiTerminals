@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.3
+
+（2026-12-23）Update reliability, duplicate delivery, model labels, terminal polish, and Workflow showcase.
+
+- **Fixed silent in-app update failures**：`NSIS /S /UPDATE` returned exit code 2 when Windows Error Reporting held the exiting process; the update helper now waits on the exiting app PID (`Wait-Process -Timeout 30`), preserves staging and logs diagnostics on non-zero exit, and the NSIS installer retries process/file release cleanly before overwriting.
+- **Fixed duplicate message delivery**：sending a prompt while a background orchestration wake-up turn starts no longer duplicates the message; removed Pi `queue_update` mirroring back into the local UI queue so each message is delivered and rendered exactly once.
+- **Restored per-reply model name labels**：assistant message footers show the model name again across live streaming and transcript/history replay for Pi, Claude, and Codex.
+- **Removed redundant lowercase command subtitles**：`Claude claude`, `Codex codex`, and `Pi pi` subtitles are gone from Terminal empty-state agent rows, while informative Shell subtitles remain.
+- **Added a Visual Multi-Agent Workflows showcase**：new section with 2x dark/light visuals in `README.md` and `README.zh-CN.md`.
+
 ## 1.0.2
 
 （2026-12-22）Unslop UI refresh, official agent brand icons, chat and orchestration fixes, and Workflow zoom polish.

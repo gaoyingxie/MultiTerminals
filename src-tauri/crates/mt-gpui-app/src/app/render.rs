@@ -63,6 +63,10 @@ pub(super) fn empty_project_description(has_agents: bool) -> &'static str {
     }
 }
 
+pub(super) fn empty_row_subtitle<'a>(title: &str, subtitle: &'a str) -> Option<&'a str> {
+    (!subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(title)).then_some(subtitle)
+}
+
 fn empty_state_badge(theme: &GraphiteTheme, icon_name: IconName) -> gpui::Div {
     div()
         .flex_none().size(px(40.)).flex().items_center().justify_center()
@@ -626,12 +630,10 @@ impl AppView {
                             .child(div().flex_none().text_size(px(theme.type_scale.body)).text_color(theme.fg.to_hsla()).child("Shell"))
                             .child(
                                 div()
-                                    .flex_1().min_w_0()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(theme.type_scale.small))
-                                    .text_color(theme.fg_faint.to_hsla())
+                                    .flex_1().min_w_0().font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla())
                                     .overflow_hidden().text_ellipsis()
-                                    .child(shell_label.clone()),
+                                    .when_some(empty_row_subtitle("Shell", &shell_label), |el, text| el.child(text.to_string())),
                             )
                             .child(div().flex_none().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child("Start"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -658,12 +660,10 @@ impl AppView {
                             .child(div().flex_none().text_size(px(theme.type_scale.body)).text_color(theme.fg.to_hsla()).child(label.clone()))
                             .child(
                                 div()
-                                    .flex_1().min_w_0()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(theme.type_scale.small))
-                                    .text_color(theme.fg_faint.to_hsla())
+                                    .flex_1().min_w_0().font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla())
                                     .overflow_hidden().text_ellipsis()
-                                    .child(command.clone()),
+                                    .when_some(empty_row_subtitle(&label, &command), |el, text| el.child(text.to_string())),
                             )
                             .child(div().flex_none().text_size(px(theme.type_scale.small)).text_color(theme.fg_faint.to_hsla()).child("Start"))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {

@@ -176,6 +176,39 @@ check(
   /fn .*(copy|conpty|sweep|override)/.test(runtimeSource),
 )
 
+// ---- 6. self-update shutdown/kill/replace contract --------------------------
+const updateSource = readFileSync(path.join(projectRoot, 'src-tauri', 'crates', 'mt-core', 'src', 'update.rs'), 'utf8')
+check(
+  'update helper waits for the current PID and keeps a failed install staged for retry',
+  updateSource.includes('Wait-Process -Id {pid} -Timeout 30') &&
+    !updateSource.split('#[cfg(test)]')[0].includes('Start-Sleep -Milliseconds 2500') &&
+    updateSource.includes('installer failed with exit code $($p.ExitCode); keeping staged installer') &&
+    updateSource.includes('if ($ok) {{') &&
+    updateSource.includes('try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}'),
+)
+const utilsNsh = readFileSync(path.join(projectRoot, 'src-tauri', 'nsis', 'utils.nsh'), 'utf8')
+const installerNsi = readFileSync(path.join(projectRoot, 'src-tauri', 'nsis', 'installer.nsi'), 'utf8')
+check(
+  'NSIS app check retries taskkill instead of aborting after one 500ms poll',
+  utilsNsh.includes('kill_loop_${UniqueID}') &&
+    utilsNsh.includes('${If} $R4 < 60') &&
+    utilsNsh.includes('taskkill.exe') &&
+    utilsNsh.includes('find.exe'),
+)
+check(
+  'NSIS install waits for the old exe to unlock and aborts on a failed main-exe write',
+  installerNsi.includes('wait_app_file_unlocked:') &&
+    installerNsi.includes('SetFileAttributes "$INSTDIR\\${MAINBINARYNAME}.exe" NORMAL') &&
+    installerNsi.includes('IfErrors 0 +2') &&
+    installerNsi.includes('Abort "Could not write ${MAINBINARYNAME}.exe"'),
+)
+const appSource = readFileSync(path.join(projectRoot, 'src-tauri', 'crates', 'mt-gpui-app', 'src', 'app.rs'), 'utf8')
+check(
+  'update worker finishes its spawn_blocking task once Installing is handed to the UI',
+  appSource.includes('let installing = matches!(phase, UpdatePhase::Installing { .. });') &&
+    appSource.includes('if out.send(AppMessage::UpdatePhase(phase)).is_err() || installing {'),
+)
+
 rmSync(root, { recursive: true, force: true })
 console.log(`\n=== test-install: ${failures === 0 ? 'ALL PASS' : `${failures} FAILURE(S)`} (${checks} checks) ===`)
 if (failures > 0) {

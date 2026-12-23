@@ -16,7 +16,7 @@
 <h2 align="center">轻量 · 100% 本地 · Windows 原生 ADE</h2>
 
 <p align="center">
-  面向 Windows 的原生 Agent 开发环境，用 Rust + GPUI 构建。在不足 10 MB 的单个二进制里接入 Claude Code、Codex 与 Pi，统一承载多 Agent 聊天、常驻终端与隔离 worktree worker。
+  面向 Windows 的原生 Agent 开发环境，用 Rust + GPUI 构建。在不足 10 MB 的单个二进制里接入 Claude Code、Codex 与 Pi，统一承载多 Agent 聊天、可视化工作流、常驻终端与隔离 worktree worker。
 </p>
 
 | **`<10 MB` 原生二进制** | **`100%` 纯本地** | **零配置污染** | **后台 Daemon 常驻** |
@@ -59,13 +59,30 @@
   </picture>
 </p>
 
-### Bots、群聊与工作流
+### 可视化多 Agent 工作流
 
-常驻的 Repo Maintainer Bot 维护本地工作项账本，以 `needs_you` 提交待审批事项，按计划执行自动化任务，并回收空闲 worker。主线程负责协调、后台任务线程负责执行，同一本地工作区也能运行多 Bot 群聊与 DAG 工作流。
+把 Claude Code、Codex 与 Pi 步骤编排成本地 DAG：在画布上缩放平移、让多个分支并行执行，并在人工 Gate 暂停审批后再继续。运行记录以纯 JSON 保存在 `%APPDATA%\MultiTerminals\workflows`，包含步骤转录、产物与 worktree diff。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-workflows-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/feature-workflows-light.png">
+    <img alt="工作流 DAG 画布：规划节点分叉到并行的 Claude Code 架构分析、Codex 实现与 Pi 测试节点，再汇聚到人工审批 Gate；右侧检查器显示模型、worktree、运行输出、token 用量与耗时" src="docs/assets/feature-workflows-light.png" width="100%">
+  </picture>
+</p>
+
+- **可视化 DAG 画布**：缩放、平移并一键适配从左到右的流水线，并行阶段以虚线分组，依赖连线使用平滑贝塞尔曲线。
+- **跨 Agent 并行分支**：每个步骤可选 Claude Code、Codex 或 Pi，实现步骤可运行在隔离 git worktree 中，并支持 diff 与合并。
+- **Gate 与 Review 回环**：在审批 Gate 与最终签核处批准或要求修改，跳过可选分支，也能把 Review 发现退回指定步骤重跑。
+- **步骤级运行与产物**：查看步骤转录、可编辑产物与 worktree diff；单次运行可覆盖每个步骤的模型与推理强度，并记录 token 用量和耗时。
+
+### Bots 与群聊
+
+常驻的 Repo Maintainer Bot 维护本地工作项账本，以 `needs_you` 提交待审批事项，按计划执行自动化任务，并回收空闲 worker。主线程负责协调、后台任务线程负责执行，同一本地工作区也能运行多 Bot 群聊。
 
 ### 本地文件，零配置污染
 
-工作区、聊天状态与 Bot 数据都以本地 JSON 和 Markdown 保存在 `%APPDATA%\MultiTerminals`。MultiTerminals 不会写入 `~/.claude*`、`~/.codex/config.toml` 或 `~/.pi/`。
+工作区、聊天状态、Bot 数据与工作流运行记录都以本地 JSON 和 Markdown 保存在 `%APPDATA%\MultiTerminals`。MultiTerminals 不会写入 `~/.claude*`、`~/.codex/config.toml` 或 `~/.pi/`。
 
 ### 原生绘制，无常驻 Web 运行时
 
@@ -75,7 +92,7 @@
 
 需要 Windows 10 1809+（x64）。按当前用户安装，无需管理员权限。
 
-- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.2_x64-setup.exe) · 校验文件 `SHA256-1.0.2.txt`
+- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.3_x64-setup.exe) · 校验文件 `SHA256-1.0.3.txt`
 - **npm：** `npx multi-terminals@latest`（首次运行打开安装向导，再次运行启动应用） · 或 `npm i -g multi-terminals`
 - **升级：** 直接覆盖安装新版本并重新启动，正在运行的终端不会中断
 

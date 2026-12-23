@@ -237,7 +237,7 @@ pub fn apply(version: &str) -> Result<(), String> {
 
     let (install_dir, app_exe) = installed_exe()?;
     let log_path = paths::user_data_dir().join("update.log");
-    let script = helper_script(&setup, &app_exe, &log_path, &dir);
+    let script = helper_script(&setup, &app_exe, &log_path, &dir, std::process::id());
     run_detached(&script)?;
 
     log::log(
@@ -277,10 +277,8 @@ fn installed_exe() -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Everything a PowerShell helper needs, as one `-EncodedCommand` argument.
-///
-/// Single quotes in PowerShell are literal except for `'` itself, which doubles — so a
-/// path needs no escaping beyond that, and no quoting rules have to be re-derived here.
-fn helper_script(setup: &Path, app_exe: &Path, log_path: &Path, staging: &Path) -> String {
+/// Single quotes are literal except `'` (doubled), so paths need no other quoting.
+fn helper_script(setup: &Path, app_exe: &Path, log_path: &Path, staging: &Path, pid: u32) -> String {
     let setup = quote_ps(setup);
     let app = quote_ps(app_exe);
     let log_path = quote_ps(log_path);
@@ -288,18 +286,24 @@ fn helper_script(setup: &Path, app_exe: &Path, log_path: &Path, staging: &Path) 
     format!(
         r#"$ErrorActionPreference = 'Stop'
 Start-Transcript -Path {log_path} -Append | Out-Null
+$ok = $false
 try {{
-  # The window is still closing, and the installer replaces the executable it runs from.
-  Start-Sleep -Milliseconds 2500
+  # Wait for this app to exit: a crash dump can hold the exe for several seconds.
+  Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
   $p = Start-Process -FilePath {setup} -ArgumentList '/S','/UPDATE' -Wait -PassThru
   "installer exit code: $($p.ExitCode)"
-  # The finish page is skipped under /S, so starting the app again is this script's job.
-  Start-Sleep -Milliseconds 800
-  Start-Process -FilePath {app}
-  Remove-Item -LiteralPath {staging} -Recurse -Force -ErrorAction SilentlyContinue
+  $ok = $p.ExitCode -eq 0
+  if (-not $ok) {{ "installer failed with exit code $($p.ExitCode); keeping staged installer" }}
 }} catch {{
   "FAILED: $_"
 }} finally {{
+  if ($ok) {{
+    Remove-Item -LiteralPath {staging} -Recurse -Force -ErrorAction SilentlyContinue
+  }}
+  # The finish page is skipped under /S, so starting the app again is this script's job.
+  Start-Sleep -Milliseconds 800
+  try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}
   Stop-Transcript | Out-Null
 }}
 "#
@@ -752,6 +756,7 @@ mod tests {
             Path::new(r"C:\Apps\MultiTerminals\multiterminals.exe"),
             Path::new(r"C:\Data\update.log"),
             Path::new(r"C:\Temp\MultiTerminals-update\0.7.5"),
+            4321,
         );
         // Each path is quoted on its own and lands immediately after the parameter that
         // takes it, so no path can be split into two arguments.
@@ -759,6 +764,33 @@ mod tests {
         assert!(script.contains(r"Start-Process -FilePath 'C:\Apps\MultiTerminals\multiterminals.exe'"));
         assert!(script.contains(r"Start-Transcript -Path 'C:\Data\update.log'"));
         assert!(script.contains(r"Remove-Item -LiteralPath 'C:\Temp\MultiTerminals-update\0.7.5'"));
+        assert!(script.contains("Wait-Process -Id 4321 -Timeout 30"));
+        assert!(!script.contains("Start-Sleep -Milliseconds 2500"));
+        assert!(script.contains("$ok = $p.ExitCode -eq 0"));
+        assert!(script.contains("installer failed with exit code $($p.ExitCode); keeping staged installer"));
+        assert!(script.contains(r"try { Start-Process -FilePath 'C:\Apps\MultiTerminals\multiterminals.exe' }"));
+    }
+
+    #[test]
+    fn a_failed_install_never_deletes_the_staged_installer() {
+        let script = helper_script(
+            Path::new(r"C:\Temp\MultiTerminals-update\0.7.5\setup.exe"),
+            Path::new(r"C:\Apps\MultiTerminals\multiterminals.exe"),
+            Path::new(r"C:\Data\update.log"),
+            Path::new(r"C:\Temp\MultiTerminals-update\0.7.5"),
+            4321,
+        );
+        let guarded = script
+            .find("if ($ok) {")
+            .and_then(|open| script[open..].find("Remove-Item").map(|i| open + i));
+        let remove = script.find("Remove-Item");
+        assert!(guarded.is_some());
+        assert_eq!(guarded, remove);
+        let restart = script.find(r"Start-Process -FilePath 'C:\Apps\MultiTerminals\multiterminals.exe'");
+        let finally = script.find("} finally {");
+        assert!(finally.is_some());
+        assert!(restart.is_some());
+        assert!(finally < restart);
     }
     #[test]
     fn apply_refuses_when_nothing_was_downloaded() {

@@ -52,6 +52,36 @@ fn timestamp_formats_hh_mm_utc() {
 }
 
 #[test]
+fn assistant_footer_model_label_resolves_catalog_and_falls_back() {
+    use crate::model::types::{ChatRowModel, ModelChoice};
+    let catalog = vec![
+        ModelChoice { provider: "claude".into(), id: "sonnet".into(), name: "Sonnet".into(), context_window: None, effort_levels: None },
+        ModelChoice { provider: "custom".into(), id: "deepseek".into(), name: "DeepSeek Flash".into(), context_window: None, effort_levels: None },
+    ];
+    assert_eq!(ChatRowModel::new(Some("claude"), "sonnet").label(&catalog), "Sonnet");
+    assert_eq!(ChatRowModel::new(Some("pi"), "deepseek").label(&catalog), "DeepSeek Flash");
+    assert_eq!(ChatRowModel::new(Some("pi"), "retired").label(&catalog), "retired");
+    assert_eq!(ChatRowModel::clean(Some("  "), "  "), None);
+    assert_eq!(ChatRowModel::clean(Some(" claude "), " sonnet "), Some(ChatRowModel::new(Some("claude"), "sonnet")));
+}
+
+#[test]
+fn footer_model_shows_on_assistant_replies_only_and_tracks_merged_chunks() {
+    use crate::model::types::{ChatRowModel, ModelChoice};
+    let catalog = vec![ModelChoice { provider: "codex".into(), id: "gpt-5".into(), name: "GPT-5".into(), context_window: None, effort_levels: Some(vec!["high".into()]) }];
+    let messages = vec![
+        ChatMessage::new(Role::User, "q").with_model(ChatRowModel::new(Some("codex"), "gpt-5")),
+        ChatMessage::new(Role::Assistant, "a").with_model(ChatRowModel::new(Some("codex"), "gpt-5")),
+        ChatMessage::new(Role::Assistant, "b"),
+    ];
+    let items = build_timeline(&messages);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].model_label(&catalog), None);
+    assert_eq!(items[1].model_label(&catalog).as_deref(), Some("GPT-5"));
+    assert_eq!(items[1].model.as_ref().map(|m| m.id.as_str()), Some("gpt-5"));
+}
+
+#[test]
 fn timeline_groups_consecutive_assistant_chunks_only() {
     let messages = vec![
         ChatMessage::new(Role::User, "question").with_timestamp_ms(0),
@@ -109,6 +139,7 @@ fn estimates_lines_and_code_padding() {
         status: MessageStatus::Complete,
         images: Vec::new(),
         tool: None,
+        model: None,
     };
     let code = TimelineItem {
         text: "```rust\nfn a() {}\n```".into(),
@@ -128,6 +159,7 @@ fn visible_range_finds_window_and_overscan() {
             status: MessageStatus::Complete,
             images: Vec::new(),
             tool: None,
+            model: None,
         })
         .collect();
     let metrics = TimelineMetrics::from_items(&items);
@@ -154,6 +186,7 @@ fn visible_range_scrolls_into_middle_and_handles_tiny_viewport() {
             status: MessageStatus::Complete,
             images: Vec::new(),
             tool: None,
+            model: None,
         })
         .collect();
     let metrics = TimelineMetrics::from_items(&items);

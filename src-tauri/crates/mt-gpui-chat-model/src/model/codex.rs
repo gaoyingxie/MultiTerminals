@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::model::types::{ChatCommand, ChatPermission, ChatUsage, JournalRecord, ModelChoice};
+use crate::model::types::{ChatCommand, ChatPermission, ChatRowModel, ChatUsage, JournalRecord, ModelChoice};
 use crate::model::util::{
     compile_regex, js_is_space, obj_get, obj_list, obj_num, obj_str, parse_timestamp_ms,
     NON_WS_CLASS, WS_CLASS,
@@ -533,7 +533,7 @@ fn entry_of(item: Option<&Map<String, Value>>) -> String {
         .to_string()
 }
 
-fn item_records(item: Option<&Map<String, Value>>, ts: f64) -> Vec<JournalRecord> {
+fn item_records(item: Option<&Map<String, Value>>, ts: f64, model: Option<&ChatRowModel>) -> Vec<JournalRecord> {
     let Some(item) = item else { return Vec::new(); };
     let opt = Some(item);
     let id = obj_str(opt, "id");
@@ -548,8 +548,10 @@ fn item_records(item: Option<&Map<String, Value>>, ts: f64) -> Vec<JournalRecord
         "agentMessage" | "plan" => {
             let text = obj_str(opt, "text");
             if text.is_empty() { Vec::new() } else {
-                vec![JournalRecord::new("message").with("ts", ts).with("messageId", id.to_string())
-                    .with("message", json!({"role": "assistant", "content": [{"type": "text", "text": text}]}))]
+                let mut rec = JournalRecord::new("message").with("ts", ts).with("messageId", id.to_string());
+                rec.fields.insert("message".into(), json!({"role": "assistant", "content": [{"type": "text", "text": text}]}));
+                if let Some(m) = model.and_then(|m| serde_json::to_value(m).ok()) { rec.fields.insert("model".into(), m); }
+                vec![rec]
             }
         }
         "reasoning" => {
@@ -588,6 +590,7 @@ pub fn codex_history_records(turns: &[Value]) -> Vec<JournalRecord> {
     let mut records = Vec::new();
     for value in turns {
         let turn = value.as_object();
+        let model = ChatRowModel::clean(Some("codex"), obj_str(turn, "model")).or_else(|| ChatRowModel::clean(Some("codex"), obj_str(turn, "modelId")));
         let (started, completed) = (obj_num(turn, "startedAt") * 1000.0, obj_num(turn, "completedAt") * 1000.0);
         let ended = if completed != 0.0 { completed } else { started };
         let mut asked = false;
@@ -595,7 +598,7 @@ pub fn codex_history_records(turns: &[Value]) -> Vec<JournalRecord> {
             let item = entry.as_object();
             let is_user = obj_str(item, "type") == "userMessage";
             asked |= is_user;
-            records.extend(item_records(item, if is_user { started } else { ended }));
+            records.extend(item_records(item, if is_user { started } else { ended }, model.as_ref()));
         }
         if obj_str(turn, "status") == "failed" {
             let msg = error_text(obj_get(turn, "error"));
@@ -664,13 +667,15 @@ fn rollout_item(item: Option<&Map<String, Value>>) -> Option<Map<String, Value>>
 }
 
 pub fn codex_rollout_records(jsonl: &str) -> Vec<JournalRecord> {
-    let (mut records, mut asked) = (Vec::new(), false);
+    let (mut records, mut asked, mut model) = (Vec::new(), false, None);
     for line in jsonl.split('\n') {
         if line.trim().is_empty() { continue; }
         let Ok(parsed) = serde_json::from_str::<Value>(line) else { continue; };
         let Some(entry) = parsed.as_object() else { continue; };
-        if obj_str(Some(entry), "type") != "event_msg" { continue; }
+        let kind = obj_str(Some(entry), "type");
         let payload = entry.get("payload").and_then(Value::as_object);
+        if matches!(kind, "session_meta" | "turn_context") { model = ChatRowModel::clean(Some("codex"), obj_str(payload, "model")).or(model); continue; }
+        if kind != "event_msg" { continue; }
         let at = entry.get("timestamp").map(parse_timestamp_ms).unwrap_or(0.0);
         match obj_str(payload, "type") {
             "task_started" => asked = false,
@@ -679,7 +684,7 @@ pub fn codex_rollout_records(jsonl: &str) -> Vec<JournalRecord> {
                 let is_user = obj_str(Some(&item), "type") == "userMessage";
                 asked |= is_user;
                 let raw_ts = obj_num(payload, if is_user { "started_at_ms" } else { "completed_at_ms" });
-                records.extend(item_records(Some(&item), if raw_ts != 0.0 { raw_ts } else { at }));
+                records.extend(item_records(Some(&item), if raw_ts != 0.0 { raw_ts } else { at }, model.as_ref()));
             }
             "task_complete" => {
                 let dur = obj_num(payload, "duration_ms");

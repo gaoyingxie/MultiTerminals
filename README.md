@@ -16,7 +16,7 @@
 <h2 align="center">Lightweight · 100% Local · Native Windows ADE</h2>
 
 <p align="center">
-  A native Windows desktop environment for Claude Code, Codex, and Pi. It combines multi-agent chat, persistent terminals, and isolated worktree workers in one sub-10 MB Rust + GPUI binary.
+  A native Windows desktop environment for Claude Code, Codex, and Pi. It combines multi-agent chat, visual DAG workflows, persistent terminals, and isolated worktree workers in one sub-10 MB Rust + GPUI binary.
 </p>
 
 | **`<10 MB` Native binary** | **`100% Local`** | **Zero config pollution** | **Persistent daemon** |
@@ -59,13 +59,30 @@ A separate PTY daemon with bundled ConPTY owns every shell. Closing the window, 
   </picture>
 </p>
 
-### Bots, groups, and workflows
+### Visual multi-agent workflows
 
-A resident Repo Maintainer Bot keeps a local work-item ledger, surfaces approvals as `needs_you`, runs scheduled automations, and reclaims idle workers. Coordinate from a main thread while background task threads execute, or run multi-bot group chats and DAG workflows in the same local workspace.
+Compose Claude Code, Codex, and Pi steps into a local DAG, fan out parallel branches, and pause at human gates before changes land. Runs persist under `%APPDATA%\MultiTerminals\workflows` as plain JSON with step transcripts, artifacts, and worktree diffs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/feature-workflows-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/feature-workflows-light.png">
+    <img alt="Workflows DAG canvas: a plan node fanning out to parallel Claude Code architecture, Codex implementation, and Pi test nodes, converging into an approval gate, with a step inspector showing model, worktree, run output, token use, and duration" src="docs/assets/feature-workflows-light.png" width="100%">
+  </picture>
+</p>
+
+- **Visual DAG canvas:** pan, zoom, and fit a left-to-right pipeline with dashed parallel stage groups and smooth Bézier connectors.
+- **Cross-agent branches:** pick Claude Code, Codex, or Pi per step, with isolated git worktrees plus diff and merge controls for implementation steps.
+- **Gates and review loops:** approve or request revisions at gates and sign-off, skip optional branches, and bounce reviewer findings back to the step that needs another pass.
+- **Step-level runs:** inspect step transcripts, editable artifacts, worktree diffs, per-run model and effort overrides, token usage, and durations.
+
+### Bots and groups
+
+A resident Repo Maintainer Bot keeps a local work-item ledger, surfaces approvals as `needs_you`, runs scheduled automations, and reclaims idle workers. Coordinate from a main thread while background task threads execute, or run multi-bot group chats in the same local workspace.
 
 ### Local files, zero config pollution
 
-Workspaces, chat state, and bot data persist as local JSON and Markdown under `%APPDATA%\MultiTerminals`. MultiTerminals never writes to `~/.claude*`, `~/.codex/config.toml`, or `~/.pi/`.
+Workspaces, chat state, bot data, and workflow runs persist as local JSON and Markdown under `%APPDATA%\MultiTerminals`. MultiTerminals never writes to `~/.claude*`, `~/.codex/config.toml`, or `~/.pi/`.
 
 ### Native rendering without a web runtime
 
@@ -75,7 +92,7 @@ No Chromium, no Node runtime, and no persistent WebView2 renderer. GPUI draws te
 
 Windows 10 1809+ (x64). Per-user install, no administrator rights.
 
-- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.2_x64-setup.exe) · checksum `SHA256-1.0.2.txt`
+- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.3_x64-setup.exe) · checksum `SHA256-1.0.3.txt`
 - **npm:** `npx multi-terminals@latest` (first run opens the installer, run again to launch) · or `npm i -g multi-terminals`
 - **Upgrades:** install over the old version and relaunch; running terminals stay alive
 

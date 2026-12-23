@@ -1073,6 +1073,7 @@ fn composer_controls_for(state: &ChatSessionState) -> ComposerControls {
         thinking_label,
         effort_label,
         permission_label,
+        model_catalog: state.models.clone(),
     }
 }
 

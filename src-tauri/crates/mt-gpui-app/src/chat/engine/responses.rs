@@ -398,7 +398,8 @@ impl ChatSessionState {
 
     fn apply_codex_turns(&mut self, result: &Value) {
         let Some(turns) = result.pointer("/thread/turns").or_else(|| result.get("turns")).and_then(Value::as_array) else { return; };
-        let rows = records_to_messages(&codex_history_records(turns));
+        let mut rows = records_to_messages(&codex_history_records(turns));
+        self.fill_row_models(&mut rows);
         if !rows.is_empty() {
             let trailing_system: Vec<_> = self.messages.drain(..).filter(|m| m.role == Role::System).collect();
             self.messages = rows;

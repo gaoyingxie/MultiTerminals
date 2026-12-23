@@ -16,7 +16,7 @@ use mt_gpui_chat::model::delivery::SendEvidenceKind;
 use mt_gpui_chat::model::protocol::{codex_request_line, codex_turn_interrupt_params};
 use mt_gpui_chat::model::task_dock::{codex_plan_snapshot, task_snapshot};
 use mt_gpui_chat::model::timeline::{cap_tool_output, MAX_TOOL_OUTPUT_BYTES};
-use mt_gpui_chat::model::types::{ChatPermission, ChatTraceEntry, SubagentStep};
+use mt_gpui_chat::model::types::{ChatPermission, ChatRowModel, ChatTraceEntry, SubagentStep};
 use mt_gpui_chat::view::state::{ChatMessage, MessageStatus, Role};
 use serde_json::{json, Value};
 
@@ -104,6 +104,7 @@ impl ChatSessionState {
                     self.begin_reasoning_message();
                     self.note_busy(true);
                     self.speed_clock_open(); self.streamed_text.clear();
+                    self.stream_model = self.assistant_record_model(record);
                     self.settle_pending_send(SendEvidenceKind::Taken, "");
                 }
                 return Vec::new();
@@ -113,10 +114,12 @@ impl ChatSessionState {
                 self.begin_reasoning_message();
                 self.note_busy(true);
                 self.speed_clock_open();
+                self.stream_model = self.assistant_record_model(record);
                 return Vec::new();
             }
             (AgentKind::Claude, "assistant") => {
                 self.note_busy(true);
+                self.note_assistant_model(record);
                 if let Some(u) = record.pointer("/message/usage") {
                     self.apply_claude_usage(record, u);
                 }
@@ -163,6 +166,7 @@ impl ChatSessionState {
                     let ms = record.pointer("/message/durationMs").or_else(|| record.get("durationMs")).and_then(Value::as_f64);
                     self.speed_apply(out, ms);
                 }
+                self.note_assistant_model(record);
                 self.apply_pi_message_end_blocks(record);
             }
             _ => {}
@@ -331,6 +335,16 @@ impl ChatSessionState {
     }
 
     // --------------------------------------------------- shared event reducers
+
+    fn assistant_record_model(&self, record: &Value) -> Option<ChatRowModel> {
+        let msg = record.pointer("/event/message").or_else(|| record.get("message")).unwrap_or(record);
+        match self.agent {
+            AgentKind::Pi => ChatRowModel::clean(msg.get("provider").and_then(Value::as_str), msg.get("model").and_then(Value::as_str)?),
+            AgentKind::Claude => ChatRowModel::clean(Some("claude"), non_empty(record.get("requestedModel")).or_else(|| msg.get("model").and_then(Value::as_str))?),
+            AgentKind::Codex => self.current_row_model(),
+        }
+    }
+    fn note_assistant_model(&mut self, record: &Value) { if let Some(m) = self.assistant_record_model(record) { self.stream_model = Some(m); } self.sync_streaming_assistant_model(); }
 
     fn trailing_assistant_empty(&self) -> bool {
         self.messages
@@ -629,15 +643,6 @@ impl ChatSessionState {
                 method @ ("select" | "confirm" | "input" | "editor") => self.open_pi_approval(record, method),
                 _ => {}
             },
-            "queue_update" => {
-                let texts = pi_queue_texts(record);
-                if !texts.is_empty() || self.pi_server_queue_active {
-                    self.reconcile_queue_texts(&texts);
-                    if texts.is_empty() {
-                        self.pi_server_queue_active = false;
-                    }
-                }
-            }
             "thinking_level_changed" => {
                 if let Some(level) = non_empty(record.get("level").or_else(|| record.get("thinkingLevel"))) {
                     self.thinking_level = Some(level.to_string());
@@ -964,6 +969,7 @@ impl ChatSessionState {
 
     fn finish_codex_text_item(&mut self, id: &str, text: &str) {
         self.settle_pending_send(SendEvidenceKind::Taken, "");
+        let model = self.current_row_model();
         if !text.is_empty() {
             let target = (!id.is_empty())
                 .then(|| self.messages.iter().rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id)))
@@ -973,11 +979,13 @@ impl ChatSessionState {
                 let row = &mut self.messages[idx];
                 row.text = text.to_string();
                 row.status = MessageStatus::Complete;
+                if model.is_some() { row.model = model.clone(); }
                 if row.id.is_none() && !id.is_empty() {
                     row.id = Some(id.to_string());
                 }
             } else {
                 let mut row = ChatMessage::new(Role::Assistant, text).with_status(MessageStatus::Complete);
+                row.model = model;
                 if !id.is_empty() {
                     row = row.with_id(id);
                 }

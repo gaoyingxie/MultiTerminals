@@ -369,7 +369,27 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  ; Wait for the previous exe to become replaceable: a crashed process can hold
+  ; the image open for a moment after its tasklist entry disappears. Fail rather
+  ; than silently skipping this File (NSIS ignores a failed File under /S).
+  SetFileAttributes "$INSTDIR\${MAINBINARYNAME}.exe" NORMAL
+  StrCpy $R4 0
+  wait_app_file_unlocked:
+    Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      Goto app_file_unlocked
+    ${EndIf}
+    IntOp $R4 $R4 + 1
+    ${If} $R4 >= 60
+      Abort "Could not replace ${MAINBINARYNAME}.exe: the file is still in use"
+    ${EndIf}
+    Sleep 500
+    Goto wait_app_file_unlocked
+  app_file_unlocked:
+  ClearErrors
   File "/oname=${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
+  IfErrors 0 +2
+    Abort "Could not write ${MAINBINARYNAME}.exe"
 
   CreateDirectory "$INSTDIR\conpty"
   File /a "/oname=conpty\NOTICE.txt" "${CONPTYDIR}\NOTICE.txt"

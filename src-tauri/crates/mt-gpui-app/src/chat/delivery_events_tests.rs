@@ -1,5 +1,6 @@
 use super::engine::{AgentKind, ChatSessionState, Effect};
 use mt_gpui_chat::model::delivery::AttemptState;
+use mt_gpui_chat::view::state::Role;
 use serde_json::json;
 
 fn pi_session() -> ChatSessionState {
@@ -119,4 +120,85 @@ fn pi_failed_turn_without_recovery_still_holds_queue() {
     assert!(status.pause.is_some());
     assert_eq!(status.held.len(), 1);
     assert_eq!(status.held[0].text, "second");
+}
+
+#[test]
+fn pi_follow_up_queue_update_does_not_replay_a_sent_prompt() {
+    let mut s = pi_session();
+    let msg = "对了，我觉得我的workflow也挺帅的，也加到readme里去宣传";
+    let effects = s.send(msg);
+    assert!(matches!(effects.as_slice(), [Effect::SendPrompt { agent: AgentKind::Pi, text }] if text == msg));
+    s.apply_record(&json!({
+        "type": "response", "command": "prompt", "success": true,
+        "data": { "disposition": "queued" }
+    }));
+    s.apply_record(&json!({ "type": "agent_start" }));
+    s.apply_record(&json!({
+        "type": "queue_update", "steering": [],
+        "followUp": [{ "text": msg }]
+    }));
+    assert!(s.queue.is_empty(), "Pi server follow-up queue must not be mirrored into the local queue");
+    s.apply_record(&json!({
+        "type": "message_end",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "wake reply" }] }
+    }));
+    s.apply_record(&json!({ "type": "agent_end" }));
+    s.apply_record(&json!({ "type": "queue_update", "steering": [], "followUp": [] }));
+    let effects = s.apply_record(&json!({ "type": "agent_settled" }));
+    assert!(effects.is_empty(), "settled turn must not resend a server-queued follow-up: {effects:?}");
+    assert_eq!(s.messages.iter().filter(|m| m.role == Role::User).count(), 1);
+    assert_eq!(s.messages.iter().filter(|m| m.role == Role::User && m.text == msg).count(), 1);
+}
+
+#[test]
+fn busy_submission_is_delivered_once_for_every_agent() {
+    let user_count = |s: &ChatSessionState, text: &str| {
+        s.messages.iter().filter(|m| m.role == Role::User && m.text == text).count()
+    };
+
+    let mut pi = pi_session();
+    pi.apply_record(&json!({ "type": "agent_start" }));
+    assert!(pi.send("queued-pi").is_empty());
+    assert_eq!(pi.queue.len(), 1);
+    let effects = pi.apply_record(&json!({ "type": "agent_settled" }));
+    assert_eq!(effects, vec![Effect::SendPrompt { agent: AgentKind::Pi, text: "queued-pi".into() }]);
+    assert!(pi.queue.is_empty());
+    assert_eq!(user_count(&pi, "queued-pi"), 1);
+    assert!(pi.apply_record(&json!({ "type": "agent_settled" })).is_empty());
+    assert_eq!(user_count(&pi, "queued-pi"), 1);
+
+    let mut claude = ChatSessionState::new("claude", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    let first = claude.send("first");
+    assert_eq!(first.iter().filter(|e| matches!(e, Effect::SendPrompt { .. })).count(), 1);
+    assert!(claude.send("queued-claude").is_empty());
+    let effects = claude.apply_record(&json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": "done"
+    }));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendPrompt { agent: AgentKind::Claude, text }] if text == "queued-claude"
+    ));
+    assert!(claude.queue.is_empty());
+    assert_eq!(user_count(&claude, "queued-claude"), 1);
+    assert_eq!(user_count(&claude, "first"), 1);
+
+    let mut codex = ChatSessionState::new("codex", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    codex.codex_thread_id = Some("th-1".into());
+    let first = codex.send("first");
+    assert_eq!(first.iter().filter(|e| matches!(e, Effect::SendLine(l) if l.contains("turn/start"))).count(), 1);
+    assert!(codex.send("queued-codex").is_empty());
+    let effects = codex.apply_record(&json!({
+        "method": "turn/completed",
+        "params": { "threadId": "th-1", "turn": { "id": "t1", "status": "completed" } }
+    }));
+    assert_eq!(effects.iter().filter(|e| matches!(e, Effect::SendLine(l) if l.contains("turn/start"))).count(), 1);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::SendLine(line)] if line.contains("queued-codex")
+    ));
+    assert!(codex.queue.is_empty());
+    assert_eq!(user_count(&codex, "queued-codex"), 1);
+    assert_eq!(user_count(&codex, "first"), 1);
 }

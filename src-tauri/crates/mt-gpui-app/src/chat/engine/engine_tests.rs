@@ -778,7 +778,7 @@ fn queue_send_now_aborts_turn_then_sends_selected_row() {
 }
 
 #[test]
-fn queue_update_reconciliation_preserves_local_ids() {
+fn queue_update_never_mirrors_pi_server_queue_into_local_queue() {
     let mut s = pi_session();
     s.busy = true;
     s.send("alpha");
@@ -791,9 +791,9 @@ fn queue_update_reconciliation_preserves_local_ids() {
         "followUp": [{ "text": "beta" }, { "text": "gamma" }]
     }));
     let texts: Vec<&str> = s.queue.iter().map(|e| e.text.as_str()).collect();
-    assert_eq!(texts, vec!["beta", "gamma"]);
-    assert_eq!(s.queue[0].id, beta_id);
-    assert_ne!(s.queue[1].id, alpha_id);
+    assert_eq!(texts, vec!["alpha", "beta"]);
+    assert_eq!(s.queue[0].id, alpha_id);
+    assert_eq!(s.queue[1].id, beta_id);
 }
 
 #[test]
@@ -1658,4 +1658,91 @@ fn clearing_or_switching_sessions_clears_tps() {
     assert!(codex.tps().is_some());
     codex.resume_codex_thread("thread-2");
     assert!(codex.usage.is_none() && codex.tps().is_none());
+}
+
+#[test]
+fn live_assistant_replies_record_models_with_current_session_fallback() {
+    use mt_gpui_chat::model::types::ChatRowModel;
+    let mut pi = pi_session();
+    pi.model = Some("deepseek-flash".into());
+    pi.provider = Some("deepseek".into());
+    pi.apply_record(&json!({
+        "type": "message_start",
+        "message": { "role": "assistant", "content": [] }
+    }));
+    pi.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "hi" }
+    }));
+    assert_eq!(pi.messages[0].model.as_ref(), Some(&ChatRowModel::new(Some("deepseek"), "deepseek-flash")));
+    pi.apply_record(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "content": [{ "type": "text", "text": "hi" }]
+        }
+    }));
+    assert_eq!(pi.messages[0].model.as_ref(), Some(&ChatRowModel::new(Some("anthropic"), "claude-sonnet-4-5")));
+
+    let mut bare = pi_session();
+    bare.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "x" }
+    }));
+    assert_eq!(bare.messages[0].model, None);
+
+    let mut claude = ChatSessionState::new("c-model", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    claude.model = Some("Fable".into());
+    claude.apply_record(&json!({
+        "type": "stream_event",
+        "event": { "type": "message_start", "message": { "id": "m1", "model": "claude-fable" } }
+    }));
+    claude.apply_record(&json!({
+        "type": "stream_event",
+        "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "ok" } }
+    }));
+    assert_eq!(claude.messages[0].model.as_ref(), Some(&ChatRowModel::new(Some("claude"), "claude-fable")));
+    claude.apply_record(&json!({
+        "type": "assistant",
+        "requestedModel": "fable",
+        "message": { "id": "m1", "model": "claude-fable", "content": [{ "type": "text", "text": "ok" }] }
+    }));
+    assert_eq!(claude.messages[0].model.as_ref(), Some(&ChatRowModel::new(Some("claude"), "fable")));
+
+    let mut codex = ChatSessionState::new("x-model", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    codex.model = Some("gpt-5.1-codex".into());
+    codex.apply_record(&json!({
+        "method": "item/agentMessage/delta",
+        "params": { "itemId": "i1", "delta": "Hi" }
+    }));
+    assert_eq!(codex.messages.last().and_then(|m| m.model.as_ref()), Some(&ChatRowModel::new(Some("codex"), "gpt-5.1-codex")));
+    codex.apply_record(&json!({
+        "method": "item/completed",
+        "params": { "item": { "id": "i1", "type": "agentMessage", "text": "Hi done" } }
+    }));
+    assert_eq!(codex.messages.last().and_then(|m| m.model.as_ref()), Some(&ChatRowModel::new(Some("codex"), "gpt-5.1-codex")));
+}
+
+#[test]
+fn restored_history_keeps_explicit_models_and_falls_back_to_current_model() {
+    use mt_gpui_chat::model::types::ChatRowModel;
+    let mut codex = ChatSessionState::new("x-restore", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    codex.model = Some("gpt-5.1-codex".into());
+    let rollout = r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"done"}]}}}"#;
+    assert_eq!(codex.restore_transcript(rollout), 1);
+    assert_eq!(codex.messages[0].model.as_ref(), Some(&ChatRowModel::new(Some("codex"), "gpt-5.1-codex")));
+
+    let mut pi = pi_session();
+    pi.model = Some("fallback-model".into());
+    pi.restore_pi_messages(&[
+        json!({"role": "assistant", "provider": "p", "model": "explicit", "content": [{"type": "text", "text": "hi"}]}),
+        json!({"role": "assistant", "content": [{"type": "text", "text": "old"}]}),
+    ]);
+    assert_eq!(pi.messages[0].model.as_ref().map(|m| m.id.as_str()), Some("explicit"));
+    assert_eq!(pi.messages[1].model.as_ref().map(|m| m.id.as_str()), Some("fallback-model"));
 }

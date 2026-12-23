@@ -60,7 +60,6 @@ impl ChatSessionState {
         match self.agent {
             AgentKind::Pi => {
                 let req_id = self.next_id("steer");
-                self.pi_server_queue_active = true;
                 vec![Effect::SendLine(pi_prompt_line(&req_id, &text, &[], Some("steer")))]
             }
             AgentKind::Claude => {
@@ -185,21 +184,6 @@ impl ChatSessionState {
         self.abort_effects()
     }
 
-    /// Replace the local queue with the backend's list, preserving local ids and images
-    /// where the texts still match (best-effort send reconciliation).
-    pub fn reconcile_queue_texts(&mut self, texts: &[String]) {
-        let mut old = std::mem::take(&mut self.queue);
-        let mut next = Vec::with_capacity(texts.len());
-        for text in texts {
-            if let Some(idx) = old.iter().position(|e| &e.text == text) {
-                next.push(old.remove(idx));
-            } else {
-                let id = self.mint_queue_id();
-                next.push(QueueEntry { id, text: text.clone(), images: Vec::new() });
-            }
-        }
-        self.queue = next;
-    }
 
     /// Answer the active approval prompt. Produces the wire response.
     pub fn resolve_approval(&mut self, action: &ApprovalAction) -> Result<Vec<Effect>, String> {

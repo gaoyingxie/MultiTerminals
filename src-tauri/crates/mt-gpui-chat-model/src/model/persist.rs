@@ -7,7 +7,7 @@ use super::claude::claude_history_records;
 use super::codex::codex_rollout_records;
 use super::session::ChatDrafts;
 use super::timeline::{cap_tool_output, ChatToolState};
-use super::types::{ChatImage, ChatPermission, JournalRecord};
+use super::types::{ChatImage, ChatPermission, ChatRowModel, JournalRecord};
 use crate::message::{ChatMessage, MessageStatus, Role};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -173,12 +173,18 @@ fn finish_tool_row(messages: &mut Vec<ChatMessage>, id: &str, name: &str, result
     msg.status = if is_error { MessageStatus::Error } else { MessageStatus::Complete };
     msg.text = if output.is_empty() { format!("Tool: {name}") } else { format!("Tool: {name} → {}", &output[..output.floor_char_boundary(output.len().min(400))]) };
 }
+fn record_model(r: &JournalRecord) -> Option<ChatRowModel> {
+    if let Some(m) = r.get("model").and_then(|v| serde_json::from_value::<ChatRowModel>(v.clone()).ok()) { return ChatRowModel::clean(m.provider.as_deref(), &m.id); }
+    let m = r.get("message").filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))?;
+    ChatRowModel::clean(m.get("provider").and_then(Value::as_str), m.get("model").and_then(Value::as_str)?)
+}
 
 fn build_row(role: Role, text: String, r: &JournalRecord, images: Vec<ChatImage>) -> ChatMessage {
     let mut row = ChatMessage::new(role, text).with_status(MessageStatus::Complete);
     if let Some(id) = r.get("messageId").and_then(Value::as_str) { row = row.with_id(id); }
     if !images.is_empty() { row = row.with_images(images); }
     if let Some(ts) = ts_of(r) { row = row.with_timestamp_ms(ts); }
+    row.model = record_model(r);
     row
 }
 
@@ -228,8 +234,8 @@ pub fn records_to_messages(records: &[JournalRecord]) -> Vec<ChatMessage> {
                     continue;
                 }
                 let last_asst = messages.last().is_some_and(|m| m.role == Role::Assistant && m.status == MessageStatus::Complete);
-                if last_asst && is_delta { if let Some(last) = messages.last_mut() { last.text.push_str(text); } }
-                else if !is_delta && !last_asst { messages.push(ChatMessage::new(Role::Assistant, text)); }
+                if last_asst && is_delta { if let Some(last) = messages.last_mut() { last.text.push_str(text); if let Some(m) = record_model(r) { last.model = Some(m); } } }
+                else if !is_delta && !last_asst { let mut row = ChatMessage::new(Role::Assistant, text); row.model = record_model(r); messages.push(row); }
             }
             "tool_start" => {
                 let id = match r.str_field("toolCallId") { "" => "tool", s => s };
@@ -286,6 +292,48 @@ pub fn replay_pi_messages(messages: &[Value]) -> Vec<ChatMessage> { records_to_m
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replay_preserves_message_models_for_all_agents() {
+        let pi = vec![json!({
+            "role": "assistant",
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "hi"}]
+        })];
+        let rows = replay_pi_messages(&pi);
+        assert_eq!(
+            rows[0].model.as_ref().map(|m| (m.provider.as_deref(), m.id.as_str())),
+            Some((Some("anthropic"), "claude-sonnet-4-5"))
+        );
+
+        let claude = json!({
+            "type": "assistant",
+            "requestedModel": "deepseek-flash[1m]",
+            "message": {"id": "m1", "role": "assistant", "model": "deepseek-flash", "content": [{"type": "text", "text": "hello"}]}
+        })
+        .to_string();
+        let rows = replay_messages("claude", &claude);
+        assert_eq!(rows[0].model, Some(ChatRowModel::new(Some("claude"), "deepseek-flash[1m]")));
+
+        let codex = [
+            json!({"timestamp": "2026-11-25T01:00:00.000Z", "type": "turn_context", "payload": {"model": "gpt-5.1-codex"}}),
+            json!({
+                "timestamp": "2026-11-25T01:00:01.000Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {"type": "AgentMessage", "id": "a1", "content": [{"type": "text", "text": "done"}]}
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let rows = replay_messages("codex", &codex);
+        assert_eq!(rows[0].model, Some(ChatRowModel::new(Some("codex"), "gpt-5.1-codex")));
+    }
 
     #[test]
     fn persisted_session_round_trips_and_defaults_permission() {

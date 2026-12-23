@@ -817,7 +817,8 @@ impl ChatSessionState {
         if let Some(ordinal) = record.side_ordinal { self.side_ordinal = ordinal as usize; }
     }
     pub fn restore_transcript(&mut self, transcript: &str) -> usize {
-        let rows = replay_messages(self.agent.command(), transcript);
+        let mut rows = replay_messages(self.agent.command(), transcript);
+        self.fill_row_models(&mut rows);
         let usage = match self.agent {
             AgentKind::Claude => mt_gpui_chat::model::claude::claude_transcript_usage_with_window(transcript, self.current_model_context_window()),
             AgentKind::Codex => mt_gpui_chat::model::codex::codex_rollout_usage(transcript),
@@ -829,7 +830,8 @@ impl ChatSessionState {
         count
     }
     pub fn restore_pi_messages(&mut self, messages: &[Value]) -> usize {
-        let rows = replay_pi_messages(messages);
+        let mut rows = replay_pi_messages(messages);
+        self.fill_row_models(&mut rows);
         let count = rows.len();
         if count > 0 { self.messages = rows; self.remember_user_messages(); }
         count
@@ -837,9 +839,10 @@ impl ChatSessionState {
     pub fn apply_loaded_history(&mut self, rows: Vec<mt_gpui_chat::view::ChatMessage>) -> usize {
         self.apply_loaded_history_data(LoadedHistory { messages: rows, usage: None, tasks: None })
     }
-    pub fn apply_loaded_history_data(&mut self, loaded: LoadedHistory) -> usize {
+    pub fn apply_loaded_history_data(&mut self, mut loaded: LoadedHistory) -> usize {
         let count = loaded.messages.len();
         if count == 0 || self.messages.iter().any(|m| m.role != Role::System) { return 0; }
+        self.fill_row_models(&mut loaded.messages);
         let trailing_system = std::mem::take(&mut self.messages);
         self.messages = loaded.messages;
         self.remember_user_messages();

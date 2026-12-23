@@ -18,7 +18,7 @@ use mt_gpui_chat::model::session::{ChatDrafts, PromptHistory};
 use mt_gpui_chat::model::task_dock::TaskDockState;
 use mt_gpui_chat::model::timeline::ChatToolState;
 use mt_gpui_chat::model::types::{
-    ChatBackgroundTask, ChatCommand, ChatImage, ChatPermission, ChatUsage, ModelChoice,
+    ChatBackgroundTask, ChatCommand, ChatImage, ChatPermission, ChatRowModel, ChatUsage, ModelChoice,
 };
 use mt_gpui_chat::view::state::{ChatMessage, MessageStatus, Role};
 use mt_gpui_chat::view::subagent::{
@@ -160,6 +160,7 @@ pub struct ChatSessionState {
     /// Pi's `message_update` `messageId` is implicit; this tracks the open
     /// assistant stream for Claude's `streamed_text` de-duplication.
     pub streamed_text: String,
+    pub stream_model: Option<ChatRowModel>,
     /// Current reasoning row key (Pi/Claude); reset on each assistant message.
     pub current_reasoning_key: String,
     /// True when thinking deltas already opened a reasoning row for this message.
@@ -323,8 +324,6 @@ pub struct ChatSessionState {
     pub pi_queue_held: bool,
     /// In-flight Pi `clear_queue` request id initiated to drain after `agent_settled`.
     pub pi_drain_clear_id: Option<String>,
-    /// Whether `send` pushed busy prompts into Pi's server queue (vs local queue only).
-    pub pi_server_queue_active: bool,
     /// True when an in-flight Pi `new_session` was initiated by `rewind_pi` (not `/new`).
     pub pi_new_session_is_rewind: bool,
     pub pending_pi_resume: Option<(String, String)>, // in-flight Pi /resume target (id, path)
@@ -354,6 +353,7 @@ impl ChatSessionState {
             queue_paused: false,
             pending_send_now: None,
             streamed_text: String::new(),
+            stream_model: None,
             current_reasoning_key: String::new(),
             reasoning_streamed: false,
             streamed_reasoning: HashSet::new(),
@@ -453,7 +453,6 @@ impl ChatSessionState {
             pi_turn_failed: false,
             pi_queue_held: false,
             pi_drain_clear_id: None,
-            pi_server_queue_active: false,
             pi_new_session_is_rewind: false, pending_pi_resume: None,
             pending_history_replay: false,
             needs_pi_stats_refresh: false,
@@ -575,6 +574,15 @@ impl ChatSessionState {
         self.add_message(Role::System, format!("Error: {text}"), MessageStatus::Error);
     }
 
+    fn current_row_model(&self) -> Option<ChatRowModel> { ChatRowModel::clean(match self.agent { AgentKind::Pi => self.provider.as_deref(), AgentKind::Claude => Some("claude"), AgentKind::Codex => Some("codex") }, self.model.as_deref()?) }
+    pub fn fill_row_models(&mut self, rows: &mut [ChatMessage]) {
+        let Some(model) = self.current_row_model() else { return; };
+        for row in rows.iter_mut().filter(|m| m.role == Role::Assistant && m.model.is_none()) { row.model = Some(model.clone()); }
+    }
+    pub fn sync_streaming_assistant_model(&mut self) {
+        if let (Some(model), Some(row)) = (self.stream_model.clone(), self.messages.iter_mut().rev().find(|m| m.role == Role::Assistant && m.status == MessageStatus::Streaming)) { row.model = Some(model); }
+    }
+
     pub fn push_assistant_delta(&mut self, delta: &str) { self.push_assistant_delta_with_id(None, delta); }
     pub fn push_assistant_delta_with_id(&mut self, id: Option<&str>, delta: &str) {
         if delta.is_empty() { return; }
@@ -584,6 +592,7 @@ impl ChatSessionState {
         });
         if !matches_last {
             let mut row = ChatMessage::new(Role::Assistant, "").with_status(MessageStatus::Streaming);
+            row.model = self.stream_model.clone().or_else(|| self.current_row_model());
             if let Some(id) = id { row = row.with_id(id); }
             self.messages.push(row);
         }

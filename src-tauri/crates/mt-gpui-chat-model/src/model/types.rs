@@ -95,9 +95,9 @@ pub struct ChatRowModel {
     pub id: String,
 }
 impl ChatRowModel {
-    pub fn new(provider: Option<&str>, id: impl Into<String>) -> Self {
-        Self { provider: provider.map(str::to_string), id: id.into() }
-    }
+    pub fn new(provider: Option<&str>, id: impl Into<String>) -> Self { Self { provider: provider.map(str::to_string), id: id.into() } }
+    pub fn clean(provider: Option<&str>, id: &str) -> Option<Self> { let id = id.trim(); (!id.is_empty()).then(|| Self::new(provider.map(str::trim).filter(|p| !p.is_empty()), id)) }
+    pub fn label(&self, catalog: &[ModelChoice]) -> String { catalog.iter().find(|m| m.id == self.id && self.provider.as_deref().is_none_or(|p| m.provider == p)).or_else(|| catalog.iter().find(|m| m.id == self.id)).map_or_else(|| self.id.clone(), |m| m.name.clone()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

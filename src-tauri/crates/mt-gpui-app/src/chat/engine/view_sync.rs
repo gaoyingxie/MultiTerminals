@@ -81,7 +81,7 @@ pub fn plan_view_diff(prev: &ChatSnapshot, next: &ChatSnapshot) -> ViewDiff {
             && next_last.role == Role::Assistant
             && next_last.status == MessageStatus::Streaming
             && prev_last.text.len() < next_last.text.len()
-            && next_last.text.starts_with(&prev_last.text)
+            && next_last.text.starts_with(&prev_last.text) && prev_last.model == next_last.model
         {
             MessageDiff::Append(next_last.text[prev_last.text.len()..].to_string())
         } else {
@@ -141,7 +141,7 @@ fn diff_messages(prev: &[ChatMessage], next: &[ChatMessage]) -> MessageDiff {
             && next_last.status == MessageStatus::Streaming
             && prev_last.text.len() < next_last.text.len()
             && next_last.text.starts_with(&prev_last.text)
-            && prev_last.id == next_last.id
+            && prev_last.model == next_last.model && prev_last.id == next_last.id
             && prev_last.images == next_last.images
             && prev_last.subagent == next_last.subagent
             && prev_last.tool == next_last.tool

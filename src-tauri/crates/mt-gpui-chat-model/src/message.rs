@@ -2,7 +2,7 @@
 //! models and the GPUI chat view layer.
 
 use crate::model::timeline::ChatToolState;
-use crate::model::types::{ChatImage, SubagentRun};
+use crate::model::types::{ChatImage, ChatRowModel, SubagentRun};
 
 /// Who produced a timeline message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,68 +74,25 @@ pub struct ChatMessage {
     pub subagent: Option<SubagentRun>,
     /// Structured tool state for `Role::Tool` rows (full output kept here).
     pub tool: Option<ChatToolState>,
+    /// Which model wrote an assistant reply; absent until known.
+    pub model: Option<ChatRowModel>,
 }
 
 impl ChatMessage {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self {
-            id: None,
-            role,
-            text: text.into(),
-            timestamp_ms: None,
-            status: MessageStatus::Complete,
-            images: Vec::new(),
-            subagent: None,
-            tool: None,
-        }
+        Self { id: None, role, text: text.into(), timestamp_ms: None, status: MessageStatus::Complete, images: Vec::new(), subagent: None, tool: None, model: None }
     }
-
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-
-    pub fn with_images(mut self, images: Vec<ChatImage>) -> Self {
-        self.images = images;
-        self
-    }
-
-    pub fn with_image(mut self, image: ChatImage) -> Self {
-        self.images.push(image);
-        self
-    }
-
-    pub fn with_timestamp_ms(mut self, timestamp_ms: i64) -> Self {
-        self.timestamp_ms = Some(timestamp_ms);
-        self
-    }
-
-    pub fn with_status(mut self, status: MessageStatus) -> Self {
-        self.status = status;
-        self
-    }
-
-    pub fn with_subagent(mut self, subagent: SubagentRun) -> Self {
-        self.subagent = Some(subagent);
-        self
-    }
-
-    pub fn with_tool(mut self, tool: ChatToolState) -> Self {
-        self.tool = Some(tool);
-        self
-    }
-
-    pub fn has_subagent(&self) -> bool {
-        self.subagent.is_some()
-    }
-
-    pub fn has_images(&self) -> bool {
-        !self.images.is_empty()
-    }
-
-    pub fn timestamp_label(&self) -> Option<String> {
-        self.timestamp_ms.map(format_timestamp)
-    }
+    pub fn with_id(mut self, id: impl Into<String>) -> Self { self.id = Some(id.into()); self }
+    pub fn with_images(mut self, images: Vec<ChatImage>) -> Self { self.images = images; self }
+    pub fn with_image(mut self, image: ChatImage) -> Self { self.images.push(image); self }
+    pub fn with_timestamp_ms(mut self, timestamp_ms: i64) -> Self { self.timestamp_ms = Some(timestamp_ms); self }
+    pub fn with_status(mut self, status: MessageStatus) -> Self { self.status = status; self }
+    pub fn with_subagent(mut self, subagent: SubagentRun) -> Self { self.subagent = Some(subagent); self }
+    pub fn with_tool(mut self, tool: ChatToolState) -> Self { self.tool = Some(tool); self }
+    pub fn with_model(mut self, model: ChatRowModel) -> Self { self.model = Some(model); self }
+    pub fn has_subagent(&self) -> bool { self.subagent.is_some() }
+    pub fn has_images(&self) -> bool { !self.images.is_empty() }
+    pub fn timestamp_label(&self) -> Option<String> { self.timestamp_ms.map(format_timestamp) }
 }
 
 /// `HH:MM` from epoch milliseconds (UTC; transcripts use ISO stamps with `Z`).

@@ -1101,7 +1101,8 @@ impl AppView {
                 let mut controller = UpdateController::core();
                 while let Ok(command) = update_rx.recv() {
                     let phase = updates::run_update_command(&mut controller, &command);
-                    if out.send(AppMessage::UpdatePhase(phase)).is_err() {
+                    let installing = matches!(phase, UpdatePhase::Installing { .. });
+                    if out.send(AppMessage::UpdatePhase(phase)).is_err() || installing {
                         break;
                     }
                 }

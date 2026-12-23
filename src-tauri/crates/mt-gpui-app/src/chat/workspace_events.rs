@@ -736,7 +736,9 @@ impl ChatWorkspace {
                                 for (k, v) in obj.iter().filter(|(k, _)| k.as_str() != "type") { row.fields.insert(k.clone(), v.clone()); }
                                 Some(row)
                             }).collect();
-                            self.sessions[index].state.messages = mt_gpui_chat::model::persist::records_to_messages(&journal);
+                            let mut rows = mt_gpui_chat::model::persist::records_to_messages(&journal);
+                            self.sessions[index].state.fill_row_models(&mut rows);
+                            self.sessions[index].state.messages = rows;
                             self.sessions[index].state.task_dock = Default::default();
                             if let Some(usage) = last_usage { self.sessions[index].state.observe_usage(&usage); }
                         } else {

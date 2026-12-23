@@ -413,10 +413,9 @@ impl ChatView {
 
         let action_buttons = self.render_row_actions(ix, primary_index, &item, is_user, is_assistant, cx);
         let group_name = SharedString::from(format!("chat-row-{ix}"));
-        let stamp_el = item.timestamp_label().map(|s| {
-            label(theme.type_scale.micro, theme.fg_faint.to_hsla(), s).opacity(0.75).into_any_element()
-        });
+        let stamp_el = item.timestamp_label().map(|s| label(theme.type_scale.micro, theme.fg_faint.to_hsla(), s).opacity(0.75).into_any_element());
 
+        let model_el = item.model_label(&self.composer_controls.model_catalog).map(|s| label(theme.type_scale.micro, theme.fg_dim.to_hsla(), s).opacity(0.85).max_w(px(220. * zoom)).min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().into_any_element());
         let mut row = div()
             .group(group_name.clone())
             .flex().flex_col().w_full().min_w_0()
@@ -425,7 +424,7 @@ impl ChatView {
             .when(self.state.is_find_row(primary_index), |d| d.rounded(px(6.)).bg(theme.surface.to_hsla()))
             .child(body_element);
 
-        if !is_system && (!action_buttons.is_empty() || stamp_el.is_some()) {
+        if !is_system && (!action_buttons.is_empty() || stamp_el.is_some() || model_el.is_some()) {
             let mut meta = h_stack(4.)
                 .h(px(24.0 * zoom)).mt(px(2.0 * zoom))
                 .opacity(0.0)
@@ -436,6 +435,7 @@ impl ChatView {
             } else {
                 meta = meta.children(action_buttons);
                 if let Some(stamp) = stamp_el { meta = meta.child(div().ml(px(4.)).child(stamp)); }
+                if let Some(model) = model_el { meta = meta.child(model); }
             }
             row = row.child(meta);
         }
