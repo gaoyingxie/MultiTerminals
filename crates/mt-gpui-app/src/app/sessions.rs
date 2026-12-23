@@ -343,6 +343,7 @@ impl AppView {
         verb: &str,
         cx: &mut Context<Self>,
     ) {
+        self.clear_orch_overlay(cx);
         self.layout = out.layout;
         self.active_session = Some(out.focus);
         self.selected_project = self.workspace.state.active_project_id.clone();
@@ -379,6 +380,7 @@ impl AppView {
     }
 
     pub(super) fn close_session_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         let outcome = project_layouts::close_session(&mut self.workspace.state, self.layout.clone(), session_id);
         let Some(removed) = outcome.removed else {
             self.status = "Terminal not found".to_string();
@@ -388,19 +390,19 @@ impl AppView {
         self.attention.forget(&notify::session_attention_key(&removed.id));
         self.background_agent_trackers.remove(&removed.id);
         self.live_titles.remove(&removed.id);
-        let (removed_id, removed_title) = (removed.id.clone(), removed.title.clone());
+        let (removed_id, removed_title, removed_conv) = (removed.id.clone(), removed.title.clone(), removed.conversation_id.clone());
         if let Ok(handle) = self.bridge.handle() {
             let (client, sender) = (Arc::clone(&self.pty_client), self.bridge.sender());
             drop(handle.spawn_blocking(move || {
                 client.terminate(&removed_id);
-                let stopped = mt_core::orchestration::stop_all(&removed_id);
-                if !stopped.is_empty() {
-                    let _ = sender.send(AppMessage::ClosedTerminalStopped { title: removed_title, stopped: stopped.len() });
+                let stopped = mt_core::orchestration::close_workers_for_session(&removed_id, removed_conv.as_deref());
+                if stopped > 0 {
+                    let _ = sender.send(AppMessage::ClosedTerminalStopped { title: removed_title, stopped });
                 }
             }));
         } else {
             self.pty_client.terminate(&removed.id);
-            let _ = mt_core::orchestration::stop_all(&removed.id);
+            let _ = mt_core::orchestration::close_workers_for_session(&removed.id, removed.conversation_id.as_deref());
         }
         self.chat.update(cx, |c, cx| c.close_terminal_follow(&removed.id, cx));
         self.terminals.remove(&removed.id);
@@ -461,16 +463,17 @@ impl AppView {
     }
 
     pub(super) fn close_chat_session_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         if pane_layout::contains_session(self.layout.as_ref(), session_id) {
             self.layout = pane_layout::close_tab(self.layout.as_ref(), session_id).root;
         }
         self.attention.forget(&notify::session_attention_key(session_id));
         let was_hydrated = self.hydrated_chat_ids.remove(session_id);
-        let stop_id = session_id.to_string();
+        let stop_id = session_id.to_string(); let stop_conv = self.workspace.state.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.conversation_id.clone());
         if let Ok(handle) = self.bridge.handle() {
-            drop(handle.spawn_blocking(move || { let _ = mt_core::orchestration::stop_all(&stop_id); }));
+            drop(handle.spawn_blocking(move || { let _ = mt_core::orchestration::close_workers_for_session(&stop_id, stop_conv.as_deref()); }));
         } else {
-            let _ = mt_core::orchestration::stop_all(session_id);
+            let _ = mt_core::orchestration::close_workers_for_session(session_id, stop_conv.as_deref());
         }
         let closed_in_chat = self.chat.update(cx, |c, cx| c.close_session(session_id, cx));
         let before = self.workspace.state.sessions.len();
@@ -489,6 +492,7 @@ impl AppView {
     }
 
     pub(super) fn focus_or_add_session(&mut self, session_id: &str, pane_anchor: Option<&str>, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         if !self.workspace.state.sessions.iter().any(|s| s.id == session_id) {
             return;
         }
@@ -503,6 +507,7 @@ impl AppView {
     }
 
     pub(super) fn show_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         let Some(session) = self.workspace.state.sessions.iter().find(|s| s.id == session_id).cloned() else {
             self.status = "Terminal not found".to_string();
             cx.notify();
@@ -519,6 +524,7 @@ impl AppView {
     }
 
     pub(super) fn switch_to_project(&mut self, project_id: &str, preferred_session: Option<&str>, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         let (target_tab, chat_target) = self.project_default_tab(project_id);
         if self.active_tab != target_tab {
             self.select_tab(target_tab, cx);

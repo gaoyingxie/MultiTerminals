@@ -71,7 +71,7 @@ pub(super) enum SurfaceSwitchPlan {
 
 /// Normalize a workspace / project path for Windows-safe comparison
 /// (trim, `\` → `/`, strip trailing slashes, ASCII lowercase).
-pub(super) fn normalize_workspace_path(path: &str) -> String {
+pub(crate) fn normalize_workspace_path(path: &str) -> String {
     path.trim()
         .replace('\\', "/")
         .trim_end_matches('/')

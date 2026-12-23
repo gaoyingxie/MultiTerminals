@@ -55,6 +55,32 @@ impl OrchestrationService {
         stopped
     }
 
+    /// Close a sidebar group: stop live worker processes and permanently remove
+    /// every requested worker so snapshots and restarts never revive them.
+    pub fn close_workers_from_ui(&self, worker_ids: &[String]) -> usize {
+        let (removed, live, changes) = {
+            let mut reg = self.registry.lock_or_recover();
+            let live: Vec<String> = worker_ids.iter().filter(|id| reg.workers.get(*id).is_some_and(|_| !reg.reaped_workers.contains(*id))).cloned().collect();
+            let (removed, changes) = cancel_workers_locked(&mut reg, worker_ids, now_ms());
+            for w in &removed {
+                reg.workers.remove(&w.id);
+                reg.by_session.remove(&w.session_id);
+                reg.by_session.remove(&w.tab_id);
+                reg.reaped_workers.remove(&w.id);
+                reg.send_keys.retain(|_, id| id != &w.id);
+            }
+            (removed, live, changes)
+        };
+        if removed.is_empty() { return 0; }
+        self.persist_state();
+        for (pid, rid) in changes { self.emit_tasks_changed(&pid, &rid); }
+        for w in &removed {
+            crate::orchestration_bot_sync::sync_event(&OrchEvent::WorkerStopped { worker: w.clone() });
+            if live.contains(&w.id) { self.runtime.stop_worker_process(&w.tab_id, "closed"); }
+        }
+        removed.len()
+    }
+
     pub(super) fn finalize_stopped_workers(&self, stopped: &[WorkerRecord], changes: Vec<(String, String)>) {
         if !stopped.is_empty() { self.persist_state(); }
         for worker in stopped {

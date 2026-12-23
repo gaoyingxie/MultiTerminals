@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="icons/icon.png" alt="MultiTerminals" width="64" valign="middle" /></a> MultiTerminals
+  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="packaging/icons/icon.png" alt="MultiTerminals" width="64" valign="middle" /></a> MultiTerminals
 </h1>
 
 <p align="center">
@@ -92,7 +92,7 @@ No Chromium, no Node runtime, and no persistent WebView2 renderer. GPUI draws te
 
 Windows 10 1809+ (x64). Per-user install, no administrator rights.
 
-- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.3_x64-setup.exe) · checksum `SHA256-1.0.3.txt`
+- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.4_x64-setup.exe) · checksum `SHA256-1.0.4.txt`
 - **npm:** `npx multi-terminals@latest` (first run opens the installer, run again to launch) · or `npm i -g multi-terminals`
 - **Upgrades:** install over the old version and relaunch; running terminals stay alive
 
@@ -115,4 +115,4 @@ Dev window: `cargo run -p multiterminals`. Packaging and release scripts are doc
 
 ## License
 
-MultiTerminals is released under the [MIT License](LICENSE). Bundled ConPTY binaries are redistributed unmodified from Microsoft's MIT-licensed package; see [conpty/NOTICE.txt](conpty/NOTICE.txt).
+MultiTerminals is released under the [MIT License](LICENSE). Bundled ConPTY binaries are redistributed unmodified from Microsoft's MIT-licensed package; see [packaging/conpty/NOTICE.txt](packaging/conpty/NOTICE.txt).

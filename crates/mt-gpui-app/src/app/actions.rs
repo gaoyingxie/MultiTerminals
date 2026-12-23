@@ -204,7 +204,9 @@ impl AppView {
         }
     }
 
+    pub(super) fn clear_orch_overlay(&mut self, cx: &mut Context<Self>) { self.orch.update(cx, |ui, _| ui.clear_overlay()); }
     pub(super) fn select_project(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         let (target_tab, chat_target) = self.project_default_tab(&project_id);
         if self.active_tab != target_tab {
             self.select_tab(target_tab, cx);
@@ -242,6 +244,7 @@ impl AppView {
     }
 
     pub(super) fn select_tab(&mut self, tab: MainTab, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         let changed = self.active_tab != tab;
         if changed {
             self.chat.update(cx, |c, cx| {
@@ -392,6 +395,7 @@ impl AppView {
     }
 
     fn close_current_tab(&mut self, cx: &mut Context<Self>) {
+        self.clear_orch_overlay(cx);
         if !self.dismiss_top_overlay() {
             match self.active_tab {
                 MainTab::Chat => {
@@ -464,7 +468,7 @@ impl AppView {
             ShellAction::ToggleSidebar => self.toggle_sidebar(cx),
             ShellAction::ToggleTheme => self.toggle_theme(cx),
             ShellAction::OpenSettings => {
-                self.settings_open = true;
+                self.settings_open = true; self.clear_orch_overlay(cx);
                 self.status = "Settings opened".to_string();
                 cx.notify();
             }
@@ -864,7 +868,7 @@ impl AppView {
                 }
                 MenuOutcome::Pick { id, .. } if id == "settings.panel" => {
                     self.menu_open = false;
-                    self.settings_open = true;
+                    self.settings_open = true; self.clear_orch_overlay(cx);
                 }
                 MenuOutcome::Pick { id, action } => {
                     self.apply_menu_effect(actions::menu_effect_for(&id, action), window, cx);
@@ -1059,7 +1063,7 @@ impl AppView {
     }
 
     pub(super) fn toggle_gear_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = !self.menu_open;
+        self.clear_orch_overlay(cx); self.menu_open = !self.menu_open;
         if self.menu_open {
             self.context_menu = None;
             let items = self.gear_menu_items();

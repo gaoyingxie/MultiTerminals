@@ -3,11 +3,11 @@
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString};
 use mt_core::orchestration::{CircuitBreakerSnapshot, OrchRun, OrchTask, WorkerRecord};
-use mt_gpui_theme::gpui_compat::tooltip_builder;
+use mt_gpui_theme::gpui_compat::{colored_icon, svg_icon, tooltip_builder, KitIconName};
 use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
-    h_stack, v_stack, Button, ButtonKind, Card, EmptyState, PillBadge, SectionHead, StatTile,
-    StatusDot, Tone,
+    h_stack, v_stack, Button, ButtonKind, Card, EmptyState, IconButton, PillBadge, SectionHead,
+    StatTile, StatusDot, Tone,
 };
 
 use super::model::{
@@ -16,6 +16,7 @@ use super::model::{
     BannerMode, FeedbackKind, OrchBannerModel, OrchestrationSession, SidebarWorkerGroupModel,
     SidebarWorkerRowModel, SummaryModel, WorkerCardModel,
 };
+use crate::chat::AgentKind;
 use super::{OrchestrationUi, OrchestrationUiAction};
 
 fn kind_tone(kind: &str) -> Tone {
@@ -161,11 +162,10 @@ pub(super) fn render_sidebar_group(
         ui.active_worker_id(),
         ui.is_group_collapsed(&session.id),
     )?;
-    Some(render_sidebar_group_model(session, &model, theme, cx))
+    Some(render_sidebar_group_model(&model, theme, cx))
 }
 
-fn render_sidebar_group_model(
-    session: &OrchestrationSession,
+pub(super) fn render_sidebar_group_model(
     model: &SidebarWorkerGroupModel,
     theme: &GraphiteTheme,
     cx: &mut Context<OrchestrationUi>,
@@ -173,7 +173,14 @@ fn render_sidebar_group_model(
     let sid = &model.session_id;
     let toggle_sid = sid.clone();
     let summary_sid = sid.clone();
-    let stop_session = session.clone();
+    let close_sid = sid.clone();
+    let close_ids: Vec<String> = model.rows.iter().map(|row| row.worker_id.clone()).collect();
+    let stop_ids: Vec<String> = model.rows.iter().filter(|row| row.can_stop).map(|row| row.worker_id.clone()).collect();
+    let close_btn = (!close_ids.is_empty()).then(|| IconButton::new(*theme, SharedString::from(format!("orch-close-group-{sid}")), colored_icon(KitIconName::X, 14., theme.fg_dim.to_hsla())).size(24.).tooltip("Close all workers")
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.fire_action(OrchestrationUiAction::CloseGroup { worker_ids: close_ids.clone(), session_id: close_sid.clone() }, cx);
+        })));
 
     let head_left = h_stack(4.)
         .min_w_0()
@@ -211,19 +218,16 @@ fn render_sidebar_group_model(
     let head = h_stack(6.)
         .justify_between().min_h(px(20.)).px(px(4.))
         .child(head_left)
-        .when(model.counts.active > 0, |el| {
-            el.child(
-                Button::new(*theme, SharedString::from(format!("orch-stop-all-{sid}")), "Stop All")
-                    .ghost()
-                    .xs()
-                    .tooltip("Stop all active workers for this session")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        let actions = this.request_stop_all(&stop_session);
-                        this.emit_actions(actions, cx);
-                    })),
-            )
-        });
+        .when(model.counts.active > 0, |el| el.child(
+            Button::new(*theme, SharedString::from(format!("orch-stop-all-{sid}")), "Stop All")
+                .ghost().xs().tooltip("Stop all active workers for this session")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    let actions = stop_ids.iter().cloned().map(|worker_id| OrchestrationUiAction::StopWorker { worker_id }).collect();
+                    this.emit_actions(actions, cx);
+                })),
+        ))
+        .children(close_btn);
 
     let c = model.counts;
     let counts_row = div()
@@ -231,7 +235,7 @@ fn render_sidebar_group_model(
         .child(format!("{} working · {} approval · {} ask · {} stalled", c.working, c.approval, c.ask, c.stalled));
 
     v_stack(1.)
-        .ml(px(12.)).mr(px(7.)).mb(px(4.)).pl(px(8.))
+        .ml(px(24.)).mr(px(7.)).mb(px(4.)).pl(px(12.))
         .border_l_1().border_color(theme.rule.to_hsla())
         .child(head)
         .child(counts_row)
@@ -246,6 +250,7 @@ fn render_sidebar_row(
 ) -> AnyElement {
     let worker_id = row.worker_id.clone();
     let stop_id = row.worker_id.clone();
+    let agent = AgentKind::from_command(&row.agent);
     let mut el = h_stack(6.)
         .id(SharedString::from(format!("orch-sidebar-worker-{}", row.worker_id)))
         .h(px(24.)).px(px(5.)).rounded(px(theme.metrics.radius)).cursor_pointer()
@@ -260,6 +265,7 @@ fn render_sidebar_row(
             this.fire_action(OrchestrationUiAction::OpenWorker { worker_id: worker_id.clone() }, cx);
         }))
         .child(dot(theme, &row.dot_state))
+        .when_some(agent, |el, agent| el.child(svg_icon(agent.icon(), 12., agent.icon_color(theme).to_hsla())))
         .child(div().flex_1().min_w_0().text_size(px(theme.type_scale.base_sm)).text_ellipsis().child(row.title.clone()));
 
     if let Some(badge) = &row.badge {
@@ -268,10 +274,6 @@ fn render_sidebar_row(
                 .id(SharedString::from(format!("orch-sidebar-badge-{}", row.worker_id)))
                 .tooltip(tooltip_builder(badge.tooltip.clone()))
                 .child(pill(theme, badge.label, badge.kind)),
-        );
-    } else if row.show_agent {
-        el = el.child(
-            div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(row.agent.clone()),
         );
     }
     if row.can_stop {

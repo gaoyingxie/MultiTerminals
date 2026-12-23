@@ -354,7 +354,7 @@ impl AppView {
                         match menu_ui::activate_at(&items, &mut this.menu_nav, depth, row) {
                             MenuOutcome::Pick { id, action: _ } if id == "settings.panel" => {
                                 this.menu_open = false;
-                                this.settings_open = true;
+                                this.settings_open = true; this.clear_orch_overlay(cx);
                                 cx.notify();
                             }
                             MenuOutcome::Pick { id, action } => {

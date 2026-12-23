@@ -701,7 +701,6 @@ pub struct SidebarWorkerRowModel {
     pub is_active_row: bool,
     pub needs_approval: bool,
     pub badge: Option<WorkerRowBadge>,
-    pub show_agent: bool,
     pub can_stop: bool,
     pub stop_tooltip: String,
 }
@@ -732,25 +731,51 @@ pub fn build_sidebar_group_model(
     let runs = runs_for_session(all_runs, session);
     let gate_tasks = waiting_gate_tasks_for_session(all_tasks, session);
     let breaker = circuit_breaker_for_session(breakers, session);
-    if workers.is_empty() && runs.is_empty() && gate_tasks.is_empty() && breaker.is_none() {
+    build_group_model_from(&session.id, &workers, !runs.is_empty(), &gate_tasks, breaker, active_worker_id, collapsed)
+}
+
+/// Build the project-level group for workers that match no session row.
+pub fn build_orphan_group_model(project_id: &str, workers: &[WorkerRecord], active_worker_id: Option<&str>, collapsed: bool) -> Option<SidebarWorkerGroupModel> {
+    build_group_model_from(&format!("project:{project_id}"), workers, false, &[], None, active_worker_id, collapsed)
+}
+
+/// Workers whose cwd/worktree belongs to `project_path` but match no session.
+pub fn orphan_workers_for_project(all_workers: &[WorkerRecord], sessions: &[OrchestrationSession], project_path: &str) -> Vec<WorkerRecord> {
+    let root = crate::app::session_registry::normalize_workspace_path(project_path);
+    let within = |path: &str| {
+        let p = crate::app::session_registry::normalize_workspace_path(path);
+        !root.is_empty() && (p == root || p.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/')))
+    };
+    let mut list: Vec<WorkerRecord> = all_workers.iter().filter(|w| {
+        !sessions.iter().any(|s| worker_belongs_to_session(w, s))
+            && (within(&w.cwd) || w.worktree.as_ref().is_some_and(|wt| within(&wt.repo_root)))
+    }).cloned().collect();
+    list.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    list
+}
+
+fn build_group_model_from(
+    session_id: &str,
+    workers: &[WorkerRecord],
+    has_runs: bool,
+    gate_tasks: &[OrchTask],
+    breaker: Option<&CircuitBreakerSnapshot>,
+    active_worker_id: Option<&str>,
+    collapsed: bool,
+) -> Option<SidebarWorkerGroupModel> {
+    if workers.is_empty() && !has_runs && gate_tasks.is_empty() && breaker.is_none() {
         return None;
     }
-    let counts = worker_group_counts(&workers);
+    let counts = worker_group_counts(workers);
     let header_label = if counts.active > 0 {
         format!("Workers ({}/{})", counts.active, counts.total)
     } else {
         format!("Workers ({})", counts.total)
     };
     let group_badge = if breaker.is_some() {
-        Some(GroupBadgeModel {
-            label: "Paused".to_string(),
-            kind: "danger",
-        })
+        Some(GroupBadgeModel { label: "Paused".to_string(), kind: "danger" })
     } else if !gate_tasks.is_empty() {
-        Some(GroupBadgeModel {
-            label: format!("Gate ({})", gate_tasks.len()),
-            kind: "gate",
-        })
+        Some(GroupBadgeModel { label: format!("Gate ({})", gate_tasks.len()), kind: "gate" })
     } else {
         None
     };
@@ -761,10 +786,7 @@ pub fn build_sidebar_group_model(
             let status_text = worker_status_label(worker);
             let model_label = worker_model_label(worker);
             let tooltip = match model_label {
-                Some(model) => format!(
-                    "{} · {} ({}) · {}",
-                    worker.title, worker.agent, model, status_text
-                ),
+                Some(model) => format!("{} · {} ({}) · {}", worker.title, worker.agent, model, status_text),
                 None => format!("{} · {} · {}", worker.title, worker.agent, status_text),
             };
             let badge = worker_row_badge(worker);
@@ -777,7 +799,6 @@ pub fn build_sidebar_group_model(
                 dot_state: worker_dot_state(worker).to_string(),
                 is_active_row: active_worker_id == Some(worker.id.as_str()),
                 needs_approval: worker.waiting_approval && active,
-                show_agent: badge.is_none(),
                 badge,
                 can_stop: active,
                 stop_tooltip: format!("Stop worker \"{}\"", worker.title),
@@ -785,7 +806,7 @@ pub fn build_sidebar_group_model(
         })
         .collect();
     Some(SidebarWorkerGroupModel {
-        session_id: session.id.clone(),
+        session_id: session_id.to_string(),
         header_label,
         counts,
         waiting_gate_count: gate_tasks.len(),
@@ -2252,5 +2273,29 @@ mod tests {
         assert_eq!(dag.groups[0].pill, "1/2 · active");
         assert!(!dag.groups[0].tasks[0].can_open_worker);
         assert_eq!(dag.groups[0].tasks[0].meta_text, "t1");
+    }
+
+    #[test]
+    fn project_orphan_workers_render_below_sessions_after_owned_groups() {
+        let s = OrchestrationSession::new("tab-1", Some("conv-1"));
+        let other = OrchestrationSession::new("tab-2", Some("conv-2"));
+        let owned = WorkerRecord { id: "w1".into(), parent_session_id: "conv-1".into(), ..worker("w1") };
+        let orphan_sub = WorkerRecord { id: "w2".into(), parent_session_id: "gone".into(), cwd: "C:\\repo\\sub".into(), created_at: 20, ..worker("w2") };
+        let orphan_other_project = WorkerRecord { id: "w3".into(), parent_session_id: "gone".into(), cwd: "C:\\other".into(), ..worker("w3") };
+        let orphan_worktree = WorkerRecord {
+            id: "w4".into(), parent_session_id: "gone".into(), cwd: "C:\\wt".into(), created_at: 30,
+            worktree: Some(WorkerWorktree { repo_root: "C:\\repo".into(), path: "C:\\wt".into(), branch: "wt".into(), base_branch: None, base_commit: "c".into(), merged: false, cleaned: false }),
+            ..worker("w4")
+        };
+        let all = vec![owned, orphan_sub, orphan_other_project, orphan_worktree];
+        let sessions = vec![s.clone(), other];
+        let orphans = orphan_workers_for_project(&all, &sessions, "C:\\repo");
+        assert_eq!(orphans.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(), ["w2", "w4"]);
+        let orphan_model = build_orphan_group_model("p1", &orphans, None, false).unwrap();
+        assert_eq!(orphan_model.session_id, "project:p1");
+        assert_eq!(orphan_model.header_label, "Workers (2/2)");
+        assert_eq!(orphan_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w2", "w4"]);
+        let owned_model = build_sidebar_group_model(&s, &all, &[], &[], &[], None, false).unwrap();
+        assert_eq!(owned_model.rows.iter().map(|r| r.worker_id.as_str()).collect::<Vec<_>>(), ["w1"]);
     }
 }

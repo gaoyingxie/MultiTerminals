@@ -19,8 +19,8 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const read = (...parts) => readFileSync(path.join(projectRoot, ...parts), 'utf8')
 const currentVersion = JSON.parse(read('package.json')).version
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const nsi = read('nsis', 'installer.nsi')
-const utils = read('nsis', 'utils.nsh')
+const nsi = read('packaging', 'nsis', 'installer.nsi')
+const utils = read('packaging', 'nsis', 'utils.nsh')
 const npmCli = read('npm', 'bin', 'multi-terminals.mjs')
 
 let checks = 0
@@ -144,8 +144,8 @@ check('language staging fills placeholder and adds exactly one BOM', () => {
   assert.ok(!once.includes('{{product_name}}'))
   assert.equal(prepareLanguageFile(once), once)
   // The checked-in language files stay BOM-less; only the staged copies get the BOM.
-  assert.ok(!read('nsis', 'English.nsh').startsWith('\uFEFF'))
-  assert.ok(!read('nsis', 'SimpChinese.nsh').startsWith('\uFEFF'))
+  assert.ok(!read('packaging', 'nsis', 'English.nsh').startsWith('\uFEFF'))
+  assert.ok(!read('packaging', 'nsis', 'SimpChinese.nsh').startsWith('\uFEFF'))
 })
 
 
@@ -202,8 +202,8 @@ check('version manifests agree across package.json, npm, Cargo and changelog', (
   assert.match(read('npm', 'CHANGELOG.md'), new RegExp(`^## ${version}$`, 'm'))
 })
 
-check('icons/icon.ico is a valid multi-size Windows icon (16/32/48/256)', () => {
-  const ico = readFileSync(path.join(projectRoot, 'icons', 'icon.ico'))
+check('packaging/icons/icon.ico is a valid multi-size Windows icon (16/32/48/256)', () => {
+  const ico = readFileSync(path.join(projectRoot, 'packaging', 'icons', 'icon.ico'))
   assert.ok(ico.length >= 6, 'icon.ico is truncated')
   assert.equal(ico.readUInt16LE(0), 0, 'ICONDIR reserved must be 0')
   assert.equal(ico.readUInt16LE(2), 1, 'ICONDIR type must be 1 (ICO)')
@@ -226,9 +226,9 @@ check('icons/icon.ico is a valid multi-size Windows icon (16/32/48/256)', () => 
   }
 })
 
-check('build.rs embeds icons/icon.ico as RT_GROUP_ICON (ID 1) into multiterminals.exe', () => {
+check('build.rs embeds packaging/icons/icon.ico as RT_GROUP_ICON (ID 1) into multiterminals.exe', () => {
   const buildRs = read('build.rs')
-  assert.ok(buildRs.includes('cargo:rerun-if-changed=icons/icon.ico'))
+  assert.ok(buildRs.includes('cargo:rerun-if-changed=packaging/icons/icon.ico'))
   assert.ok(buildRs.includes('const RT_ICON: u16 = 3'))
   assert.ok(buildRs.includes('const RT_GROUP_ICON: u16 = 14'))
   assert.ok(buildRs.includes('const APP_ICON_GROUP_ID: u16 = 1'))

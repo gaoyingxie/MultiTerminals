@@ -282,6 +282,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_orch_overlay(cx);
         let chat_slots = self.chat.read(cx).project_chat_slots();
         let active_chat = self.chat.read(cx).active_tab_id();
         let plan = self.session_registry(&chat_slots, active_chat.as_deref(), self.active_tab == MainTab::Chat).plan_activate(session_id);
@@ -318,6 +319,7 @@ impl AppView {
         pos: (f32, f32),
         cx: &mut Context<Self>,
     ) {
+        self.clear_orch_overlay(cx);
         let chat_slots = self.chat.read(cx).project_chat_slots();
         let active_chat = self.chat.read(cx).active_tab_id();
         let plan = self.session_registry(&chat_slots, active_chat.as_deref(), self.active_tab == MainTab::Chat).plan_close(session_id);

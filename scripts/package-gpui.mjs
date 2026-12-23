@@ -29,7 +29,7 @@ import { collectRelease } from './collect-release.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const releaseDir = path.join(projectRoot, 'target', 'release')
-const nsisSourceDir = path.join(projectRoot, 'nsis')
+const nsisSourceDir = path.join(projectRoot, 'packaging', 'nsis')
 const stageDir = path.join(releaseDir, 'nsis', 'gpui')
 const bundleDir = path.join(releaseDir, 'bundle', 'nsis')
 
@@ -186,10 +186,10 @@ function main() {
 
   const { app, daemon } = buildBinaries({ skipBuild })
 
-  const conptyDir = path.join(projectRoot, 'conpty')
+  const conptyDir = path.join(projectRoot, 'packaging', 'conpty')
   const conptyFiles = ['conpty.dll', 'OpenConsole.exe', 'NOTICE.txt']
   for (const name of conptyFiles) requireFile(path.join(conptyDir, name), 'bundled ConPTY resources are incomplete')
-  const icon = requireFile(path.join(projectRoot, 'icons', 'icon.ico'), 'installer icon is missing')
+  const icon = requireFile(path.join(projectRoot, 'packaging', 'icons', 'icon.ico'), 'installer icon is missing')
 
   console.log(`Staging installer files in ${stageDir}`)
   rmSync(stageDir, { recursive: true, force: true })

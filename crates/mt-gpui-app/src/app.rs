@@ -90,7 +90,7 @@ mod dialogs;
 mod events;
 mod plugin_surface;
 mod render;
-mod session_registry;
+pub(crate) mod session_registry;
 mod sessions;
 mod sidebar;
 mod tabs;
@@ -1568,7 +1568,7 @@ impl Render for AppView {
             });
         }
         if !self.settings.plugin_tab_visible(self.active_tab) {
-            self.active_tab = MainTab::Terminal;
+            self.active_tab = MainTab::Terminal; self.clear_orch_overlay(cx);
             self.pending_terminal_focus = true;
         }
         self.apply_window_title(window);

@@ -12,12 +12,12 @@ npm/*.exe
 # Rust build output. `target/` is gigabytes of build output.
 /target/
 
-# Icon output derived from icons/icon.svg. The generator went with the Electron
+# Icon output derived from packaging/icons/icon.svg. The generator went with the Electron
 # build (README, "应用图标是怎么生成的"), so what is ignored here is the extra sizes
 # it used to emit. The source of record — icon.svg — stays committed, and so do
 # icon.ico and icon.png, so a fresh clone can package without regenerating first.
-/icons/generated/
-/icons/icon-sheet.png
+/packaging/icons/generated/
+/packaging/icons/icon-sheet.png
 
 # tsc writes these despite noEmit when composite is on
 *.tsbuildinfo

@@ -186,8 +186,8 @@ check(
     updateSource.includes('if ($ok) {{') &&
     updateSource.includes('try {{ Start-Process -FilePath {app} }} catch {{ "restart failed: $_" }}'),
 )
-const utilsNsh = readFileSync(path.join(projectRoot, 'nsis', 'utils.nsh'), 'utf8')
-const installerNsi = readFileSync(path.join(projectRoot, 'nsis', 'installer.nsi'), 'utf8')
+const utilsNsh = readFileSync(path.join(projectRoot, 'packaging', 'nsis', 'utils.nsh'), 'utf8')
+const installerNsi = readFileSync(path.join(projectRoot, 'packaging', 'nsis', 'installer.nsi'), 'utf8')
 check(
   'NSIS app check retries taskkill instead of aborting after one 500ms poll',
   utilsNsh.includes('kill_loop_${UniqueID}') &&

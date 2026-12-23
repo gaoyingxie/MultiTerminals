@@ -1,4 +1,4 @@
-//! Embeds `icons/icon.ico` as Win32 `RT_GROUP_ICON` (ID 1) / `RT_ICON` resources
+//! Embeds `packaging/icons/icon.ico` as Win32 `RT_GROUP_ICON` (ID 1) / `RT_ICON` resources
 //! into `multiterminals.exe` using pure Rust std (no external build crates or
 //! `rc.exe` PATH lookup required, so `--locked --offline` builds always succeed).
 
@@ -15,7 +15,7 @@ const MEM_ICON: u16 = 0x1010; // MOVEABLE | DISCARDABLE
 const MEM_GROUP_ICON: u16 = 0x1030; // MOVEABLE | PURE | DISCARDABLE
 
 fn main() {
-    println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=packaging/icons/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -29,7 +29,7 @@ fn main() {
         env::var("OUT_DIR").unwrap_or_else(|e| panic!("OUT_DIR missing: {e}")),
     );
 
-    let ico_path = manifest_dir.join("icons").join("icon.ico");
+    let ico_path = manifest_dir.join("packaging").join("icons").join("icon.ico");
     let ico = fs::read(&ico_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
     let res = build_icon_res(&ico)

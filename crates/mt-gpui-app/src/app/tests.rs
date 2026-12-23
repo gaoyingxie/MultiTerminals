@@ -475,6 +475,18 @@ fn global_attention_dots_are_not_rendered_in_shell_chrome() {
     assert!(sidebar.contains("render_session_mark"));
 }
 
+#[test]
+fn sidebar_working_spinner_shows_only_for_busy_without_attention_or_done() {
+    use super::sidebar::shows_working_spinner;
+    assert!(shows_working_spinner(false, false, true));
+    assert!(!shows_working_spinner(false, false, false));
+    assert!(!shows_working_spinner(true, false, true));
+    assert!(!shows_working_spinner(false, true, true));
+    let sidebar = include_str!("sidebar.rs");
+    assert!(sidebar.contains("shows_working_spinner(has_attention, has_done, is_busy)"));
+    assert!(sidebar.contains("Spinner::new()"));
+}
+
 fn blank_chat_record(n: usize, cwd: &str) -> PersistedChatSession {
     let mut state = crate::chat::engine::ChatSessionState::new(
         format!("gpui_{n}"),
@@ -833,4 +845,59 @@ fn agent_sessions_use_distinct_brand_icons_in_graphite() {
     assert!(!AgentKind::Claude.title_mentions("VS build failure"));
     assert!(AgentKind::Pi.title_mentions("Pi session"));
     assert!(!AgentKind::Pi.title_mentions("pipeline"));
+}
+
+#[test]
+fn sidebar_worker_groups_render_below_sessions_and_close_with_x() {
+    let sidebar = include_str!("sidebar.rs");
+    assert!(sidebar.contains("v_stack(2.).child(row).children(group).into_any_element()"));
+    assert!(!sidebar.contains("children(group).child(row)"));
+    let sessions = sidebar.find(".children(sessions.iter().map(|e| self.render_project_session_row")
+        .expect("session rows in project body");
+    let orphans = sidebar.find(".children(orphan_group)").expect("orphan group in project body");
+    assert!(sessions < orphans, "project orphan workers must render below every session");
+
+    let view = include_str!("../orchestration_ui/view.rs");
+    assert!(view.contains("orch-close-group-{sid}"));
+    assert!(view.contains("KitIconName::X"));
+    assert!(view.contains("CloseGroup { worker_ids: close_ids.clone(), session_id: close_sid.clone() }"));
+    assert!(view.contains(".ml(px(24.)).mr(px(7.)).mb(px(4.)).pl(px(12.))"));
+    assert!(view.contains("cx.stop_propagation();"));
+}
+
+#[test]
+fn sidebar_rows_hide_right_agent_text_and_map_workers_to_brand_icons() {
+    use crate::chat::AgentKind;
+    let sidebar = include_str!("sidebar.rs");
+    let view = include_str!("../orchestration_ui/view.rs");
+    assert!(!sidebar.contains("agent_text"));
+    assert!(!sidebar.contains("terminal_agent"));
+    assert!(!view.contains("show_agent"));
+    assert!(!view.contains(".child(row.agent.clone())"));
+    assert!(view.contains("let agent = AgentKind::from_command(&row.agent);"));
+    assert!(view.contains("svg_icon(agent.icon(), 12., agent.icon_color(theme).to_hsla())"));
+    for (command, agent) in [("claude", AgentKind::Claude), ("codex", AgentKind::Codex), ("pi", AgentKind::Pi)] {
+        assert_eq!(AgentKind::from_command(command), Some(agent));
+        assert!(agent.icon().contains(command), "worker agent must map to its brand icon");
+    }
+}
+
+#[test]
+fn every_main_navigation_entry_clears_the_orchestration_overlay() {
+    let cases = [
+        (include_str!("actions.rs"), vec!["fn select_project(", "fn select_tab(", "fn close_current_tab(", "fn toggle_gear_menu(", "ShellAction::OpenSettings", "\"settings.panel\""]),
+        (include_str!("sessions.rs"), vec!["fn switch_to_project(", "fn show_session(", "fn focus_or_add_session(", "fn apply_created_terminal(", "fn close_session_tab(", "fn close_chat_session_tab("]),
+        (include_str!("tabs.rs"), vec!["fn activate_titlebar_tab(", "fn close_titlebar_tab("]),
+        (include_str!("events.rs"), vec!["MainTab::Bots; self.clear_orch_overlay(cx);", "MainTab::Chat; self.clear_orch_overlay(cx);"]),
+        (include_str!("sidebar.rs"), vec!["this.settings_open = !this.settings_open; this.clear_orch_overlay(cx);"]),
+        (include_str!("dialogs.rs"), vec!["this.settings_open = true; this.clear_orch_overlay(cx);"]),
+        (include_str!("../app.rs"), vec!["MainTab::Terminal; self.clear_orch_overlay(cx);"]),
+    ];
+    for (source, entries) in cases {
+        for entry in entries {
+            let at = source.find(entry).unwrap_or_else(|| panic!("missing navigation entry: {entry}"));
+            let window = &source[at..(at + 320).min(source.len())];
+            assert!(window.contains("clear_orch_overlay") || entry.contains("clear_orch_overlay"), "{entry} must clear the orchestration overlay");
+        }
+    }
 }

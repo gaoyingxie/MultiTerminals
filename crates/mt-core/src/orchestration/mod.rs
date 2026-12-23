@@ -281,6 +281,13 @@ pub fn stop_worker(worker_id: &str) -> Result<WorkerRecord, String> {
 pub fn stop_all(parent_session_id: &str) -> Vec<WorkerRecord> {
     GLOBAL.get().map_or_else(Vec::new, |s| s.stop_all_for_parent_from_ui(parent_session_id))
 }
+pub fn close_workers(worker_ids: &[String]) -> usize {
+    GLOBAL.get().map_or(0, |s| s.close_workers_from_ui(worker_ids))
+}
+pub fn close_workers_for_session(session_id: &str, conversation_id: Option<&str>) -> usize {
+    let ids: Vec<String> = list_workers(None).into_iter().filter(|w| w.parent_session_id == session_id || conversation_id == Some(w.parent_session_id.as_str())).map(|w| w.id).collect();
+    close_workers(&ids)
+}
 pub fn list_notices() -> Vec<ParentNoticeSnapshot> { GLOBAL.get().map_or_else(Vec::new, |s| s.list_manual_notices()) }
 pub fn dismiss_notices(parent_session_id: &str) -> Vec<WakeItem> {
     GLOBAL.get().map_or_else(Vec::new, |s| s.take_manual_notices(parent_session_id))

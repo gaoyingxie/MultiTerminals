@@ -1443,6 +1443,10 @@ impl ChatWorkspace {
         self.sessions.iter().find(|s| s.state.tab_id == tab_id).map(|s| s.state.agent)
     }
 
+    pub fn tab_busy(&self, tab_id: &str) -> bool {
+        self.sessions.iter().any(|s| s.state.tab_id == tab_id && s.state.busy && s.state.exited.is_none())
+    }
+
     /// Whether the active chat session is bound to a Bot thread (for the
     /// embedded Bots-center chat surface).
     /// Bot id of the active chat session, when it is bound to a bot thread.

@@ -6,7 +6,7 @@ use gpui::{
     div, px, AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, IntoElement,
     MouseButton, MouseDownEvent, SharedString,
 };
-use gpui_component::{Icon, Sizable};
+use gpui_component::{spinner::Spinner, Icon, Sizable};
 use gpui_kit::assets::IconName;
 use mt_gpui_shell::notifications::NotifyKind;
 use mt_gpui_theme::gpui_compat::{colored_icon, svg_icon, tooltip_builder};
@@ -15,13 +15,14 @@ use mt_gpui_ui::{h_stack, v_stack, SectionHead, StatusDot, Tone};
 use mt_workspace_model::workspaces::ProjectRecord as ModelProject;
 
 use crate::notify;
-use crate::orchestration_ui::OrchestrationSession;
+use crate::orchestration_ui::{orphan_workers_for_project, OrchestrationSession};
 use crate::terminal::TerminalStatus;
-use crate::terminal_agent;
 use crate::workspace::{move_project, move_workspace, sidebar_groups, SidebarGroup};
 
 use super::session_registry::{is_session_selected, resolved_session_title, SessionEntry, SessionRegistry};
 use super::*;
+
+pub(super) fn shows_working_spinner(attention: bool, done: bool, busy: bool) -> bool { busy && !attention && !done }
 
 impl AppView {
     /// Resolve the owning workspace id and 0-based index of `target_project_id` within it.
@@ -165,7 +166,7 @@ impl AppView {
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         this.menu_open = false;
-                        this.settings_open = !this.settings_open;
+                        this.settings_open = !this.settings_open; this.clear_orch_overlay(cx);
                         cx.notify();
                     })),
             );
@@ -361,7 +362,18 @@ impl AppView {
                         },
                     )),
             );
-
+        let all_sessions: Vec<OrchestrationSession> = registry.sessions.iter().map(OrchestrationSession::from_session)
+            .chain(registry.chat_slots.iter().map(|(id, _)| OrchestrationSession::new(id, None))).collect();
+        let all_workers = self.orch.read(cx).workers();
+        let orphans = orphan_workers_for_project(&all_workers, &all_sessions, &project.path);
+        let orphan_group = (!orphans.is_empty()).then(|| self.orch.update(cx, |ui, cx| ui.render_sidebar_orphans(&project.id, &orphans, theme, cx))).flatten();
+        let project_body = (!project.collapsed && (!sessions.is_empty() || orphan_group.is_some())).then(|| {
+            v_stack(1.)
+                .relative().pl(px(theme.metrics.indent + 2.))
+                .child(div().absolute().left(px(28.)).top(px(2.)).bottom(px(4.)).w(px(1.)).bg(theme.rule.to_hsla()))
+                .children(sessions.iter().map(|e| self.render_project_session_row(e, theme, cx)))
+                .children(orphan_group)
+        });
         let drag = ProjectDrag { project_id: project.id.clone(), label: project.name.clone() };
         v_stack(1.)
             .id(gpui::ElementId::Name(SharedString::from(format!("project-{}", project.id))))
@@ -377,14 +389,7 @@ impl AppView {
             }))
             .on_drop::<ProjectDrag>(cx.listener(move |this, d: &ProjectDrag, _, cx| this.drop_project_onto_project(&d.project_id, &pid_drop, cx)))
             .child(header)
-            .when(!project.collapsed && !sessions.is_empty(), |el| {
-                el.child(
-                    v_stack(1.)
-                        .relative().pl(px(theme.metrics.indent + 2.))
-                        .child(div().absolute().left(px(28.)).top(px(2.)).bottom(px(4.)).w(px(1.)).bg(theme.rule.to_hsla()))
-                        .children(sessions.iter().map(|e| self.render_project_session_row(e, theme, cx))),
-                )
-            })
+            .children(project_body)
             .child(div().absolute().left(px(18.)).top(px(-1.)).bottom(px(-1.)).w(px(1.)).bg(theme.rule.to_hsla()))
     }
 
@@ -409,11 +414,6 @@ impl AppView {
         );
         let term = self.terminals.get(&entry.id);
         let agent_kind = self.session_agent_kind(entry, cx);
-        let agent_text = if is_chat {
-            agent_kind.map(|agent| agent.label().to_string())
-        } else {
-            term.and_then(|t| t.agent.as_ref()).map(terminal_agent::badge).and_then(|b| b.text).map(str::to_string)
-        };
         let title = resolved_session_title(
             &entry.title,
             is_chat,
@@ -429,13 +429,13 @@ impl AppView {
         let agent_snap = term.and_then(|t| t.agent.as_ref());
         let has_attention = unread_kind == Some(NotifyKind::NeedsInput) || agent_snap.is_some_and(|a| a.attention);
         let has_done = !has_attention && (unread_kind == Some(NotifyKind::Done) || agent_snap.is_some_and(|a| a.done));
+        let is_busy = agent_snap.is_some_and(|a| a.busy) || self.chat.read(cx).tab_busy(&entry.id);
+        let show_spinner = shows_working_spinner(has_attention, has_done, is_busy);
         let is_dead = !is_chat && term.is_some_and(|t| matches!(t.status, TerminalStatus::Exited { .. } | TerminalStatus::Failed(_) | TerminalStatus::DryRun(_)));
         let mark = if has_attention {
             Some((IconName::CircleAlert, theme.warn.to_hsla()))
         } else if has_done {
             Some((IconName::Check, theme.accent.to_hsla()))
-        } else if agent_snap.is_some_and(|a| a.busy) {
-            Some((IconName::Loader, theme.fg_faint.to_hsla()))
         } else {
             None
         };
@@ -456,6 +456,7 @@ impl AppView {
             })
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .tooltip(tooltip_builder(format!("{} — {} — {}", entry.title, entry.cwd, status_text)))
+            .when(show_spinner, |el| el.child(div().flex_none().child(Spinner::new().icon(IconName::LoaderCircle).with_size(px(12.)).ease(gpui::linear).color(icon_color))))
             .child(svg_icon(icon_path, 12., icon_color))
             .child(
                 div()
@@ -465,9 +466,6 @@ impl AppView {
                     .text_ellipsis().child(title),
             )
             .when_some(mark, |el, (icon, color)| el.child(Self::render_session_mark(icon, color)))
-            .when_some(agent_text, |el, txt| {
-                el.child(div().flex_none().text_size(px(theme.type_scale.micro)).text_color(theme.fg_faint.to_hsla()).child(txt))
-            })
             .child(
                 div()
                     .flex_none().opacity(if active { 0.85 } else { 0.0 })
@@ -516,6 +514,6 @@ impl AppView {
 
         let orch_session = OrchestrationSession::new(entry.id.clone(), entry.conversation_id.as_deref());
         let group = self.orch.update(cx, |ui, orch_cx| ui.render_sidebar_group(&orch_session, theme, orch_cx));
-        v_stack(2.).children(group).child(row).into_any_element()
+        v_stack(2.).child(row).children(group).into_any_element()
     }
 }

@@ -1,5 +1,5 @@
 <h1 align="center">
-  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="icons/icon.png" alt="MultiTerminals 图标" width="64" valign="middle" /></a> MultiTerminals
+  <a href="https://github.com/gaoyingxie/MultiTerminals"><img src="packaging/icons/icon.png" alt="MultiTerminals 图标" width="64" valign="middle" /></a> MultiTerminals
 </h1>
 
 <p align="center">
@@ -92,7 +92,7 @@
 
 需要 Windows 10 1809+（x64）。按当前用户安装，无需管理员权限。
 
-- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.3_x64-setup.exe) · 校验文件 `SHA256-1.0.3.txt`
+- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.4_x64-setup.exe) · 校验文件 `SHA256-1.0.4.txt`
 - **npm：** `npx multi-terminals@latest`（首次运行打开安装向导，再次运行启动应用） · 或 `npm i -g multi-terminals`
 - **升级：** 直接覆盖安装新版本并重新启动，正在运行的终端不会中断
 
@@ -115,4 +115,4 @@ npm run verify  # 纯 Node 测试 + typecheck
 
 ## 许可证
 
-MultiTerminals 以 [MIT License](LICENSE) 开源。内置的 ConPTY 二进制来自 Microsoft 的 MIT 许可包，未做修改直接分发；上游声明见 [conpty/NOTICE.txt](conpty/NOTICE.txt)。
+MultiTerminals 以 [MIT License](LICENSE) 开源。内置的 ConPTY 二进制来自 Microsoft 的 MIT 许可包，未做修改直接分发；上游声明见 [packaging/conpty/NOTICE.txt](packaging/conpty/NOTICE.txt)。

@@ -55,6 +55,7 @@ pub enum OrchestrationUiAction {
         parent_session_id: String,
         formatted_prompt: String,
     },
+    CloseGroup { worker_ids: Vec<String>, session_id: String },
     DismissNotices { parent_session_id: String },
     Refresh,
     /// Escape / cancel: dismiss a pending confirmation, otherwise close the top
@@ -79,6 +80,7 @@ pub struct OrchestrationUi {
     pub(crate) active_worker_id: Option<String>,
     pub(crate) summary_session_id: Option<String>,
     pub(crate) collapsed_groups: HashSet<String>,
+    pub(crate) dismissed_workers: HashSet<String>,
     pub(crate) worker_ui: WorkerUiState,
     pub(crate) action_queue: Vec<OrchestrationUiAction>,
 }
@@ -95,132 +97,55 @@ impl OrchestrationUi {
 
     // ------------------------------------------------------------ accessors
 
-    pub fn workers(&self) -> Vec<WorkerRecord> {
-        self.workers.values().cloned().collect()
-    }
-
-    pub fn worker(&self, worker_id: &str) -> Option<&WorkerRecord> {
-        self.workers.get(worker_id)
-    }
-
-    pub fn notices(&self) -> Vec<ParentNoticeSnapshot> {
-        self.notices.values().cloned().collect()
-    }
-
-    pub fn breakers(&self) -> Vec<CircuitBreakerSnapshot> {
-        self.breakers.values().cloned().collect()
-    }
-
-    pub fn runs(&self) -> Vec<OrchRun> {
-        self.runs.values().cloned().collect()
-    }
-
-    pub fn tasks(&self) -> Vec<OrchTask> {
-        self.tasks.values().cloned().collect()
-    }
-
-    pub fn active_worker_id(&self) -> Option<&str> {
-        self.active_worker_id.as_deref()
-    }
-
-    pub fn summary_session_id(&self) -> Option<&str> {
-        self.summary_session_id.as_deref()
-    }
-
-    pub fn worker_ui_state(&self) -> &WorkerUiState {
-        &self.worker_ui
-    }
-
-    pub fn overlay_open(&self) -> bool {
-        self.active_worker_id.is_some() || self.summary_session_id.is_some()
-    }
-
-    pub fn is_group_collapsed(&self, session_id: &str) -> bool {
-        self.collapsed_groups.contains(session_id)
-    }
-
+    pub fn workers(&self) -> Vec<WorkerRecord> { self.workers.values().cloned().collect() }
+    pub fn worker(&self, worker_id: &str) -> Option<&WorkerRecord> { self.workers.get(worker_id) }
+    pub fn notices(&self) -> Vec<ParentNoticeSnapshot> { self.notices.values().cloned().collect() }
+    pub fn breakers(&self) -> Vec<CircuitBreakerSnapshot> { self.breakers.values().cloned().collect() }
+    pub fn runs(&self) -> Vec<OrchRun> { self.runs.values().cloned().collect() }
+    pub fn tasks(&self) -> Vec<OrchTask> { self.tasks.values().cloned().collect() }
+    pub fn active_worker_id(&self) -> Option<&str> { self.active_worker_id.as_deref() }
+    pub fn summary_session_id(&self) -> Option<&str> { self.summary_session_id.as_deref() }
+    pub fn worker_ui_state(&self) -> &WorkerUiState { &self.worker_ui }
+    pub fn overlay_open(&self) -> bool { self.active_worker_id.is_some() || self.summary_session_id.is_some() }
+    /// Clear the open worker/summary overlay without emitting actions (navigation).
+    pub fn clear_overlay(&mut self) { self.active_worker_id = None; self.summary_session_id = None; }
+    pub fn is_group_collapsed(&self, session_id: &str) -> bool { self.collapsed_groups.contains(session_id) }
     /// Launch details for opening a worker's chat viewer in the shell.
-    pub fn chat_target(&self, worker_id: &str) -> Option<WorkerChatTarget> {
-        self.workers.get(worker_id).map(WorkerChatTarget::from_worker)
-    }
-
-    pub fn pending_actions(&self) -> &[OrchestrationUiAction] {
-        &self.action_queue
-    }
-
-    pub fn take_actions(&mut self) -> Vec<OrchestrationUiAction> {
-        std::mem::take(&mut self.action_queue)
-    }
-
-    pub fn push_action(&mut self, action: OrchestrationUiAction) {
-        self.action_queue.push(action);
-    }
-
+    pub fn chat_target(&self, worker_id: &str) -> Option<WorkerChatTarget> { self.workers.get(worker_id).map(WorkerChatTarget::from_worker) }
+    pub fn pending_actions(&self) -> &[OrchestrationUiAction] { &self.action_queue }
+    pub fn take_actions(&mut self) -> Vec<OrchestrationUiAction> { std::mem::take(&mut self.action_queue) }
+    pub fn push_action(&mut self, action: OrchestrationUiAction) { self.action_queue.push(action); }
     // ------------------------------------------------------- backend sync
-
-    /// Replace the store from the process-wide `mt-core` orchestration
-    /// snapshots. Safe before the orchestration service is initialized (empty
-    /// snapshots are returned and the UI simply renders nothing).
+    /// Replace the store from the process-wide `mt-core` orchestration snapshots. Safe before the orchestration service is initialized (empty snapshots are returned and the UI simply renders nothing).
     pub fn sync_from_backend(&mut self) {
-        let workers = mt_core::orchestration::list_workers(None);
-        let notices = mt_core::orchestration::list_notices();
-        let breakers = mt_core::orchestration::list_circuit_breakers();
-        let runs = mt_core::orchestration::list_runs(None);
-        let tasks = mt_core::orchestration::list_tasks(None, None, false);
-        self.apply_workers_snapshot(workers);
-        self.apply_notices_snapshot(notices);
-        self.apply_breakers_snapshot(breakers);
-        self.apply_runs_tasks(runs, tasks);
+        self.apply_workers_snapshot(mt_core::orchestration::list_workers(None));
+        self.apply_notices_snapshot(mt_core::orchestration::list_notices());
+        self.apply_breakers_snapshot(mt_core::orchestration::list_circuit_breakers());
+        self.apply_runs_tasks(mt_core::orchestration::list_runs(None), mt_core::orchestration::list_tasks(None, None, false));
     }
-
     /// Initial load / `HostNotice::OrchRefresh` entry point.
-    pub fn sync(&mut self, cx: &mut Context<Self>) {
-        self.sync_from_backend();
-        cx.notify();
-    }
-
+    pub fn sync(&mut self, cx: &mut Context<Self>) { self.sync_from_backend(); cx.notify(); }
     pub fn refresh_runs_tasks_from_backend(&mut self) {
-        let runs = mt_core::orchestration::list_runs(None);
-        let tasks = mt_core::orchestration::list_tasks(None, None, false);
-        self.apply_runs_tasks(runs, tasks);
+        self.apply_runs_tasks(mt_core::orchestration::list_runs(None), mt_core::orchestration::list_tasks(None, None, false));
     }
-
     pub fn apply_workers_snapshot(&mut self, workers: Vec<WorkerRecord>) {
         self.workers.clear();
-        for worker in workers {
-            self.workers.insert(worker.id.clone(), worker);
-        }
+        for worker in workers { if !self.dismissed_workers.contains(&worker.id) { self.workers.insert(worker.id.clone(), worker); } }
+        if self.active_worker_id.as_ref().is_some_and(|id| !self.workers.contains_key(id)) { self.active_worker_id = None; }
     }
-
     pub fn apply_notices_snapshot(&mut self, notices: Vec<ParentNoticeSnapshot>) {
         self.notices.clear();
-        for notice in notices {
-            if !notice.items.is_empty() {
-                self.notices
-                    .insert(notice.parent_session_id.clone(), notice);
-            }
-        }
+        for notice in notices { if !notice.items.is_empty() { self.notices.insert(notice.parent_session_id.clone(), notice); } }
     }
-
     pub fn apply_breakers_snapshot(&mut self, breakers: Vec<CircuitBreakerSnapshot>) {
         self.breakers.clear();
-        for breaker in breakers {
-            if breaker_should_store(&breaker) {
-                self.breakers
-                    .insert(breaker.parent_session_id.clone(), breaker);
-            }
-        }
+        for breaker in breakers { if breaker_should_store(&breaker) { self.breakers.insert(breaker.parent_session_id.clone(), breaker); } }
     }
-
     pub fn apply_runs_tasks(&mut self, runs: Vec<OrchRun>, tasks: Vec<OrchTask>) {
         self.runs.clear();
-        for run in runs {
-            self.runs.insert(run.id.clone(), run);
-        }
+        for run in runs { self.runs.insert(run.id.clone(), run); }
         self.tasks.clear();
-        for task in tasks {
-            self.tasks.insert(task.id.clone(), task);
-        }
+        for task in tasks { self.tasks.insert(task.id.clone(), task); }
     }
 
     // ------------------------------------------------------ host events
@@ -255,7 +180,7 @@ impl OrchestrationUi {
     }
 
     pub fn apply_worker_changed(&mut self, worker: WorkerRecord) {
-        self.workers.insert(worker.id.clone(), worker);
+        if !self.dismissed_workers.contains(&worker.id) { self.workers.insert(worker.id.clone(), worker); }
     }
 
     pub fn apply_parent_notice(&mut self, notice: ParentNoticeSnapshot) {
@@ -663,6 +588,12 @@ impl OrchestrationUi {
         None
     }
 
+    pub fn apply_close_group(&mut self, worker_ids: &[String], session_id: &str) {
+        if self.active_worker_id.as_ref().is_some_and(|id| worker_ids.contains(id)) { self.active_worker_id = None; }
+        if self.summary_session_id.as_deref() == Some(session_id) { self.summary_session_id = None; }
+        for id in worker_ids { self.workers.remove(id); self.worker_ui.open_diffs.remove(id); self.worker_ui.diffs.remove(id); self.dismissed_workers.insert(id.clone()); }
+    }
+
     /// Route an action-shaped click through local state transitions and return
     /// the outbound actions to queue. Used by the view click handlers and tests.
     pub fn perform_action(&mut self, action: &OrchestrationUiAction) -> Vec<OrchestrationUiAction> {
@@ -713,6 +644,10 @@ impl OrchestrationUi {
             OrchestrationUiAction::DismissNotices { parent_session_id } => {
                 vec![self.request_dismiss_notice(parent_session_id)]
             }
+            OrchestrationUiAction::CloseGroup { worker_ids, session_id } => {
+                self.apply_close_group(worker_ids, session_id);
+                vec![action.clone()]
+            }
             OrchestrationUiAction::Refresh => vec![OrchestrationUiAction::Refresh],
             OrchestrationUiAction::Cancel => self.request_cancel().into_iter().collect(),
         }
@@ -754,6 +689,12 @@ impl OrchestrationUi {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         view::render_sidebar_group(self, session, theme, cx)
+    }
+
+    pub fn render_sidebar_orphans(&self, project_id: &str, workers: &[WorkerRecord], theme: &GraphiteTheme, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let sid = format!("project:{project_id}");
+        let model = build_orphan_group_model(project_id, workers, self.active_worker_id(), self.is_group_collapsed(&sid))?;
+        Some(view::render_sidebar_group_model(&model, theme, cx))
     }
 
     /// Render the parent/chat banner (absolute, old top offset). Returns `None`
@@ -1254,5 +1195,46 @@ mod tests {
         assert_eq!(target.model.as_deref(), Some("model"));
         assert_eq!(target.effort.as_deref(), Some("high"));
         assert!(ui.chat_target("missing").is_none());
+    }
+    #[test]
+    fn completed_worker_overlay_clears_on_navigation_and_snapshot_prune() {
+        let mut ui = OrchestrationUi::default();
+        let mut done = worker("w1", "conv-1");
+        done.status = WorkerStatus::Completed;
+        ui.apply_workers_snapshot(vec![done]);
+        ui.perform_action(&OrchestrationUiAction::OpenWorker { worker_id: "w1".into() });
+        assert_eq!(ui.active_worker_id(), Some("w1"));
+        assert!(ui.overlay_open());
+        ui.clear_overlay();
+        assert_eq!(ui.active_worker_id(), None);
+        assert_eq!(ui.summary_session_id(), None);
+        assert!(!ui.overlay_open());
+
+        ui.perform_action(&OrchestrationUiAction::OpenWorker { worker_id: "w1".into() });
+        ui.apply_workers_snapshot(Vec::new());
+        assert_eq!(ui.active_worker_id(), None);
+        assert!(!ui.overlay_open());
+    }
+
+    #[test]
+    fn close_group_removes_workers_and_exits_worker_and_summary_overlays() {
+        let mut ui = OrchestrationUi::default();
+        let s = session();
+        let done = WorkerRecord { status: WorkerStatus::Completed, ..worker("w1", "conv-1") };
+        let running = WorkerRecord { status: WorkerStatus::Running, ..worker("w2", "tab-1") };
+        ui.apply_workers_snapshot(vec![done, running, worker("w3", "other")]);
+        ui.perform_action(&OrchestrationUiAction::OpenSummary { session_id: s.id.clone() });
+        ui.perform_action(&OrchestrationUiAction::OpenWorker { worker_id: "w1".into() });
+        let action = OrchestrationUiAction::CloseGroup { worker_ids: vec!["w1".into(), "w2".into()], session_id: s.id.clone() };
+        assert_eq!(ui.perform_action(&action), vec![action]);
+        assert!(ui.worker("w1").is_none() && ui.worker("w2").is_none());
+        assert!(ui.worker("w3").is_some());
+        assert_eq!(ui.active_worker_id(), None);
+        assert_eq!(ui.summary_session_id(), None);
+        assert!(!ui.overlay_open());
+        ui.apply_workers_snapshot(vec![worker("w1", "conv-1"), worker("w2", "tab-1"), worker("w3", "other")]);
+        ui.apply_worker_changed(worker("w1", "conv-1"));
+        assert!(ui.worker("w1").is_none() && ui.worker("w2").is_none());
+        assert!(ui.worker("w3").is_some());
     }
 }

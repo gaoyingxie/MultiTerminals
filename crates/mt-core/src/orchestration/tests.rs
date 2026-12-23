@@ -2094,3 +2094,50 @@ fn non_fatal_send_rejection_keeps_running_worker_alive() {
     let _ = fs::remove_dir_all(data);
 }
 
+#[test]
+fn close_workers_stops_removes_and_persists_dismissal_across_restart() {
+    let root = temp_dir("close-root");
+    let data = temp_dir("close-data");
+    let rt = FakeRuntime::new(root.clone());
+    let svc = OrchestrationService::start(&data, rt.clone()).unwrap();
+    let addr = svc.addr;
+    let auth = format!("Bearer {}", svc.token());
+    let spawn = |session: &str, title: &str| {
+        let (st, body) = raw_http(
+            addr,
+            "POST",
+            "/v1/spawn",
+            &[("Authorization", &auth), ("X-MT-Session-Id", session)],
+            Some(&json!({ "task": title, "title": title }).to_string()),
+        );
+        assert_eq!(st, 200);
+        body["worker"]["id"].as_str().unwrap().to_string()
+    };
+    let w_done = spawn("p1", "done");
+    let w_live = spawn("p1", "live");
+    let w_other = spawn("p2", "other");
+    svc.on_worker_turn_end(&format!("orch-{w_done}"), "finished", false);
+
+    assert_eq!(svc.list_workers("p1").len(), 2);
+    assert_eq!(svc.close_workers_from_ui(&[w_done.clone(), w_live.clone()]), 2);
+    assert!(svc.list_workers("p1").is_empty(), "closed workers must vanish from snapshots");
+    assert_eq!(svc.list_workers("p2").len(), 1, "other sessions stay intact");
+    {
+        let stopped = rt.stopped.lock_or_recover();
+        assert!(stopped.iter().any(|(tab, reason)| tab == &format!("orch-{w_done}") && reason == "closed"));
+        assert!(stopped.iter().any(|(tab, reason)| tab == &format!("orch-{w_live}") && reason == "closed"));
+        assert!(!stopped.iter().any(|(tab, _)| tab == &format!("orch-{w_other}")));
+    }
+
+    svc.shutdown();
+    let rt2 = FakeRuntime::new(root.clone());
+    let svc2 = OrchestrationService::start(&data, rt2.clone()).unwrap();
+    let all = svc2.list_all_workers();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].id, w_other);
+    assert!(svc2.list_workers("p1").is_empty(), "dismissal must survive reload");
+    svc2.shutdown();
+    let _ = fs::remove_dir_all(root);
+    let _ = fs::remove_dir_all(data);
+}
+

@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.4
+
+（2026-12-23）Navigation lock-in fix, sidebar worker organization, native spinner, cleaner agent rows, and standard root workspace layout.
+
+- **Fixed a critical navigation lock-in bug**：clicking a completed orchestration worker from a regular session left the worker overlay stuck above all tabs, projects, bots, and workflows until restart.
+- **Reordered sidebar project sessions above their spawned `Workers (N)` group**：workers are nested under the parent session, and the `Workers (N)` header now has a one-click `×` close-all action that stops active workers and persistently clears the group.
+- **Restored the 0.9.9 native GPU spinning indicator (`Spinner`)**：busy Chat and Terminal Agent rows in the sidebar animate again with zero redraw overhead when idle.
+- **Removed redundant right-side agent text labels (`Claude`/`Codex`/`Pi`)**：sidebar session and worker rows now give titles more horizontal room, with official agent brand icons added on worker rows.
+- **Adopted a standard pure-Rust root workspace layout**（`Cargo.toml`, `src/`, `crates/`, `plugins/`, `daemon/`, `protocol/`, `extensions/`, `packaging/{conpty,icons,nsis}`），removing the legacy `src-tauri/` folder.
+
 ## 1.0.3
 
 （2026-12-23）Update reliability, duplicate delivery, model labels, terminal polish, and Workflow showcase.

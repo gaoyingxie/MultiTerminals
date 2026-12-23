@@ -356,6 +356,12 @@ impl AppView {
                 self.status = format!("Stopped {} worker(s)", stopped.len());
                 self.orch.update(cx, |ui, _| ui.apply_stop_all_result(stopped));
             }
+            OrchestrationUiAction::CloseGroup { worker_ids, .. } => {
+                let closed = mt_core::orchestration::close_workers(&worker_ids);
+                self.orch.update(cx, |ui, cx| ui.sync(cx));
+                self.sync_bot_workers(cx);
+                self.status = format!("Closed {closed} worker(s)");
+            }
             OrchestrationUiAction::ResumeWorker { worker_id } => {
                 let ok = self.spawn_orch_outcome(move || {
                     let result = mt_core::orchestration::resume_worker(&worker_id, None);
@@ -1326,7 +1332,7 @@ impl AppView {
         if let Some(pending) = self.pending_bot_chat.take() {
             if let Some(bots) = self.plugins.bots.cloned() {
                 if let Some(ctx) = bots.read(cx).thread_context(&pending.bot_id, &pending.session_id) {
-                    self.active_tab = MainTab::Bots;
+                    self.active_tab = MainTab::Bots; self.clear_orch_overlay(cx);
                     let prompt = pending.initial_prompt.clone();
                     let launch = self.build_bot_launch(&bots, &ctx, prompt.clone(), cx);
                     self.chat.update(cx, |c, cx| c.open_bot_chat(window, cx, launch, prompt));
@@ -1365,14 +1371,14 @@ impl AppView {
             self.chat.update(cx, |c, cx| c.open_continuation_request(window, cx, &req));
         }
         if let Some(quote) = self.pending_quote.take() {
-            self.active_tab = MainTab::Chat;
+            self.active_tab = MainTab::Chat; self.clear_orch_overlay(cx);
             mutated = true;
             self.chat.update(cx, |c, cx| c.quote_selection(&quote, "Terminal selection", window, cx));
         }
         let drops = std::mem::take(&mut self.pending_chat_drop);
         if !drops.is_empty() {
             if self.active_tab != MainTab::Bots {
-                self.active_tab = MainTab::Chat;
+                self.active_tab = MainTab::Chat; self.clear_orch_overlay(cx);
             }
             mutated = true;
             self.chat.update(cx, |c, cx| c.attach_paths(&drops, window, cx));
@@ -1399,7 +1405,7 @@ impl AppView {
             .update(cx, |v, _| v.take_open_step_chat_requests())
             .unwrap_or_default();
         if !step_chats.is_empty() {
-            self.active_tab = MainTab::Chat;
+            self.active_tab = MainTab::Chat; self.clear_orch_overlay(cx);
             mutated = true;
             for req in step_chats {
                 let open = crate::chat::WorkflowStepChatOpen {

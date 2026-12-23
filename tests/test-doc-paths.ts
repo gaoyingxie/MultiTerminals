@@ -16,7 +16,7 @@ const HISTORICAL = '当时的路径'
 
 /** A path-shaped token in prose: repository paths, root files, and root-level batch scripts. */
 const PATH_IN_PROSE =
-  /(?:^|[\s`([<*])(?:\.\\)?((?:src|crates|plugins|daemon|protocol|extensions|conpty|icons|nsis|tests|scripts|docs|npm|\.agent|\.claude)\/[A-Za-z0-9._/-]+|(?:package\.json|package-lock\.json|rust-toolchain\.toml|LICENSE|[A-Za-z0-9_-]+\.bat))/g
+  /(?:^|[\s`([<*])(?:\.\\)?((?:src|crates|plugins|daemon|protocol|extensions|packaging|tests|scripts|docs|npm|\.agent|\.claude)\/[A-Za-z0-9._/-]+|(?:package\.json|package-lock\.json|rust-toolchain\.toml|LICENSE|[A-Za-z0-9_-]+\.bat))/g
 
 /** Paths produced by the build, so a clean checkout does not have them. */
 const GENERATED = /^(?:target|\.cache|node_modules|release|dist)\//
