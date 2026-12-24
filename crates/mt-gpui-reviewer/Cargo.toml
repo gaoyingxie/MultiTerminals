@@ -1,0 +1,25 @@
+[package]
+name = "mt-gpui-reviewer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "MultiTerminals' standalone single-instance PPTX Presentation Reviewer window (WebView2)"
+
+[lib]
+name = "mt_gpui_reviewer"
+path = "src/lib.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui-kit = "1.0.0"
+gpui-component = "1.0.0"
+gpui-webview = "1.0.0"
+wry = "0.57.3"
+http = "1"
+flate2 = "1"
+flume = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mt-host = { path = "../mt-host" }
+mt-plugin-pptx-reviewer = { path = "../../plugins/mt-plugin-pptx-reviewer" }
+mt-gpui-theme = { path = "../mt-gpui-theme" }

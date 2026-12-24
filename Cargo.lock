@@ -4850,6 +4850,7 @@ dependencies = [
  "mt-gpui-browser",
  "mt-gpui-chat",
  "mt-gpui-groups",
+ "mt-gpui-reviewer",
  "mt-gpui-shell",
  "mt-gpui-terminal",
  "mt-gpui-theme",
@@ -4858,6 +4859,7 @@ dependencies = [
  "mt-gpui-workflows",
  "mt-plugin-bots",
  "mt-plugin-groups",
+ "mt-plugin-pptx-reviewer",
  "mt-plugin-workflows",
  "mt-workspace-model",
  "notify-rust",
@@ -4954,6 +4956,25 @@ dependencies = [
  "mt-plugin-groups",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mt-gpui-reviewer"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "flume",
+ "gpui",
+ "gpui-component",
+ "gpui-kit",
+ "gpui-webview",
+ "http",
+ "mt-gpui-theme",
+ "mt-host",
+ "mt-plugin-pptx-reviewer",
+ "serde",
+ "serde_json",
+ "wry",
 ]
 
 [[package]]
@@ -5066,6 +5087,16 @@ dependencies = [
  "mt-plugin-bots",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mt-plugin-pptx-reviewer"
+version = "0.0.0"
+dependencies = [
+ "mt-host",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

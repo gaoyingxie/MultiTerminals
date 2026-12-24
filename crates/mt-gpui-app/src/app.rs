@@ -88,6 +88,7 @@ use crate::workspace::{
 mod actions;
 mod assets;
 mod browser_pick;
+mod pptx_reviewer;
 mod dialogs;
 mod events;
 mod plugin_surface;
@@ -368,6 +369,18 @@ pub enum AppMessage {
     /// A browser Design Mode element pick (PNG screenshot + Markdown context)
     /// ready to inject into the active Chat composer.
     BrowserElementPick(Box<mt_gpui_browser::BrowserElementPick>),
+    /// The Presentation Reviewer file dialog returned a path (or cancelled).
+    PptxPicked(Option<std::path::PathBuf>),
+    /// Incoming editor RPC request from the Presentation Reviewer window.
+    ReviewerRpc(Box<mt_gpui_reviewer::HostRpcRequest>),
+    /// The user clicked "Open…" inside the Presentation Reviewer toolbar.
+    OpenPptxPicker,
+    /// Pop the docked Presentation Reviewer out into a standalone window.
+    PopOutPptxReviewer(std::path::PathBuf),
+    /// Dock a standalone Presentation Reviewer window back into the main window.
+    DockPptxReviewer(std::path::PathBuf),
+    /// Close the docked Presentation Reviewer split pane.
+    CloseDockedPptxReviewer,
 }
 
 /// Results of background orchestration operations applied to the UI store.
@@ -536,6 +549,7 @@ fn run_on_current_thread(smoke: bool) {
             apply_theme(cx, startup_theme.graphite());
             cx.on_app_quit(|cx| {
                 mt_gpui_browser::close(cx);
+                mt_gpui_reviewer::close(cx);
                 async {}
             })
             .detach();
@@ -690,6 +704,11 @@ enum DragState {
         dir: PaneDir,
     },
     SidebarResize {
+        start_x: f32,
+        start_width: f32,
+    },
+    /// Dragging the left divider of the right-hand docked Presentation Reviewer panel.
+    ReviewerResize {
         start_x: f32,
         start_width: f32,
     },
@@ -901,6 +920,11 @@ pub struct AppView {
     pending_quote: Option<String>,
     pending_chat_drop: Vec<String>,
     pending_browser_pick: Option<mt_gpui_browser::BrowserElementPick>,
+    pending_reviewer_rpcs: Vec<mt_gpui_reviewer::HostRpcRequest>,
+    reviewer_sending: bool,
+    docked_reviewer: Option<Entity<mt_gpui_reviewer::ReviewerView>>,
+    docked_reviewer_width: f32,
+    pending_docked_reviewer_open: Option<std::path::PathBuf>,
     pending_orch_prompts: Vec<(String, String)>,
     alert_dialog: Option<AlertDialog>,
     continuation: Option<ContinuationModal>,
@@ -1030,6 +1054,11 @@ impl AppView {
                 &plugin_data_dir,
                 settings.theme.browser_theme(),
                 bridge.sender(),
+                cx,
+            );
+            pptx_reviewer::install_reviewer_handlers(
+                bridge.sender(),
+                settings.theme.reviewer_theme(),
                 cx,
             );
         }
@@ -1301,6 +1330,11 @@ impl AppView {
             pending_quote: None,
             pending_chat_drop: Vec::new(),
             pending_browser_pick: None,
+            pending_reviewer_rpcs: Vec::new(),
+            reviewer_sending: false,
+            docked_reviewer: None,
+            docked_reviewer_width: pptx_reviewer::DEFAULT_DOCKED_REVIEWER_WIDTH,
+            pending_docked_reviewer_open: None,
             pending_orch_prompts: Vec::new(),
             alert_dialog: None,
             continuation: None,
@@ -1682,6 +1716,8 @@ impl Render for AppView {
         let theme = self.settings.theme.graphite();
         let viewport_w = window.viewport_size().width.as_f32();
         let settings_as_overlay = viewport_w < 1150.0;
+        self.sync_docked_reviewer_visibility(settings_as_overlay, cx);
+        let docked_reviewer_w = self.active_docked_reviewer_width(viewport_w);
         let mut body = div()
             .flex_1()
             .min_h_0()
@@ -1692,6 +1728,9 @@ impl Render for AppView {
             body = body.child(self.render_sidebar(theme, cx));
         }
         body = body.child(self.render_main(window, theme, cx));
+        if let Some(docked) = self.render_docked_reviewer(viewport_w, theme, cx) {
+            body = body.child(docked);
+        }
         if self.settings_open && !settings_as_overlay {
             body = body.child(self.render_settings(theme, false, cx));
         }
@@ -1743,10 +1782,11 @@ impl Render for AppView {
         }
         if let Some(toast) = self.toast.clone() {
             if toast.at.elapsed() < Duration::from_secs(4) {
+                let toast_right = 18.0 + docked_reviewer_w.unwrap_or(0.0);
                 root = root.child(
                     div()
                         .id("app-toast")
-                        .absolute().bottom(px(18.)).right(px(18.)).px(px(12.)).py(px(6.))
+                        .absolute().bottom(px(18.)).right(px(toast_right)).px(px(12.)).py(px(6.))
                         .rounded(px(theme.metrics.radius)).bg(theme.surface.to_hsla()).border_1()
                         .border_color(if toast.error { theme.danger.to_hsla() } else { theme.rule.to_hsla() })
                         .text_color(if toast.error { theme.danger.to_hsla() } else { theme.fg.to_hsla() })

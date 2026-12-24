@@ -160,6 +160,7 @@ pub enum ShellAction {
     SelectProject(u8),
     ToggleSidebar,
     OpenBrowser,
+    OpenPptxReviewer,
     ToggleTheme,
     OpenSettings,
     ZoomIn,
@@ -186,6 +187,7 @@ impl ShellAction {
             ShellAction::SelectProject(_) => "Select Project",
             ShellAction::ToggleSidebar => "Toggle Sidebar",
             ShellAction::OpenBrowser => "Open Browser",
+            ShellAction::OpenPptxReviewer => "Review Presentation…",
             ShellAction::ToggleTheme => "Toggle Theme",
             ShellAction::OpenSettings => "Settings",
             ShellAction::ZoomIn => "Zoom In",
@@ -224,6 +226,7 @@ pub const BINDINGS: &[Binding] = &[
     b(Modifiers::CTRL, Key::PageUp, ShellAction::PrevTab),
     b(Modifiers::CTRL, Key::Letter('B'), ShellAction::ToggleSidebar),
     b(Modifiers::CTRL_SHIFT, Key::Letter('B'), ShellAction::OpenBrowser),
+    b(Modifiers::CTRL_SHIFT, Key::Letter('O'), ShellAction::OpenPptxReviewer),
     b(Modifiers::CTRL, Key::Comma, ShellAction::OpenSettings),
     b(Modifiers::CTRL, Key::Equal, ShellAction::ZoomIn),
     b(Modifiers::CTRL, Key::Minus, ShellAction::ZoomOut),
@@ -437,6 +440,7 @@ mod shortcut_parity_tests {
     fn shifted_sidebar_and_alt_split_boundaries_do_not_cross_fire() {
         // Ctrl+Shift+B opens the local browser and must not toggle the sidebar.
         assert_eq!(press(Modifiers::CTRL_SHIFT, Key::Letter('B')), Some(ShellAction::OpenBrowser));
+        assert_eq!(press(Modifiers::CTRL_SHIFT, Key::Letter('O')), Some(ShellAction::OpenPptxReviewer));
         // Alt+D without Shift is a shell word-delete, not SplitDown.
         assert_eq!(press(Modifiers::ALT, Key::Letter('D')), None);
         // Ctrl+Alt+Shift+D must not fire either SplitRight or SplitDown.

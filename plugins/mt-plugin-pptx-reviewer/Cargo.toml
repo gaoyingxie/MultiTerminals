@@ -1,0 +1,12 @@
+[package]
+name = "mt-plugin-pptx-reviewer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Built-in PowerPoint (.pptx) presentation review plugin for MultiTerminals"
+
+[dependencies]
+mt-host = { path = "../../crates/mt-host" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"

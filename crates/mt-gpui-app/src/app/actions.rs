@@ -144,6 +144,7 @@ impl AppView {
         self.plugins.set_theme(graphite, cx);
         self.review.update(cx, |v, cx| v.set_theme(graphite, cx));
         mt_gpui_browser::sync_theme(self.settings.theme.browser_theme(), cx);
+        self.sync_pptx_reviewer_theme(cx);
     }
 
     fn apply_font_size(&mut self, cx: &mut Context<Self>) {
@@ -483,6 +484,7 @@ impl AppView {
             ShellAction::SelectProject(ordinal) => self.select_project_ordinal(ordinal, cx),
             ShellAction::ToggleSidebar => self.toggle_sidebar(cx),
             ShellAction::OpenBrowser => self.open_browser(None, cx),
+            ShellAction::OpenPptxReviewer => self.pick_presentation_to_review(cx),
             ShellAction::ToggleTheme => self.toggle_theme(cx),
             ShellAction::OpenSettings => {
                 self.settings_open = true; self.clear_orch_overlay(cx); self.workspace_review = None;
@@ -1000,6 +1002,7 @@ impl AppView {
             MenuEffect::ToggleBots => self.toggle_plugin(PluginSurface::Bots, window, cx),
             MenuEffect::ToggleGroups => self.toggle_plugin(PluginSurface::Groups, window, cx),
             MenuEffect::ToggleWorkflows => self.toggle_plugin(PluginSurface::Workflows, window, cx),
+            MenuEffect::TogglePptxReviewer => self.toggle_pptx_reviewer(cx),
             MenuEffect::None => {}
         }
         self.menu_open = false;
