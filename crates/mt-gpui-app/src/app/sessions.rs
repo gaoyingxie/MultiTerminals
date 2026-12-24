@@ -137,11 +137,26 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let _ = self.open_new_chat_for_command_in_cwd(command, title_base, None, window, cx);
+    }
+
+    pub(super) fn open_new_chat_for_command_in_cwd(
+        &mut self,
+        command: Option<&str>,
+        title_base: Option<&str>,
+        cwd_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         self.pending_chat_open = None;
         self.pending_terminal_follow = None;
-        let cwd = resolve_terminal_cwd(&self.groups, self.selected_project.as_deref(), &mt_core::paths::home_dir());
+        let cwd = cwd_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                resolve_terminal_cwd(&self.groups, self.selected_project.as_deref(), &mt_core::paths::home_dir())
+            });
         let placeholder = self.chat_placeholder_id.take();
-        if let Some(agent_cmd) = command.filter(|c| AgentKind::from_command(c).is_some()) {
+        let created_id = if let Some(agent_cmd) = command.filter(|c| AgentKind::from_command(c).is_some()) {
             let id = mt_core::state::mint_id("s");
             let title = title_base
                 .filter(|t| !t.trim().is_empty())
@@ -173,20 +188,24 @@ impl AppView {
                 c.focus_session(&id, cx);
             });
             self.hydrated_chat_ids.insert(id.clone());
-            self.active_chat_session = Some(id);
+            self.active_chat_session = Some(id.clone());
+            Some(id)
         } else {
             self.chat.update(cx, |c, cx| {
                 c.new_chat_session(window, cx);
                 if let Some(old_id) = placeholder.as_deref() { let _ = c.close_session(old_id, cx); }
             });
-            if let Some(id) = self.chat.read(cx).active_tab_id() {
-                self.hydrated_chat_ids.insert(id.clone());
-                self.active_chat_session = Some(id);
+            let id = self.chat.read(cx).active_tab_id();
+            if let Some(ref tab_id) = id {
+                self.hydrated_chat_ids.insert(tab_id.clone());
+                self.active_chat_session = Some(tab_id.clone());
             }
-        }
+            id
+        };
         self.select_tab(MainTab::Chat, cx);
         self.sync_chat_sessions_to_state(cx);
         self.persist_state();
+        created_id
     }
 
     pub(super) fn open_restored_sessions(&mut self, session_ids: &[String], cx: &mut Context<Self>) {
@@ -808,6 +827,7 @@ impl AppView {
         self.capture_window_bounds(window);
         self.persist_state_now();
         mt_gpui_browser::close(cx);
+        self.close_all_pptx_reviewers(cx);
     }
 
     pub(super) fn on_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

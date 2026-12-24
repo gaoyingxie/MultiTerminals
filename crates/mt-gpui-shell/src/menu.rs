@@ -283,6 +283,12 @@ pub fn plugin_menu(settings: &PluginSettings) -> Vec<MenuItem> {
             None,
         ),
         MenuItem::checkable("plugins.workflows", "Workflows", settings.workflows, None),
+        MenuItem::checkable(
+            "plugins.pptx-reviewer",
+            "Presentation Reviewer",
+            settings.pptx_reviewer,
+            None,
+        ),
     ]
 }
 
@@ -458,18 +464,21 @@ mod tests {
     fn plugin_menu_disables_groups_when_bots_is_off() {
         let on = plugin_menu(&PluginSettings::default());
         let labels: Vec<&str> = on.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, ["Bots", "Groups", "Workflows"]);
+        assert_eq!(labels, ["Bots", "Groups", "Workflows", "Presentation Reviewer"]);
         assert_eq!(on[1].checked, Some(true));
+        assert_eq!(on[3].checked, Some(true));
 
         let off = plugin_menu(&PluginSettings {
             bots: false,
             groups: true,
             workflows: false,
+            pptx_reviewer: false,
         });
         assert_eq!(off[0].checked, Some(false));
         assert_eq!(off[1].label, "Groups (requires Bots)");
         assert_eq!(off[1].checked, Some(false));
         assert_eq!(off[2].checked, Some(false));
+        assert_eq!(off[3].checked, Some(false));
     }
 
     #[test]

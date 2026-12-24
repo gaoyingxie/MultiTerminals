@@ -152,6 +152,7 @@ pub enum MenuEffect {
     ToggleBots,
     ToggleGroups,
     ToggleWorkflows,
+    TogglePptxReviewer,
     /// A read-only/info row or a submenu header.
     None,
 }
@@ -180,6 +181,7 @@ pub fn menu_effect_for(id: &str, action: Option<ShellAction>) -> MenuEffect {
         "plugins.bots" => MenuEffect::ToggleBots,
         "plugins.groups" => MenuEffect::ToggleGroups,
         "plugins.workflows" => MenuEffect::ToggleWorkflows,
+        "plugins.pptx-reviewer" => MenuEffect::TogglePptxReviewer,
         _ => MenuEffect::None,
     }
 }
@@ -472,6 +474,10 @@ mod tests {
             menu_effect_for("plugins.workflows", None),
             MenuEffect::ToggleWorkflows
         );
+        assert_eq!(
+            menu_effect_for("plugins.pptx-reviewer", None),
+            MenuEffect::TogglePptxReviewer
+        );
         assert_eq!(menu_effect_for("settings.version", None), MenuEffect::None);
         assert_eq!(menu_effect_for("settings.theme", None), MenuEffect::None);
         assert_eq!(menu_effect_for("does.not.exist", None), MenuEffect::None);
@@ -569,6 +575,16 @@ mod tests {
         assert_eq!(
             intercept_decision(action, false, true),
             KeyIntercept::Dispatch(ShellAction::OpenBrowser)
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_o_resolves_to_open_pptx_reviewer_and_intercepts() {
+        let action = action_for_keystroke(&stroke(ctrl_shift(), "o"));
+        assert_eq!(action, Some(ShellAction::OpenPptxReviewer));
+        assert_eq!(
+            intercept_decision(action, false, true),
+            KeyIntercept::Dispatch(ShellAction::OpenPptxReviewer)
         );
     }
 }

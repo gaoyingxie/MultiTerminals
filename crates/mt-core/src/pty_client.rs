@@ -226,6 +226,36 @@ impl PtyClient {
         });
     }
 
+    /// True while a live, non-closed daemon pipe connection exists.
+    pub fn is_connected(&self) -> bool {
+        self.conn
+            .lock_or_recover()
+            .as_ref()
+            .is_some_and(|conn| !conn.closed.load(Ordering::SeqCst))
+    }
+
+    /// Like [`Self::write`], but returns an error when the daemon is not
+    /// connected or writing to the pipe fails, so callers such as review
+    /// delivery can surface the error and keep items pending.
+    pub fn try_write(&self, id: &str, data: &str) -> Result<(), String> {
+        if id.trim().is_empty() {
+            return Err("missing terminal id".to_string());
+        }
+        let conn = self
+            .conn
+            .lock_or_recover()
+            .clone()
+            .ok_or_else(|| "not connected to the terminal daemon".to_string())?;
+        if conn.closed.load(Ordering::SeqCst) {
+            return Err("terminal daemon connection is closed".to_string());
+        }
+        let req = Request::Write {
+            id: id.to_string(),
+            data: data.to_string(),
+        };
+        conn.write_line(&proto::encode(&proto::request(None, &req)))
+    }
+
     pub fn resize(&self, id: &str, cols: u16, rows: u16) {
         self.send(Request::Resize {
             id: id.to_string(),
@@ -790,5 +820,22 @@ fn kind(req: &Request) -> &'static str {
         Request::Titles => "titles",
         Request::Shutdown => "shutdown",
         Request::Unknown => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_write_fails_cleanly_when_disconnected_or_id_empty() {
+        let client = PtyClient::new(PathBuf::from("."), Arc::new(|_| {}));
+        assert!(!client.is_connected());
+        let empty = client.try_write("   ", "hello");
+        assert!(empty.is_err());
+        let disconnected = client.try_write("t1", "hello");
+        assert!(disconnected
+            .err()
+            .is_some_and(|e| e.contains("not connected")));
     }
 }

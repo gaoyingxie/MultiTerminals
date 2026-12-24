@@ -712,6 +712,25 @@ impl AppView {
             AppMessage::BrowserElementPick(pick) => {
                 self.pending_browser_pick = Some(*pick);
             }
+            AppMessage::PptxPicked(Some(path)) => {
+                self.open_pptx_reviewer(path, cx);
+            }
+            AppMessage::PptxPicked(None) => {}
+            AppMessage::OpenPptxPicker => {
+                self.pick_presentation_to_review(cx);
+            }
+            AppMessage::PopOutPptxReviewer(path) => {
+                self.pop_out_pptx_reviewer(path, cx);
+            }
+            AppMessage::DockPptxReviewer(path) => {
+                self.dock_pptx_reviewer(path, cx);
+            }
+            AppMessage::CloseDockedPptxReviewer => {
+                self.close_docked_reviewer(cx);
+            }
+            AppMessage::ReviewerRpc(req) => {
+                self.handle_reviewer_rpc(*req, cx);
+            }
         }
         cx.notify();
     }
@@ -1587,6 +1606,27 @@ impl AppView {
     }
 
     pub(super) fn open_file_link_async(&mut self, path: &str, line: Option<i64>, column: Option<i64>, force_default: bool) {
+        if super::pptx_reviewer::should_route_link_to_reviewer(
+            path,
+            force_default,
+            self.settings.plugins.pptx_reviewer,
+        ) {
+            if let Ok(handle) = self.bridge.handle() {
+                let target = std::path::PathBuf::from(path);
+                let sender = self.bridge.sender();
+                drop(handle.spawn_blocking(move || {
+                    if std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+                        let _ = sender.send(AppMessage::PptxPicked(Some(target)));
+                    } else {
+                        let _ = sender.send(AppMessage::LinkOpened(format!(
+                            "Presentation file not found: {}",
+                            target.display()
+                        )));
+                    }
+                }));
+                return;
+            }
+        }
         let opener = (!force_default).then(|| self.file_openers.first().map(|e| e.id.clone())).flatten();
         self.spawn_open_file(path, line, column, opener, true);
     }
@@ -1911,6 +1951,10 @@ impl AppView {
             if self.apply_browser_element_pick(pick, window, cx) {
                 mutated = true;
             }
+        }
+        if self.pending_docked_reviewer_open.is_some() || !self.pending_reviewer_rpcs.is_empty() {
+            self.drain_reviewer_rpcs(window, cx);
+            mutated = true;
         }
         let activities = self.chat.update(cx, |c, _| c.take_bot_thread_activities());
         self.plugins.bots.update(cx, |v, cx| {

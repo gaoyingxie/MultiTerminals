@@ -73,6 +73,14 @@ impl AppTheme {
             AppTheme::Light => mt_gpui_browser::BrowserTheme::Light,
         }
     }
+
+    /// Standalone Presentation Reviewer window theme mirrors the shell's Graphite scheme.
+    pub fn reviewer_theme(self) -> mt_gpui_reviewer::ReviewerTheme {
+        match self {
+            AppTheme::Dark => mt_gpui_reviewer::ReviewerTheme::Dark,
+            AppTheme::Light => mt_gpui_reviewer::ReviewerTheme::Light,
+        }
+    }
 }
 
 impl From<Theme> for AppTheme {
@@ -293,6 +301,7 @@ mod tests {
                 bots: false,
                 groups: true,
                 workflows: false,
+                pptx_reviewer: false,
             },
             notifications: NotificationSettings {
                 enabled: true,

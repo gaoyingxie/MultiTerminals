@@ -28,6 +28,7 @@ mt-gpui-terminal = { path = "../mt-gpui-terminal" }
 mt-gpui-chat = { path = "../mt-gpui-chat" }
 mt-gpui-visual = { path = "../mt-gpui-visual" }
 mt-gpui-browser = { path = "../mt-gpui-browser" }
+mt-gpui-reviewer = { path = "../mt-gpui-reviewer" }
 mt-gpui-bots = { path = "../mt-gpui-bots" }
 mt-gpui-groups = { path = "../mt-gpui-groups" }
 mt-gpui-workflows = { path = "../mt-gpui-workflows" }
@@ -36,6 +37,7 @@ notify-rust = { version = "4", default-features = false }
 mt-plugin-bots = { path = "../../plugins/mt-plugin-bots" }
 mt-plugin-groups = { path = "../../plugins/mt-plugin-groups" }
 mt-plugin-workflows = { path = "../../plugins/mt-plugin-workflows" }
+mt-plugin-pptx-reviewer = { path = "../../plugins/mt-plugin-pptx-reviewer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Flume 0.12 is the version already resolved in the workspace lockfile; the

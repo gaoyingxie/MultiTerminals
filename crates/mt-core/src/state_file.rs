@@ -320,6 +320,10 @@ pub fn merge_settings(base: &Settings, map: &Map<String, Value>, ipc: bool) -> S
                     .get("workflows")
                     .and_then(Value::as_bool)
                     .unwrap_or(base.plugins.workflows),
+                pptx_reviewer: p_map
+                    .get("pptxReviewer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(base.plugins.pptx_reviewer),
             },
             None => base.plugins.clone(),
         },
@@ -713,6 +717,7 @@ mod tests {
                 bots: false,
                 groups: true,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
         assert_eq!(
@@ -725,6 +730,7 @@ mod tests {
                 bots: true,
                 groups: false,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
     }
@@ -1100,7 +1106,15 @@ mod tests {
     #[test]
     fn merge_settings_merges_plugins_partially_and_ignores_non_booleans() {
         let base = Settings::default();
-        assert_eq!(base.plugins, PluginSettings { bots: true, groups: true, workflows: true });
+        assert_eq!(
+            base.plugins,
+            PluginSettings {
+                bots: true,
+                groups: true,
+                workflows: true,
+                pptx_reviewer: true,
+            }
+        );
 
         // Partial patch: { "plugins": { "bots": false } } preserves base.plugins.groups.
         let patch1: Map<String, Value> =
@@ -1112,6 +1126,7 @@ mod tests {
                 bots: false,
                 groups: true,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
 
@@ -1125,6 +1140,7 @@ mod tests {
                 bots: false,
                 groups: false,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
 
@@ -1202,6 +1218,7 @@ mod tests {
                 bots: true,
                 groups: true,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
         let _ = fs::remove_dir_all(&dir);

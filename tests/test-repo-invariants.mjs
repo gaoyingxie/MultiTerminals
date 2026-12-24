@@ -168,6 +168,7 @@ check('backend crates, plugins and the shell model keep UI crates out', () => {
     'plugins/mt-plugin-bots',
     'plugins/mt-plugin-groups',
     'plugins/mt-plugin-workflows',
+    'plugins/mt-plugin-pptx-reviewer',
   ]) {
     assert.ok(hasDepMatching(member, /^mt-host$/), `${member} must build on mt-host`)
     assert.ok(!hasDepMatching(member, UI_DEP), `${member} must not depend on UI`)
@@ -175,9 +176,12 @@ check('backend crates, plugins and the shell model keep UI crates out', () => {
   }
 })
 
-check('only mt-gpui-visual and mt-gpui-browser may link WebView (gpui-webview / wry)', () => {
+check('only mt-gpui-visual, mt-gpui-browser and mt-gpui-reviewer may link WebView (gpui-webview / wry)', () => {
   for (const [member] of memberManifests) {
-    const allowed = member === 'crates/mt-gpui-visual' || member === 'crates/mt-gpui-browser'
+    const allowed =
+      member === 'crates/mt-gpui-visual' ||
+      member === 'crates/mt-gpui-browser' ||
+      member === 'crates/mt-gpui-reviewer'
     const usesWebView = hasDepMatching(member, /^(?:gpui-webview|wry)$/)
     assert.equal(usesWebView, allowed, `${member} has unexpected WebView dependency`)
   }

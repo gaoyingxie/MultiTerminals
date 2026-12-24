@@ -78,6 +78,7 @@ const SHORTCUT_GROUPS: &[(&str, &[(&str, ShellAction)])] = &[
     ]),
     ("View & editing", &[
         ("Toggle sidebar", ShellAction::ToggleSidebar), ("Open browser", ShellAction::OpenBrowser),
+        ("Review presentation", ShellAction::OpenPptxReviewer),
         ("Settings", ShellAction::OpenSettings),
         ("Zoom in", ShellAction::ZoomIn), ("Zoom out", ShellAction::ZoomOut),
         ("Reset zoom", ShellAction::ZoomReset), ("Find in chat", ShellAction::Find),
@@ -260,13 +261,25 @@ impl AppView {
     }
 
     fn render_settings_plugins(&self, theme: &GraphiteTheme, cx: &mut Context<Self>) -> AnyElement {
-        let rows = [
+        let mut rows: Vec<AnyElement> = [
             ("Bots", Some("Automation runs and bot threads"), "settings-plugin-bots", self.settings.plugins.bots, PluginSurface::Bots),
             (if self.settings.plugins.bots { "Groups" } else { "Groups (requires Bots)" }, Some("Changes apply immediately and persist"), "settings-plugin-groups", self.settings.plugins.bots && self.settings.plugins.groups, PluginSurface::Groups),
             ("Workflows", None, "settings-plugin-workflows", self.settings.plugins.workflows, PluginSurface::Workflows),
         ].into_iter().map(|(t, sub, id, on, surface)| {
             settings_row(theme, t, sub, settings_switch(theme, id, on, cx, move |this, _, w, cx| this.toggle_plugin(surface, w, cx)))
         }).collect();
+        rows.push(settings_row(
+            theme,
+            "Presentation Reviewer",
+            Some("Review .pptx decks side-by-side and send comments to agents"),
+            settings_switch(
+                theme,
+                "settings-plugin-pptx-reviewer",
+                self.settings.plugins.pptx_reviewer,
+                cx,
+                |this, _, _, cx| this.toggle_pptx_reviewer(cx),
+            ),
+        ));
         v_stack(16.).child(settings_group(theme, "Built-in surfaces", rows)).into_any_element()
     }
 

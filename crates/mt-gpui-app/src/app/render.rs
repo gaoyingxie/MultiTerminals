@@ -321,6 +321,12 @@ impl AppView {
                 self.sync_plugin_host_width(cx);
                 cx.notify();
             }
+            DragState::ReviewerResize { start_x, start_width } => {
+                let viewport_w = window.viewport_size().width.as_f32();
+                self.docked_reviewer_width =
+                    super::pptx_reviewer::clamp_docked_reviewer_width(start_width - (x - start_x), viewport_w);
+                cx.notify();
+            }
             DragState::Slider { id, rect } => {
                 if let Some(spec) = menu_ui::slider_spec(&id) {
                     let t = if rect.w <= 0.0 { 0.0 } else { (x - rect.x) / rect.w };
@@ -342,6 +348,7 @@ impl AppView {
             }
             DragState::Divider { .. } => self.persist_state(),
             DragState::SidebarResize { .. } | DragState::Slider { .. } => self.commit_settings(cx),
+            DragState::ReviewerResize { .. } => {}
         }
         cx.notify();
     }
@@ -380,6 +387,16 @@ impl AppView {
 
         let right_chrome = h_stack(4.)
             .flex_none()
+            .when(self.settings.plugins.pptx_reviewer, |el| {
+                el.child(stop_drag(div()).child(icon_button(
+                    theme,
+                    SharedString::from("open-pptx-reviewer"),
+                    IconName::FileText,
+                    "Review presentation (Ctrl+Shift+O)",
+                    cx,
+                    |this, cx| this.pick_presentation_to_review(cx),
+                )))
+            })
             .child(stop_drag(div()).child(icon_button(
                 theme,
                 SharedString::from("open-browser"),

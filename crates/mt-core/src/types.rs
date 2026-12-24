@@ -283,6 +283,8 @@ pub struct PluginSettings {
     pub groups: bool,
     #[serde(default = "default_true")]
     pub workflows: bool,
+    #[serde(default = "default_true")]
+    pub pptx_reviewer: bool,
 }
 
 impl Default for PluginSettings {
@@ -291,6 +293,7 @@ impl Default for PluginSettings {
             bots: true,
             groups: true,
             workflows: true,
+            pptx_reviewer: true,
         }
     }
 }

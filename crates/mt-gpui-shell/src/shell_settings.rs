@@ -191,6 +191,7 @@ mod tests {
                 bots: false,
                 groups: true,
                 workflows: false,
+                pptx_reviewer: false,
             },
             notifications: NotificationSettings {
                 enabled: true,
@@ -421,6 +422,7 @@ mod tests {
                 bots: true,
                 groups: true,
                 workflows: true,
+                pptx_reviewer: true,
             }
         );
     }

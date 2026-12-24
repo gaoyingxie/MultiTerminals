@@ -506,6 +506,7 @@ mod tests {
             bots: false,
             groups: false,
             workflows: true,
+            pptx_reviewer: true,
         };
         let bots = BotsService::new_for_test(dir.clone(), Arc::new(SilentAutomationRunner));
         let services = resolve_live_services(&dir, &disabled, Some(&bots), None, None);

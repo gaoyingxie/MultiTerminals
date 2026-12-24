@@ -857,6 +857,11 @@ impl TerminalView {
         }
     }
 
+    /// Whether the child program currently has DEC mode 2004 bracketed paste enabled.
+    pub fn bracketed_paste(&self) -> bool {
+        self.terminal.bracketed_paste()
+    }
+
     /// Paste text (bracketed when the child enabled DEC 2004).
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
         let bytes = encode_paste(text, self.terminal.bracketed_paste());
