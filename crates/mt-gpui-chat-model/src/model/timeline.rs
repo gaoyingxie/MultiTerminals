@@ -1,11 +1,12 @@
 //! Structured chat timeline helpers: per-tool state, run folding, summaries, and diff/JSON views.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::types::{ChatImage, ChatTraceEntry};
 pub use crate::subagent::tool_label;
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ChatToolState {
     pub id: String,
     pub name: String,

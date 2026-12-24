@@ -8,12 +8,16 @@ import { fileURLToPath } from 'node:url'
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const MT_BOT_SCRIPT = path.join(ROOT, 'extensions', 'mt-bot.mjs')
 
-function runCli(args, env) {
+function runCli(args, env = {}) {
+  const mergedEnv = { ...process.env }
+  delete mergedEnv.MT_SESSION_ID
+  delete mergedEnv.MT_BOT_SESSION_ID
+  Object.assign(mergedEnv, env)
   return new Promise((resolve) => {
     execFile(
       process.execPath,
       [MT_BOT_SCRIPT, ...args],
-      { env: { ...process.env, ...env } },
+      { env: mergedEnv },
       (error, stdout, stderr) => {
         resolve({
           code: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
@@ -106,6 +110,33 @@ test('mt-bot thread close surfaces Main protection rejection and missing --id er
       const missing = await runCli(['thread', 'close'], env)
       assert.notEqual(missing.code, 0)
       assert.match(missing.stderr, /Missing required --id/)
+    },
+  )
+})
+
+test('mt-bot sends loopback session headers and bot session fallback', async () => {
+  await withMockBotServer(
+    () => ({ status: 200, json: { ok: true, items: [] } }),
+    async ({ env, requests }) => {
+      const both = await runCli(
+        ['item', 'list'],
+        { ...env, MT_SESSION_ID: 'orch-sess-1', MT_BOT_SESSION_ID: 'bot-sess-1' },
+      )
+      assert.equal(both.code, 0, both.stderr)
+      assert.equal(requests[0].method, 'GET')
+      assert.equal(requests[0].url, '/v1/bots/items')
+      assert.equal(requests[0].headers['x-mt-session-id'], 'orch-sess-1')
+      assert.equal(requests[0].headers['x-mt-bot-session-id'], 'bot-sess-1')
+
+      const botOnly = await runCli(['item', 'list'], { ...env, MT_BOT_SESSION_ID: 'bot-sess-1' })
+      assert.equal(botOnly.code, 0, botOnly.stderr)
+      assert.equal(requests[1].headers['x-mt-session-id'], 'bot-sess-1')
+      assert.equal(requests[1].headers['x-mt-bot-session-id'], 'bot-sess-1')
+
+      const orchOnly = await runCli(['item', 'list'], { ...env, MT_SESSION_ID: 'orch-sess-1' })
+      assert.equal(orchOnly.code, 0, orchOnly.stderr)
+      assert.equal(requests[2].headers['x-mt-session-id'], 'orch-sess-1')
+      assert.equal(requests[2].headers['x-mt-bot-session-id'], undefined)
     },
   )
 })

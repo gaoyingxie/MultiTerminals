@@ -28,7 +28,7 @@ pub(super) const WAIT_POLL: Duration = Duration::from_millis(50);
 pub(super) const STDERR_KEEP: usize = 40;
 
 /// What the renderer asks for when it opens a chat surface. `extra_args` exists because Pi's own launch surface has flags this app has no opinion about (thinking level, for one), but every reserved flag is refused in `validate` — the app composes the command line it understands, and an unknown `--print` would turn the chat into a one-shot print and exit.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatProcessSpec {
     pub tab_id: String,
@@ -67,6 +67,8 @@ pub enum ChatRpcEvent {
     Stderr { line: String },
     Bad { line: String, error: String },
     Exit { code: Option<i32> },
+    /// Remote agent-host event annotated with its monotonic session `seq`.
+    Sequenced { seq: u64, event: Box<ChatRpcEvent> },
 }
 
 /// Framework-neutral sink replacing the Tauri `Channel<ChatRpcEvent>`. The Tauri shell adapts an `ipc::Channel` onto this callback; the GPUI shell forwards onto its own event loop. `None` means the surface has gone away.
@@ -98,6 +100,15 @@ pub struct ChatProcessStatus {
     /// The model flag this process was launched with, so callers can verify a picker restart actually reached the CLI rather than only the UI.
     pub model: Option<String>,
     pub permission: Option<String>,
+}
+
+/// One entry in the chat process registry table, pairing its tab id with its status.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatProcessSummary {
+    pub tab_id: String,
+    #[serde(flatten)]
+    pub status: ChatProcessStatus,
 }
 
 #[derive(Debug, Default)]
@@ -208,8 +219,12 @@ mod spawn;
 mod spec;
 mod threads;
 mod wire;
+mod backend;
+
 #[cfg(test)]
 mod chat_process_tests;
+
+pub use backend::InProcessChatBackend;
 
 pub use crate::agent_policy::{
     effort_levels, normalize_effort, normalize_permission, normalize_permission_for_policy,
@@ -221,7 +236,7 @@ pub use crate::launch_spec::{
     ValidatedLaunchSpec,
 };
 pub use catalog::{list_codex_models, parse_pi_models, pi_models, ChatModel};
-pub use single_turn::{init_host_spi, ChatSingleTurnRunner};
+pub use single_turn::{init_host_spi, run_single_turn_resolved, ChatSingleTurnRunner};
 pub use spec::{build_args, validate};
 pub use wire::PromptImage;
 
@@ -232,8 +247,8 @@ pub(crate) use spec::Agent;
 use spec::parse_agent;
 
 use spawn::{
-    agent_guidance, merge_codex_thread_start_mcp_config, prepare_session_mcp_runtime, spawn_agent,
-    visuals_dir_for, TempFileGuard,
+    agent_guidance, merge_codex_thread_start_mcp_config, prepare_session_mcp_runtime,
+    spawn_agent_with_env, visuals_dir_for, write_claude_mcp_json_temp, TempFileGuard,
 };
 use threads::{
     note_codex_request, read_records, read_stderr, wait_for_exit, CodexRequest,
@@ -242,6 +257,86 @@ use wire::{
     codex_initialize, codex_thread_request, codex_turn_request_with_images, CLAUDE_INITIALIZE,
     CODEX_INITIALIZED,
 };
+
+/// Launch inputs resolved outside `chat_process` (by the UI's plugin hooks and
+/// sent over `LaunchEnvelope` to `--agent-host`). Empty MCP/env fields mean the
+/// host must not consult its own plugin hooks; only guidance/visuals fall back
+/// to local resolution when absent.
+#[derive(Debug, Clone, Default)]
+pub struct SessionLaunchContext {
+    pub extra_env: Vec<(String, String)>,
+    pub system_prompt: Option<String>,
+    pub claude_mcp_json: Option<Value>,
+    pub codex_mcp_config: serde_json::Map<String, Value>,
+    pub visuals_dir: Option<PathBuf>,
+}
+
+fn coordinator_session_id(spec: &ChatProcessSpec) -> String {
+    spec.session_id
+        .clone()
+        .filter(|session_id| !session_id.trim().is_empty())
+        .unwrap_or_else(|| spec.tab_id.clone())
+}
+
+/// Resolve everything the background host needs from the UI process's plugin
+/// hooks into a `LaunchEnvelope`: Bot env, preamble/guidance, per-session MCP
+/// artifacts and the inline visuals directory.
+pub fn resolve_launch_envelope(spec: ChatProcessSpec) -> crate::agent_host::LaunchEnvelope {
+    let mut envelope = crate::agent_host::LaunchEnvelope::from_spec(spec);
+    let Ok(agent) = parse_agent(&envelope.spec) else {
+        return envelope;
+    };
+    let bot_id = envelope
+        .spec
+        .bot_id
+        .clone()
+        .filter(|id| !id.trim().is_empty());
+    let session_id = coordinator_session_id(&envelope.spec);
+    let orch = crate::orchestration::LaunchContext::coordinator(session_id);
+    let visuals_dir = visuals_dir_for(&envelope.spec, true);
+    envelope.extra_env = crate::orchestration::env_for_launch(&orch)
+        .into_iter()
+        .collect();
+    if let Some(bot_id) = bot_id.as_deref() {
+        envelope.extra_env.extend(crate::host_spi::env_for_session(
+            bot_id,
+            &envelope.spec.tab_id,
+        ));
+    }
+    envelope.visuals_dir = visuals_dir
+        .as_ref()
+        .map(|dir| dir.display().to_string());
+    envelope.system_prompt = agent_guidance(
+        agent,
+        Some(&orch),
+        visuals_dir.as_deref(),
+        bot_id.as_deref(),
+        Some(envelope.spec.tab_id.as_str()),
+    );
+    let mcp = prepare_session_mcp_runtime(agent, bot_id.as_deref());
+    if !mcp.codex_mcp_config.is_empty() {
+        envelope.codex_mcp_config = Some(Value::Object(mcp.codex_mcp_config));
+    }
+    if let Some((key, payload)) = mcp.pi_mcp_env {
+        envelope.extra_env.insert(key, payload);
+    }
+    if let Some(path) = mcp.claude_mcp_config_path {
+        let contents = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        match contents
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(value) => envelope.claude_mcp_json = Some(value),
+            None => crate::log::log(
+                "chat",
+                "failed to read temporary Claude MCP config for launch envelope",
+                Some(&path.display().to_string()),
+            ),
+        }
+    }
+    envelope
+}
 
 /// Open (or re-attach to) one tab's RPC process. Inline visuals are part of a chat surface, not a preference: every surface opened here is handed `MT_CHAT_VISUALS_DIR` and the guidance that names it.
 pub fn open(
@@ -256,18 +351,37 @@ pub fn open_validated(
     spec: ValidatedLaunchSpec,
     on_event: ChatEventSink,
 ) -> Result<ChatProcessInfo, String> {
+    open_interactive(spec, on_event, None)
+}
+
+/// Open (or re-attach to) one tab's RPC process with launch context resolved by
+/// the UI (used by `--agent-host` sessions).
+pub fn open_with_launch_context(
+    spec: ChatProcessSpec,
+    context: SessionLaunchContext,
+    on_event: ChatEventSink,
+) -> Result<ChatProcessInfo, String> {
+    open_interactive(
+        ValidatedLaunchSpec::try_from_spec(spec)?,
+        on_event,
+        Some(context),
+    )
+}
+
+fn open_interactive(
+    spec: ValidatedLaunchSpec,
+    on_event: ChatEventSink,
+    launch: Option<SessionLaunchContext>,
+) -> Result<ChatProcessInfo, String> {
     let agent = parse_agent(spec.spec())?;
-    let session_id = spec
-        .session_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| spec.tab_id.clone());
+    let session_id = coordinator_session_id(spec.spec());
     let info = open_with_channel(
         spec,
         Some(on_event),
         Some(crate::orchestration::LaunchContext::coordinator(session_id)),
         true,
         false,
+        launch,
     )?;
     // The old renderer sent this immediately after chatOpen; without it Claude silently denies every permission-gated tool call in an interactive tab.
     if !info.reused && agent == Agent::Claude {
@@ -312,7 +426,7 @@ fn open_headless_inner(
 ) -> Result<ChatProcessInfo, String> {
     let agent = parse_agent(validated.spec())?;
     let spec_snapshot = validated.spec().clone();
-    let info = open_with_channel(validated, None, orch, false, is_workflow_step)?;
+    let info = open_with_channel(validated, None, orch, false, is_workflow_step, None)?;
     if !info.reused {
         match agent {
             Agent::Claude => {
@@ -350,6 +464,7 @@ fn open_with_channel(
     orch: Option<crate::orchestration::LaunchContext>,
     visuals_enabled: bool,
     is_workflow_step: bool,
+    launch: Option<SessionLaunchContext>,
 ) -> Result<ChatProcessInfo, String> {
     let spec = validated.into_spec();
     let _spawn_guard = spawn_lock().lock_or_recover();
@@ -398,17 +513,59 @@ fn open_with_channel(
     drop(map);
 
     let agent = parse_agent(&spec)?;
-    let visuals_dir = visuals_dir_for(&spec, visuals_enabled);
-    let guidance = agent_guidance(agent, orch.as_ref(), visuals_dir.as_deref(), spec.bot_id.as_deref(), Some(spec.tab_id.as_str()));
-    let mcp_runtime = prepare_session_mcp_runtime(agent, spec.bot_id.as_deref());
+    let (visuals_dir, guidance, mcp_runtime, extra_env) = match launch {
+        Some(context) => {
+            let visuals_dir = context
+                .visuals_dir
+                .or_else(|| visuals_dir_for(&spec, visuals_enabled));
+            let guidance = context.system_prompt.or_else(|| {
+                agent_guidance(
+                    agent,
+                    orch.as_ref(),
+                    visuals_dir.as_deref(),
+                    spec.bot_id.as_deref(),
+                    Some(spec.tab_id.as_str()),
+                )
+            });
+            let claude_path = match context.claude_mcp_json {
+                Some(json) => Some(write_claude_mcp_json_temp(&json)?),
+                None => None,
+            };
+            let mcp_runtime = crate::host_spi::SessionMcpConfig {
+                claude_mcp_config_path: claude_path,
+                codex_mcp_config: context.codex_mcp_config,
+                pi_mcp_env: None,
+            };
+            (
+                visuals_dir,
+                guidance,
+                mcp_runtime,
+                Some(context.extra_env),
+            )
+        }
+        None => {
+            let visuals_dir = visuals_dir_for(&spec, visuals_enabled);
+            let guidance = agent_guidance(
+                agent,
+                orch.as_ref(),
+                visuals_dir.as_deref(),
+                spec.bot_id.as_deref(),
+                Some(spec.tab_id.as_str()),
+            );
+            let mcp_runtime = prepare_session_mcp_runtime(agent, spec.bot_id.as_deref());
+            (visuals_dir, guidance, mcp_runtime, None)
+        }
+    };
     let mut claude_mcp_guard = TempFileGuard(mcp_runtime.claude_mcp_config_path.clone());
-    let mut child = spawn_agent(
+    let mut child = spawn_agent_with_env(
         &spec,
         orch.as_ref(),
         visuals_dir.as_deref(),
         guidance.as_deref(),
         crate::execution_policy::SessionExecutionPolicy::Full,
         &mcp_runtime,
+        extra_env.as_deref(),
+        None,
     )?;
     let pid = child.id();
     // `child` is the shim that `agent_command` starts, not the agent: `cmd /S /C` makes the agent a grandchild, so `child.kill()` reaches the shim and leaves the agent running. The job makes the tree die with the tab (see job.rs); failing to create one is logged and survived, because that is what every close did before.
@@ -586,6 +743,19 @@ pub fn send(tab_id: &str, line: &str) -> Result<(), String> {
         Some("control_response") => {
             shared.status.lock_or_recover().pending_control_request = None;
             shared.notify_approval_changed(false, None);
+        }
+        Some("extension_ui_response") => {
+            let mut status = shared.status.lock_or_recover();
+            let answered = status
+                .pending_control_request
+                .as_ref()
+                .and_then(|pending| pending.get("id"))
+                .is_some_and(|asked| Some(asked) == value.get("id"));
+            if answered {
+                status.pending_control_request = None;
+                drop(status);
+                shared.notify_approval_changed(false, None);
+            }
         }
         // A JSON-RPC answer: Codex's control_response. Claude's clears the approval as it is written; `serverRequest/resolved` would only say so a round trip later.
         None if shared.agent == Agent::Codex => {
@@ -788,18 +958,32 @@ pub fn is_running(tab_id: &str) -> bool {
     entry.shared.status.lock_or_recover().running && !entry.closing.load(Ordering::Relaxed)
 }
 
-pub fn status(tab_id: &str) -> Option<ChatProcessStatus> {
-    let map = registry().lock_or_recover();
-    let entry = map.get(tab_id)?;
+fn process_status(entry: &Entry) -> ChatProcessStatus {
     let status = entry.shared.status.lock_or_recover();
-    Some(ChatProcessStatus {
+    ChatProcessStatus {
         running: status.running,
         pid: entry.pid,
         code: status.code,
         stderr: status.stderr.clone(),
         model: status.model.clone(),
         permission: status.permission.clone(),
-    })
+    }
+}
+
+pub fn status(tab_id: &str) -> Option<ChatProcessStatus> {
+    let map = registry().lock_or_recover();
+    map.get(tab_id).map(process_status)
+}
+
+/// Snapshot every registry entry's status, used by the `ChatBackend` seam.
+pub fn list() -> Vec<ChatProcessSummary> {
+    let map = registry().lock_or_recover();
+    map.iter()
+        .map(|(tab_id, entry)| ChatProcessSummary {
+            tab_id: tab_id.clone(),
+            status: process_status(entry),
+        })
+        .collect()
 }
 
 /// Kill everything; called when the app is on its way out. A chat process has no meaning without the window that showed it, and leaving it behind would be an agent running with no way to see or stop it.

@@ -1,5 +1,6 @@
 //! Wire protocol framing helpers for Codex JSON-RPC and Claude stream-json handshakes.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::spec::codex_policy;
@@ -127,7 +128,8 @@ pub(super) fn codex_turn_request_with_images(
 }
 
 /// One image carried by a user prompt (base64 data + MIME type). Shared by the shell's chat surfaces; each agent's wire protocol gets its own encoding inside [`send_prompt_with_images`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PromptImage {
     /// Base64-encoded bytes without a data URL prefix.
     pub data: String,

@@ -190,13 +190,27 @@ pub(super) fn apply_pi_cache_env(command: &mut std::process::Command, agent: Age
         command.env("JITI_FS_CACHE", "false");
     }
 }
-pub(super) fn spawn_agent(
+
+pub(super) fn write_claude_mcp_json_temp(json: &Value) -> Result<PathBuf, String> {
+    let path = std::env::temp_dir().join(format!(
+        "mt-claude-mcp-{}-{}.json",
+        std::process::id(),
+        crate::state::mint_id("cfg")
+    ));
+    let bytes = serde_json::to_vec_pretty(json)
+        .map_err(|error| format!("failed to serialize Claude MCP config: {error}"))?;
+    mt_host::fs_atomic::atomic_write(&path, &bytes)?;
+    Ok(path)
+}
+pub(super) fn spawn_agent_with_env(
     spec: &ChatProcessSpec,
     orch: Option<&crate::orchestration::LaunchContext>,
     visuals_dir: Option<&Path>,
     guidance: Option<&str>,
     policy: crate::execution_policy::SessionExecutionPolicy,
     mcp_runtime: &crate::host_spi::SessionMcpConfig,
+    extra_env: Option<&[(String, String)]>,
+    clear_env_keys: Option<&[String]>,
 ) -> Result<Child, String> {
     let agent = parse_agent(spec)?;
     let program = agent_program(agent)?;
@@ -241,8 +255,14 @@ pub(super) fn spawn_agent(
         }
     }
     if let Some(bot_id) = spec.bot_id.as_deref() {
-        for (key, value) in crate::host_spi::env_for_session(bot_id, &spec.tab_id) {
-            command.env(key, value);
+        if let Some(envs) = extra_env {
+            for (key, value) in envs {
+                command.env(key, value);
+            }
+        } else {
+            for (key, value) in crate::host_spi::env_for_session(bot_id, &spec.tab_id) {
+                command.env(key, value);
+            }
         }
         command
             .env_remove("MT_BROWSER_CMD")
@@ -262,7 +282,11 @@ pub(super) fn spawn_agent(
         }
         if spec.bot_id.is_none() {
             command.env_remove("MT_BOT_ID").env_remove("MT_BOT_HOME");
-            for key in crate::host_spi::cleared_env_keys() {
+            let keys: Vec<String> = match clear_env_keys {
+                Some(keys) => keys.to_vec(),
+                None => crate::host_spi::cleared_env_keys(),
+            };
+            for key in keys {
                 command.env_remove(key);
             }
         }

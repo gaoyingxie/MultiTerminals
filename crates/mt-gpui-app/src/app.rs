@@ -8,7 +8,7 @@
 //! └───────────────────────────────────────────┴──────────────────────────┘
 //! ```
 //!
-//! The Settings panel docks on the right when opened. Terminal, Chat, Bots,
+//! Settings live in the gear menu at the bottom left. Terminal, Chat, Bots,
 //! Groups and Workflows render their real views from their own crates.
 //!
 //! Shell parity is wired here through `mt-gpui-shell`: persisted settings
@@ -203,8 +203,8 @@ fn e2e_open_bot_thread_request() -> Option<(String, String)> {
     Some((bot_id, session_id))
 }
 
-/// Dev-only E2E screenshot hook: request the Settings panel after first paint.
-fn e2e_settings_open() -> bool {
+/// Dev-only E2E screenshot hook: open the gear settings menu after first paint.
+fn e2e_gear_menu_open() -> bool {
     let tab = std::env::var("MT_GPUI_E2E_TAB")
         .unwrap_or_default()
         .trim()
@@ -532,11 +532,6 @@ fn run_on_current_thread(smoke: bool) {
         };
     run_app(assets::AppAssets, move |cx| {
 
-            if !smoke && !headless {
-                mt_core::runtime::prune(&mt_core::paths::user_data_dir());
-                crate::chat::init_backend();
-            }
-
             // Smoke/headless launches read a private temp path and keep settings
             // in memory; normal runs load the real workspace.json and persist back.
             let workspace = if smoke || headless {
@@ -545,6 +540,15 @@ fn run_on_current_thread(smoke: bool) {
             } else {
                 load_default_workspace()
             };
+            let agent_host_active = mt_core::agent_host::agent_host_requested_for_launch(
+                smoke,
+                headless || fixture,
+                workspace.state.settings.chat_agent_host,
+            );
+            if !smoke && !headless {
+                mt_core::runtime::prune(&mt_core::paths::user_data_dir());
+                crate::chat::init_backend(agent_host_active);
+            }
             let startup_theme = AppTheme::from_theme(workspace.state.settings.theme);
             apply_theme(cx, startup_theme.graphite());
             cx.on_app_quit(|cx| {
@@ -864,9 +868,10 @@ pub struct AppView {
     groups: Vec<SidebarGroup>,
     selected_project: Option<String>,
     active_tab: MainTab,
-    settings_open: bool,
     menu_open: bool,
     settings: SettingsState,
+    /// Opt-in background chat keepalive selected for this launch.
+    agent_host_active: bool,
     status: String,
     terminals: HashMap<String, TerminalTab>,
     layout: Option<PaneLayout>,
@@ -983,6 +988,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Self {
         let headless = headless_requested();
+        let fixture = crate::plugins::e2e_fixture_requested();
         let settings = SettingsState::from_settings(&workspace.state.settings);
         let graphite = *settings.theme.graphite();
         let persistence = SettingsPersistence::for_launch(smoke, headless, workspace.path.clone());
@@ -1017,6 +1023,11 @@ impl AppView {
         );
         let chat_project = selected_project_name(&groups, selected_project.as_deref());
         let chat_runtime = bridge.handle().ok();
+        let mut agent_host_active = mt_core::agent_host::agent_host_requested_for_launch(
+            smoke,
+            headless || fixture,
+            settings.chat_agent_host,
+        );
         let chat = cx.new(|cx| {
             ChatWorkspace::new(
                 window,
@@ -1025,6 +1036,7 @@ impl AppView {
                 chat_runtime,
                 chat_cwd,
                 chat_project,
+                agent_host_active,
             )
         });
         chat.update(cx, |chat, cx| chat.set_theme(graphite, cx));
@@ -1045,8 +1057,9 @@ impl AppView {
             // Live Workflows needs the GPUI StepSessionHost registration; normal
             // runs already did this in `run()`, but keep it explicit and idempotent
             // (init_backend is `Once`). Fixture runs never touch it.
-            crate::chat::init_backend();
+            crate::chat::init_backend(agent_host_active);
         }
+        agent_host_active = mt_core::agent_host::launch_active();
         let plugin_data_dir = mt_core::paths::user_data_dir();
         let plugin_backends = build_plugin_backends(mode, &plugin_data_dir, &workspace.state.settings.plugins);
         if mode == PluginMode::Live {
@@ -1266,7 +1279,7 @@ impl AppView {
             // Smoke starts on Workflows so the embedded plugin entity is actually
             // painted before exit; normal launches keep Terminal as the default tab.
             // The E2E screenshot hook (`MT_GPUI_E2E_TAB`) overrides the start tab
-            // and optionally opens Settings; production launches leave it unset.
+            // and optionally opens the settings menu; production launches leave it unset.
             active_tab: if smoke {
                 MainTab::Workflows
             } else if let Some(e2e_tab) = e2e_start_tab() {
@@ -1276,9 +1289,9 @@ impl AppView {
             } else {
                 MainTab::Terminal
             },
-            settings_open: e2e_settings_open(),
-            menu_open: false,
+            menu_open: e2e_gear_menu_open(),
             settings,
+            agent_host_active,
             status,
             terminals: HashMap::new(),
             layout,
@@ -1368,6 +1381,7 @@ impl AppView {
         };
         view.mount_initial_plugins(plugin_backends, window, cx);
         view.chat_placeholder_id = view.chat.read(cx).active_tab_id();
+        view.drop_leaked_chat_placeholder();
         view.capture_window_bounds(window);
         view.apply_window_title(window);
         view.restore_chat_workspace(window, initial_chat_active.as_deref(), cx);
@@ -1715,8 +1729,7 @@ impl Render for AppView {
 
         let theme = self.settings.theme.graphite();
         let viewport_w = window.viewport_size().width.as_f32();
-        let settings_as_overlay = viewport_w < 1150.0;
-        self.sync_docked_reviewer_visibility(settings_as_overlay, cx);
+        self.sync_docked_reviewer_visibility(false, cx);
         let docked_reviewer_w = self.active_docked_reviewer_width(viewport_w);
         let mut body = div()
             .flex_1()
@@ -1730,9 +1743,6 @@ impl Render for AppView {
         body = body.child(self.render_main(window, theme, cx));
         if let Some(docked) = self.render_docked_reviewer(viewport_w, theme, cx) {
             body = body.child(docked);
-        }
-        if self.settings_open && !settings_as_overlay {
-            body = body.child(self.render_settings(theme, false, cx));
         }
 
         let mut root = div()
@@ -1771,9 +1781,6 @@ impl Render for AppView {
             );
         }
         root = root.child(body);
-        if self.settings_open && settings_as_overlay {
-            root = root.child(self.render_settings(theme, true, cx));
-        }
         if self.menu_open {
             root = root.child(self.render_menu_overlay(window, theme, cx));
         }
@@ -1826,8 +1833,12 @@ impl Drop for AppView {
         self.pty_client.disconnect();
         // Chat agent processes belong to the window that showed them.
         if !self.smoke {
-            mt_core::orchestration::shutdown();
-            mt_core::chat_process::shutdown_all();
+            if self.agent_host_active {
+                mt_core::orchestration::disconnect_remote();
+            } else {
+                mt_core::orchestration::shutdown();
+                mt_core::chat_process::shutdown_all();
+            }
         }
         if self.live_plugins {
             mt_plugin_workflows::shutdown();

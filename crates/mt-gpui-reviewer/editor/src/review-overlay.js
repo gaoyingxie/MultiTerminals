@@ -94,7 +94,7 @@ export function createReviewOverlay(options) {
   function labelFor(node) {
     const type = TYPE_NAME[node.type] ?? 'Element'
     const text = String(node.textPreview || '').trim()
-    return text ? `${type} · "${text.slice(0, 48)}"` : `${type} · ${node.name || node.id || '未命名'}`
+    return text ? `${type} · "${text.slice(0, 48)}"` : `${type} · ${node.name || node.id || 'Unnamed'}`
   }
 
   // -------------------------------------------------------------------------
@@ -146,8 +146,8 @@ export function createReviewOverlay(options) {
 
   function openBubble(draft, anchor) {
     bubbleDraft = draft
-    bubbleTitle.textContent = draft.mode === 'element' ? labelFor(draft.node) : `框选区域 · ${draft.elements.length} 个元素`
-    bubbleMeta.textContent = `第 ${draft.slideIndex + 1} 页`
+    bubbleTitle.textContent = draft.mode === 'element' ? labelFor(draft.node) : `Area · ${draft.elements.length} element${draft.elements.length === 1 ? '' : 's'}`
+    bubbleMeta.textContent = `Slide ${draft.slideIndex + 1}`
     bubbleText.value = ''
     bubble.hidden = false
     const layerRect = layer.getBoundingClientRect()
@@ -185,7 +185,7 @@ export function createReviewOverlay(options) {
 
   /**
    * Anchors stay quiet between rounds: only the comments of the round being written (pending) are
-   * drawn. Sent comments join them when the person turns 「画布显示已发送」 on, and the one comment
+   * drawn. Sent comments join them when the person turns "Show sent on canvas" on, and the one comment
    * being located is always shown while it is focused.
    */
   function visibleOnCanvas(comment) {
@@ -217,10 +217,10 @@ export function createReviewOverlay(options) {
         h: comment.rectNorm.h * info.viewer.slideHeight
       }, info)
       box.dataset.id = comment.id
-      box.title = `#${comment.number} · ${comment.text || '（无内容）'}${comment.elementChanged ? ' · 元素已变更' : ''}`
+      box.title = `#${comment.number} · ${comment.text || '(no text)'}${comment.elementChanged ? ' · element changed' : ''}`
       const badge = element('span', 'rv-badge')
       badge.textContent = `#${comment.number}`
-      badge.dataset.tip = `#${comment.number} · ${comment.text.replace(/\s+/g, ' ').slice(0, 120) || '（无内容）'}`
+      badge.dataset.tip = `#${comment.number} · ${comment.text.replace(/\s+/g, ' ').slice(0, 120) || '(no text)'}`
       badge.addEventListener('pointerdown', (event) => event.stopPropagation())
       badge.addEventListener('click', (event) => {
         event.preventDefault()
@@ -380,7 +380,7 @@ export function createReviewOverlay(options) {
       hideHover()
     },
     /**
-     * Shows one comment's anchor for a moment — used by 「定位」 from the panel, which must reach
+     * Shows one comment's anchor for a moment — used by "Locate" from the panel, which must reach
      * sent and resolved comments too — and flashes it. The canvas is clean again afterwards.
      */
     flash(id) {

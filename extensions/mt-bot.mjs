@@ -5,7 +5,8 @@
  * Deployed into the app's user-data directory and exposed to bot chat/automation
  * sessions via `MT_BOT_CMD`. Every request talks only to the app's loopback HTTP
  * server (`MT_BOT_URL`) using the per-launch Bearer secret (`MT_BOT_TOKEN`) and
- * bot identity headers (`X-MT-Bot-Id`, optional `X-MT-Bot-Session-Id`).
+ * bot identity headers (`X-MT-Bot-Id`, optional `X-MT-Bot-Session-Id`, and
+ * `X-MT-Session-Id` for loopback bridge compatibility).
  *
  * Zero third-party dependencies: relies on Node 22+ built-in `fetch`.
  */
@@ -196,6 +197,7 @@ async function request(method, path, body) {
   const token = process.env.MT_BOT_TOKEN?.trim()
   const botId = process.env.MT_BOT_ID?.trim()
   const sessionId = process.env.MT_BOT_SESSION_ID?.trim()
+  const orchSessionId = process.env.MT_SESSION_ID?.trim() || sessionId
   if (!baseUrl || !token || !botId) {
     fail('Bot environment is not configured (need MT_BOT_URL, MT_BOT_TOKEN, MT_BOT_ID)')
   }
@@ -203,6 +205,9 @@ async function request(method, path, body) {
   const headers = {
     Authorization: `Bearer ${token}`,
     'X-MT-Bot-Id': botId,
+  }
+  if (orchSessionId) {
+    headers['X-MT-Session-Id'] = orchSessionId
   }
   if (sessionId) {
     headers['X-MT-Bot-Session-Id'] = sessionId

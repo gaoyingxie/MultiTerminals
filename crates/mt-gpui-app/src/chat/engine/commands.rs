@@ -153,6 +153,44 @@ pub fn load_conversation_history_messages(agent: AgentKind, cwd: &str, conversat
     }
 }
 
+/// Level 3a base: read only the pre-spawn native transcript prefix recorded in
+/// `PreSpawnWatermark`, so replaying host `seq = 1..N` cannot duplicate history.
+pub fn load_history_before_watermark(
+    agent: AgentKind,
+    conversation_id: &str,
+    watermark: Option<&mt_core::agent_host::PreSpawnWatermark>,
+) -> LoadedHistory {
+    let _ = conversation_id;
+    let Some(watermark) = watermark else {
+        return LoadedHistory::default();
+    };
+    if watermark.bytes == 0 {
+        return LoadedHistory::default();
+    }
+    let Some(path) = watermark.path.as_deref() else {
+        return LoadedHistory::default();
+    };
+    let Ok(file) = std::fs::File::open(path) else {
+        return LoadedHistory::default();
+    };
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if file.take(watermark.bytes).read_to_end(&mut bytes).is_err() {
+        return LoadedHistory::default();
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let messages = match agent {
+        AgentKind::Claude | AgentKind::Codex => replay_messages(agent.command(), &text),
+        AgentKind::Pi => Vec::new(),
+    };
+    let usage = match agent {
+        AgentKind::Claude => mt_gpui_chat::model::claude::claude_transcript_usage(&text),
+        AgentKind::Codex => mt_gpui_chat::model::codex::codex_rollout_usage(&text),
+        AgentKind::Pi => None,
+    };
+    LoadedHistory { messages, usage, tasks: None }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn fork_target_spec(
     target: &ForkTarget, tab_id: &str, cwd: &str, permission: Option<&str>,
@@ -722,6 +760,10 @@ impl ChatSessionState {
     pub fn release_queue(&mut self) { self.pi_queue_held = false; self.queue_paused = false; }
     pub fn restore_delivery(&mut self, raw: Option<&Value>, unreadable: bool, proven: &HashSet<String>) -> RestartReport {
         self.delivery.load(raw, unreadable, self.agent.command(), self.conversation_id.as_deref(), proven, Self::now_ms_u64())
+    }
+    pub fn restore_delivery_live(&mut self, raw: Option<&Value>) {
+        self.delivery
+            .load_live(raw, self.agent.command(), self.conversation_id.as_deref());
     }
     pub fn delivery_status(&self) -> DeliveryStatus {
         DeliveryStatus { open: self.delivery.open(), held: self.delivery.held(), pause: self.delivery.pause() }

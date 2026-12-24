@@ -78,9 +78,23 @@ impl AppView {
             &mut self.hydrated_chat_ids,
             |id| attention.has_unread(&notify::session_attention_key(id)),
         );
-        let mut sessions = existing;
-        sessions.retain(|s| !is_chat_surface(s));
-        sessions.extend(merged);
+        let mut latest: Vec<Option<Session>> = merged.into_iter().map(Some).collect();
+        let mut slot: HashMap<String, usize> = latest
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|s| (s.id.clone(), i)))
+            .collect();
+        let mut sessions = Vec::with_capacity(existing.len() + latest.len());
+        for session in existing {
+            if !is_chat_surface(&session) {
+                sessions.push(session);
+            } else if let Some(i) = slot.remove(&session.id) {
+                if let Some(updated) = latest[i].take() {
+                    sessions.push(updated);
+                }
+            }
+        }
+        sessions.extend(latest.into_iter().flatten());
         self.workspace.state.sessions = sessions;
         if !self.chat.read(cx).active_is_bot() {
             if let Some(active_id) = self.chat.read(cx).active_tab_id() {
@@ -116,18 +130,46 @@ impl AppView {
         else {
             return false;
         };
-        if self.hydrated_chat_ids.is_empty() {
+        if self.hydrated_chat_ids.is_empty() && !self.chat.read(cx).has_live_non_project_session() {
             self.chat.update(cx, |c, cx| c.restore_and_start_sessions(window, cx, &[record], Some(session_id)));
+        } else if self.hydrated_chat_ids.is_empty() {
+            self.chat.update(cx, |c, cx| c.restore_and_start_one_session(window, cx, &record));
         } else {
             self.chat.update(cx, |c, cx| {
                 c.restore_session(window, cx, &record);
                 c.focus_session(session_id, cx);
             });
         }
-        self.chat_placeholder_id = None;
+        let placeholder_removed = self.chat_placeholder_id.as_deref().is_some_and(|placeholder| {
+            !self
+                .chat
+                .read(cx)
+                .project_chat_slots()
+                .iter()
+                .any(|(id, _)| id == placeholder)
+        });
+        if placeholder_removed {
+            self.chat_placeholder_id = None;
+        }
         self.hydrated_chat_ids.insert(session_id.to_string());
         self.active_chat_session = Some(session_id.to_string());
         true
+    }
+
+    pub(super) fn drop_leaked_chat_placeholder(&mut self) {
+        let Some(placeholder) = self.chat_placeholder_id.clone() else {
+            return;
+        };
+        super::session_registry::drop_pristine_placeholder_sessions(
+            &mut self.workspace.state.sessions,
+            Some(&placeholder),
+        );
+        if self.active_chat_session.as_deref() == Some(placeholder.as_str()) {
+            self.active_chat_session = None;
+        }
+        if self.workspace.state.active_session_id.as_deref() == Some(placeholder.as_str()) {
+            self.workspace.state.active_session_id = None;
+        }
     }
 
     pub(super) fn open_new_chat_for_command(
@@ -825,6 +867,7 @@ impl AppView {
     fn flush_before_close(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.flush_bot_bindings_sync(cx);
         self.capture_window_bounds(window);
+        self.chat.update(cx, |chat, _| chat.flush_hot_checkpoints());
         self.persist_state_now();
         mt_gpui_browser::close(cx);
         self.close_all_pptx_reviewers(cx);
@@ -832,7 +875,7 @@ impl AppView {
 
     pub(super) fn on_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.sync_chat_sessions_to_state(cx);
-        if self.smoke || headless_requested() {
+        if close_flow::skip_close_prompt(self.smoke, headless_requested()) {
             self.flush_before_close(window, cx);
             return true;
         }
@@ -845,7 +888,7 @@ impl AppView {
             CloseAsk::Ask => {
                 let running = self.live_daemon_session_count();
                 let working = self.working_chat_answer_count(cx);
-                match close_flow::close_prompt(running, working) {
+                match close_flow::close_prompt_with_host(running, working, self.agent_host_active) {
                     None => {
                         self.close_controller.allow_close();
                         self.flush_before_close(window, cx);
@@ -879,6 +922,7 @@ impl AppView {
                 self.close_prompt = None;
                 self.close_controller.allow_close();
                 self.flush_before_close(window, cx);
+                self.chat.update(cx, |chat, _| chat.disconnect_backend());
                 self.pty_client.disconnect();
                 cx.quit();
             }
@@ -888,6 +932,14 @@ impl AppView {
                 self.pty_client.shutdown();
                 self.pty_client.disconnect();
                 self.flush_before_close(window, cx);
+                if self.agent_host_active {
+                    mt_core::orchestration::shutdown_background();
+                    self.chat.update(cx, |chat, _| {
+                        chat.shutdown_all_backend();
+                        chat.clear_hot_checkpoints();
+                    });
+                    let _ = mt_core::agent_host::shutdown_host(&mt_core::paths::user_data_dir());
+                }
                 cx.quit();
             }
         }

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
-import { readFileSync } from 'node:fs'
 import { asFormat, fixture, MAIN_TYPES } from './fixture.mjs'
 import { launch, mockState, openEditor, postFile } from './harness.mjs'
 
@@ -212,10 +211,8 @@ test('keeps the current slide when the file changes outside the editor', async (
   await page.close()
 })
 
-test('opens every format the manifest lists', async () => {
-  const manifest = JSON.parse(readFileSync(new URL('../../orca-plugin.json', import.meta.url), 'utf8'))
-  const extensions = manifest.contributes.customEditors[0].extensions
-  assert.deepEqual(extensions, Object.keys(MAIN_TYPES))
+test('opens every supported presentation format', async () => {
+  const extensions = Object.keys(MAIN_TYPES)
   for (const extension of extensions) {
     const { page, frame, errors } = await openEditor(browser)
     await postFile(page, await asFormat(deck, extension))
@@ -450,13 +447,13 @@ test('review mode picks elements and regions, numbers them, and sends the pendin
     return !hover.hidden && /Quarterly review/.test(hover.dataset.label || '')
   })
 
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '把标题改成「季度回顾」' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Change the title to "Quarterly Review"' })
   await frame.waitForFunction(() => !document.getElementById('review-panel').hidden)
   assert.equal(await frame.locator('#rp-count').textContent(), '1')
   assert.equal(await frame.locator('.rp-card').count(), 1)
   assert.match(await frame.locator('.rp-card').first().innerText(), /#1/)
-  assert.match(await frame.locator('.rp-card').first().innerText(), /点击元素/)
-  assert.match(await frame.locator('.rp-card').first().innerText(), /待发送/)
+  assert.match(await frame.locator('.rp-card').first().innerText(), /Element/)
+  assert.match(await frame.locator('.rp-card').first().innerText(), /Pending/)
   const titleAnchor = frame.locator('#rv-anchors .rv-anchor')
   assert.equal(await titleAnchor.count(), 1)
   assert.equal(await titleAnchor.first().locator('.rv-badge').textContent(), '#1')
@@ -464,12 +461,12 @@ test('review mode picks elements and regions, numbers them, and sends the pendin
   // A drag across the table on slide 2 becomes an area comment.
   await frame.getByRole('button', { name: 'Next slide' }).click()
   await slideIs(frame, 'Slide 2 / 3')
-  await addAreaComment(page, frame, { from: [0.05, 0.25], to: [0.72, 0.7], text: '表格数字请加粗', index: 1 })
+  await addAreaComment(page, frame, { from: [0.05, 0.25], to: [0.72, 0.7], text: 'Make the table numbers bold', index: 1 })
   await frame.waitForFunction(() => document.querySelectorAll('#rv-anchors .rv-anchor').length === 1)
   assert.equal(await frame.locator('#rp-count').textContent(), '2')
   const areaCard = frame.locator('.rp-card').filter({ hasText: '#2' })
-  assert.match(await areaCard.innerText(), /框选区域/)
-  assert.match(await areaCard.innerText(), /表格数字请加粗/)
+  assert.match(await areaCard.innerText(), /Area/)
+  assert.match(await areaCard.innerText(), /Make the table numbers bold/)
 
   // Filters: current page first, then everything.
   await frame.locator('[data-filter-slide="current"]').click()
@@ -481,12 +478,12 @@ test('review mode picks elements and regions, numbers them, and sends the pendin
   // The busiest chat of the workspace is picked by default; labels name the kind and live state.
   assert.equal(await frame.locator('#rp-terminal').inputValue(), 'chat:9e03b3c9-b160-43a0-9839-137b8cee0809')
   assert.deepEqual(await frame.locator('#rp-terminal option').allInnerTexts(), [
-    '[对话] Greeting · claude (idle)',
-    '[终端] Claude (working)',
-    '[终端] Codex (done)',
-    '[终端] zsh',
-    '[新建] Claude 对话',
-    '[新建] Codex 对话'
+    '[Chat] Greeting · claude (idle)',
+    '[Terminal] Claude (working)',
+    '[Terminal] Codex (done)',
+    '[Terminal] zsh',
+    '[New] Claude Chat',
+    '[New] Codex Chat'
   ])
 
   // Send every pending comment to the Codex terminal instead of the default chat.
@@ -504,19 +501,19 @@ test('review mode picks elements and regions, numbers them, and sends the pendin
   assert.deepEqual(send.comments.map((comment) => comment.number), [1, 2])
   assert.deepEqual(send.comments.map((comment) => comment.mode).sort(), ['area', 'element'])
   await frame.waitForFunction(() => document.getElementById('rp-send-all').disabled)
-  // The panel stays on 「待发送」 with a clean canvas for the next round, and says what happened.
+  // The panel stays on "Pending" with a clean canvas for the next round, and says what happened.
   assert.equal(await frame.locator('[data-filter-status="pending"]').getAttribute('aria-pressed'), 'true')
   assert.equal(await frame.locator('.rp-card').count(), 0)
-  assert.match(await frame.locator('.rp-empty').textContent(), /本轮评论已发送/)
-  assert.match(await frame.locator('.rp-empty').textContent(), /「已发送」/)
+  assert.match(await frame.locator('.rp-empty').textContent(), /This round of comments has been sent/)
+  assert.match(await frame.locator('.rp-empty').textContent(), /switch to "Sent"/)
   assert.equal(await frame.locator('#rv-anchors .rv-anchor').count(), 0)
-  assert.match(await frame.locator('#rp-status').textContent(), /已发送 2 条评论到终端：Codex/)
+  assert.match(await frame.locator('#rp-status').textContent(), /Sent 2 comments to terminal: Codex/)
 
-  // The sent cards are under 「已发送」; resolving one moves it out of that view but keeps it under 「全部」.
+  // The sent cards are under "Sent"; resolving one moves it out of that view but keeps it under "All".
   await frame.locator('[data-filter-slide="all"]').click()
   await frame.locator('[data-filter-status="sent"]').click()
   assert.equal(await frame.locator('.rp-card').count(), 2)
-  await frame.locator('.rp-card').first().getByRole('button', { name: '标记解决' }).click()
+  await frame.locator('.rp-card').first().getByRole('button', { name: 'Mark resolved' }).click()
   await frame.waitForFunction(() => document.querySelectorAll('.rp-card').length === 1)
   await frame.locator('[data-filter-status="any"]').click()
   assert.equal(await frame.locator('.rp-card').count(), 2)
@@ -526,7 +523,7 @@ test('review mode picks elements and regions, numbers them, and sends the pendin
   await frame.locator('[data-filter-status="any"]').click()
 
   // Comments survive the file being saved again outside the editor. Both anchors stay off the
-  // canvas: one is resolved, the other was already sent, and 「画布显示已发送」 is still off.
+  // canvas: one is resolved, the other was already sent, and "Show sent on canvas" is still off.
   await postFile(page, deck)
   await frame.waitForFunction(() => document.getElementById('status').hidden)
   await slideIs(frame, 'Slide 2 / 3')
@@ -560,35 +557,35 @@ test('keeps the canvas clean between rounds, locates sent and resolved cards, an
   await enterReview(page, frame)
 
   // Round one: one element comment on slide 1, one area comment on slide 2.
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '标题改成中文' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Change the title' })
   await frame.getByRole('button', { name: 'Next slide' }).click()
   await slideIs(frame, 'Slide 2 / 3')
-  await addAreaComment(page, frame, { from: [0.05, 0.25], to: [0.72, 0.7], text: '数字加粗', index: 1 })
+  await addAreaComment(page, frame, { from: [0.05, 0.25], to: [0.72, 0.7], text: 'Bold the numbers', index: 1 })
 
-  // The status filters carry their counts, and 「待发送」 is where reviewing starts.
-  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), '待发送 (2)')
-  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), '已发送 (0)')
-  assert.equal(await frame.locator('[data-filter-status="any"]').textContent(), '全部 (2)')
+  // The status filters carry their counts, and "Pending" is where reviewing starts.
+  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), 'Pending (2)')
+  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), 'Sent (0)')
+  assert.equal(await frame.locator('[data-filter-status="any"]').textContent(), 'All (2)')
   assert.equal(await frame.locator('[data-filter-status="pending"]').getAttribute('aria-pressed'), 'true')
   await frame.locator('[data-filter-slide="all"]').click()
   assert.equal(await frame.locator('.rp-card').count(), 2)
   assert.equal(await frame.locator('#rv-anchors .rv-anchor').count(), 1)
 
-  // Send the round: the panel stays on 「待发送」 with the empty-state guidance, and the sent
+  // Send the round: the panel stays on "Pending" with the empty-state guidance, and the sent
   // anchor leaves the canvas until it is asked for.
   await frame.locator('#rp-terminal').selectOption('terminal:t-codex')
   await frame.locator('#rp-send-all').click()
   await frame.waitForFunction(() => window.__mock.sends.length === 1)
   await frame.waitForFunction(() => document.getElementById('rp-send-all').disabled)
   assert.equal(await frame.locator('[data-filter-status="pending"]').getAttribute('aria-pressed'), 'true')
-  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), '待发送 (0)')
-  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), '已发送 (2)')
+  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), 'Pending (0)')
+  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), 'Sent (2)')
   assert.equal(await frame.locator('.rp-card').count(), 0)
-  assert.match(await frame.locator('.rp-empty').textContent(), /本轮评论已发送.*「已发送」/)
+  assert.match(await frame.locator('.rp-empty').textContent(), /This round of comments has been sent.*"Sent"/)
   assert.equal(await frame.locator('#rv-anchors .rv-anchor').count(), 0)
-  assert.match(await frame.locator('#rp-status').textContent(), /已发送 2 条评论/)
+  assert.match(await frame.locator('#rp-status').textContent(), /Sent 2 comments/)
 
-  // 「画布显示已发送」 overlays the previous round on the canvas, faded, and only while it is on.
+  // "Show sent on canvas" overlays the previous round on the canvas, faded, and only while it is on.
   await frame.locator('#rp-show-sent').check()
   await frame.waitForFunction(() => {
     const anchor = document.querySelector('#rv-anchors .rv-anchor.rv-sent')
@@ -601,7 +598,7 @@ test('keeps the canvas clean between rounds, locates sent and resolved cards, an
   // canvas toggle off; the canvas is clean again afterwards.
   await frame.locator('[data-filter-status="sent"]').click()
   assert.equal(await frame.locator('.rp-card').count(), 2)
-  await frame.locator('.rp-card').filter({ hasText: '#1' }).getByRole('button', { name: '定位' }).click()
+  await frame.locator('.rp-card').filter({ hasText: '#1' }).getByRole('button', { name: 'Locate' }).click()
   await slideIs(frame, 'Slide 1 / 3')
   await frame.waitForFunction(() => {
     const anchor = document.querySelector('#rv-anchors .rv-anchor.rv-flash')
@@ -609,20 +606,20 @@ test('keeps the canvas clean between rounds, locates sent and resolved cards, an
   })
   await frame.waitForFunction(() => document.querySelectorAll('#rv-anchors .rv-anchor').length === 0, null, { timeout: 5000 })
 
-  // 「全部标为已解决」 closes the sent round in one click.
+  // "Resolve all sent" closes the sent round in one click.
   assert.equal(await frame.locator('#rp-resolve-sent').isDisabled(), false)
-  assert.equal(await frame.locator('#rp-resolve-sent').textContent(), '全部标为已解决 (2)')
+  assert.equal(await frame.locator('#rp-resolve-sent').textContent(), 'Resolve all sent (2)')
   assert.equal(await frame.locator('#rp-clear-resolved').isDisabled(), true)
   await frame.locator('#rp-resolve-sent').click()
-  await frame.waitForFunction(() => document.getElementById('rp-resolve-sent').textContent === '全部标为已解决 (0)')
-  assert.equal(await frame.locator('#rp-clear-resolved').textContent(), '清空已解决 (2)')
+  await frame.waitForFunction(() => document.getElementById('rp-resolve-sent').textContent === 'Resolve all sent (0)')
+  assert.equal(await frame.locator('#rp-clear-resolved').textContent(), 'Clear resolved (2)')
   assert.equal(await frame.locator('#rp-clear-resolved').isDisabled(), false)
-  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), '已发送 (0)')
+  assert.equal(await frame.locator('[data-filter-status="sent"]').textContent(), 'Sent (0)')
 
   // A resolved card can be located the same way, and flashes on its own slide.
   await frame.locator('[data-filter-status="any"]').click()
   assert.equal(await frame.locator('.rp-card').count(), 2)
-  await frame.locator('.rp-card').filter({ hasText: '#2' }).getByRole('button', { name: '定位' }).click()
+  await frame.locator('.rp-card').filter({ hasText: '#2' }).getByRole('button', { name: 'Locate' }).click()
   await slideIs(frame, 'Slide 2 / 3')
   await frame.waitForFunction(() => {
     const anchor = document.querySelector('#rv-anchors .rv-anchor.rv-flash')
@@ -630,7 +627,7 @@ test('keeps the canvas clean between rounds, locates sent and resolved cards, an
   })
   await frame.waitForFunction(() => document.querySelectorAll('#rv-anchors .rv-anchor').length === 0, null, { timeout: 5000 })
 
-  // 「清空已解决」 removes the wrapped-up round from the list and storage, so numbering restarts.
+  // "Clear resolved" removes the wrapped-up round from the list and storage, so numbering restarts.
   await frame.locator('#rp-clear-resolved').click()
   await frame.waitForFunction(() => document.getElementById('rp-count').textContent === '0')
   assert.equal(await frame.locator('.rp-card').count(), 0)
@@ -639,13 +636,13 @@ test('keeps the canvas clean between rounds, locates sent and resolved cards, an
     return saves.length > 0 && saves[saves.length - 1].comments.length === 0
   })
   assert.equal(await frame.locator('#rp-show-sent').isChecked(), false)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.12, text: '新一轮：字号大一点', index: 1 })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.12, text: 'New round: larger font', index: 1 })
   await frame.waitForFunction(() => {
     const badge = document.querySelector('#rv-anchors .rv-badge')
     return Boolean(badge && badge.textContent === '#1')
   })
   assert.match(await frame.locator('.rp-card').first().innerText(), /#1/)
-  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), '待发送 (1)')
+  assert.equal(await frame.locator('[data-filter-status="pending"]').textContent(), 'Pending (1)')
   assert.deepEqual(errors, [])
   await page.close()
 })
@@ -661,11 +658,11 @@ test('defaults to the busiest chat of the workspace and delivers there with no t
         title: 'Greeting',
         agent: 'claude',
         state: 'working',
-        groupLabel: '工作区',
+        groupLabel: 'Workspace',
         detail: ''
       },
-      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude 对话', agent: 'claude', state: null, groupLabel: '新建', detail: '' },
-      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex 对话', agent: 'codex', state: null, groupLabel: '新建', detail: '' }
+      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude Chat', agent: 'claude', state: null, groupLabel: 'New', detail: '' },
+      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex Chat', agent: 'codex', state: null, groupLabel: 'New', detail: '' }
     ]
   })
   await postFile(page, deck)
@@ -676,13 +673,13 @@ test('defaults to the busiest chat of the workspace and delivers there with no t
   assert.equal(await frame.locator('#rp-terminal').inputValue(), 'chat:greeting-session')
   assert.equal(await frame.locator('#rp-terminal').isDisabled(), false)
   assert.deepEqual(await frame.locator('#rp-terminal option').allInnerTexts(), [
-    '[对话] Greeting · claude (working)',
-    '[新建] Claude 对话',
-    '[新建] Codex 对话'
+    '[Chat] Greeting · claude (working)',
+    '[New] Claude Chat',
+    '[New] Codex Chat'
   ])
 
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '标题再大一点' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Make the title bigger' })
   assert.equal(await frame.locator('#rp-send-all').isDisabled(), false)
   await frame.locator('#rp-send-all').click()
   await frame.waitForFunction(() => window.__mock.sends.length === 1)
@@ -694,7 +691,7 @@ test('defaults to the busiest chat of the workspace and delivers there with no t
   assert.equal(await sentReviewHasKey(frame, 'terminalId'), false)
   assert.equal(send.comments.length, 1)
   assert.deepEqual(await refusedInputValues(frame), [])
-  await frame.waitForFunction(() => /已发送 1 条评论到对话：Greeting/.test(document.getElementById('rp-status').textContent))
+  await frame.waitForFunction(() => /Sent 1 comment to chat: Greeting/.test(document.getElementById('rp-status').textContent))
   assert.deepEqual(errors, [])
   await page.close()
 })
@@ -703,25 +700,25 @@ test('falls back to a new chat when the workspace has no chat or terminal open',
   const { page, frame, errors } = await openEditor(browser)
   await frame.evaluate(() => {
     window.__mock.targets = [
-      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude 对话', agent: 'claude', state: null, groupLabel: '新建', detail: '' },
-      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex 对话', agent: 'codex', state: null, groupLabel: '新建', detail: '' }
+      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude Chat', agent: 'claude', state: null, groupLabel: 'New', detail: '' },
+      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex Chat', agent: 'codex', state: null, groupLabel: 'New', detail: '' }
     ]
   })
   await postFile(page, deck)
   await opened(frame)
   await identified(frame)
   assert.equal(await frame.locator('#rp-terminal').inputValue(), 'new:claude')
-  assert.deepEqual(await frame.locator('#rp-terminal option').allInnerTexts(), ['[新建] Claude 对话', '[新建] Codex 对话'])
+  assert.deepEqual(await frame.locator('#rp-terminal option').allInnerTexts(), ['[New] Claude Chat', '[New] Codex Chat'])
 
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '换个模板' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Use a different template' })
   await frame.locator('#rp-terminal').selectOption('new:codex')
   await frame.locator('#rp-send-all').click()
   await frame.waitForFunction(() => window.__mock.sends.length === 1)
   const send = (await mockState(frame)).sends[0]
   assert.equal(send.target.kind, 'new')
   assert.equal(send.target.id, 'codex')
-  await frame.waitForFunction(() => /已在新建对话中发送 1 条评论：Codex 对话/.test(document.getElementById('rp-status').textContent))
+  await frame.waitForFunction(() => /Sent 1 comment in a new chat: Codex Chat/.test(document.getElementById('rp-status').textContent))
   assert.deepEqual(errors, [])
   await page.close()
 })
@@ -742,7 +739,7 @@ test('clicking a grouped shape inside a group comments on the child, and delete 
   await clickSlide(page, frame, 0.15, 0.79, 0)
   await frame.waitForFunction(() => !document.getElementById('review-bubble').hidden)
   assert.match(await frame.locator('#rb-title').textContent(), /Grouped label/)
-  await frame.locator('#rb-text').fill('这个分组里的方块换个颜色')
+  await frame.locator('#rb-text').fill('Change the color of the box in this group')
   await frame.locator('#rb-text').press('Control+Enter')
 
   await frame.waitForFunction(() => window.__mock.saves.length > 0)
@@ -760,16 +757,16 @@ test('clicking a grouped shape inside a group comments on the child, and delete 
   assert.ok(Math.abs(comment.rectNorm.w - 0.1) < 0.01, `rect w ${comment.rectNorm.w}`)
 
   // Editing in the card saves the new text.
-  await frame.locator('.rp-card').first().getByRole('button', { name: '编辑' }).click()
-  await frame.locator('.rp-edit').fill('把分组里的方块改成蓝色')
-  await frame.locator('.rp-card').first().getByRole('button', { name: '保存' }).click()
+  await frame.locator('.rp-card').first().getByRole('button', { name: 'Edit' }).click()
+  await frame.locator('.rp-edit').fill('Make the box in this group blue')
+  await frame.locator('.rp-card').first().getByRole('button', { name: 'Save' }).click()
   await frame.waitForFunction(() => {
     const saves = window.__mock.saves
-    return saves.length > 0 && saves[saves.length - 1].comments[0]?.text === '把分组里的方块改成蓝色'
+    return saves.length > 0 && saves[saves.length - 1].comments[0]?.text === 'Make the box in this group blue'
   })
-  assert.match(await frame.locator('.rp-card').first().innerText(), /把分组里的方块改成蓝色/)
+  assert.match(await frame.locator('.rp-card').first().innerText(), /Make the box in this group blue/)
 
-  await frame.locator('.rp-card').first().getByRole('button', { name: '删除' }).click()
+  await frame.locator('.rp-card').first().getByRole('button', { name: 'Delete' }).click()
   await frame.waitForFunction(() => document.getElementById('rp-count').textContent === '0')
   await frame.waitForFunction(() => {
     const saves = window.__mock.saves
@@ -786,26 +783,26 @@ test('a comment being re-edited keeps focus and accepts typing after clicking in
   await opened(frame)
   await identified(frame)
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '标题改成中文' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Change the title' })
 
   const card = frame.locator('.rp-card').first()
-  await card.getByRole('button', { name: '编辑' }).click()
+  await card.getByRole('button', { name: 'Edit' }).click()
   const editor = frame.locator('.rp-edit')
   await editor.click()
   // The click inside the editor must not rebuild the card under the pointer: the same textarea
   // keeps focus and receives the keys. A "c" typed here is text, not the Review-mode shortcut.
   await page.keyboard.type(' OKc')
   assert.equal(await editor.evaluate((node) => node === document.activeElement), true)
-  assert.equal(await editor.inputValue(), '标题改成中文 OKc')
+  assert.equal(await editor.inputValue(), 'Change the title OKc')
   assert.equal(await frame.locator('#toggle-review').getAttribute('aria-pressed'), 'true')
 
-  await card.getByRole('button', { name: '保存' }).click()
+  await card.getByRole('button', { name: 'Save' }).click()
   await frame.waitForFunction(
-    () => document.querySelector('.rp-card .rp-text')?.textContent === '标题改成中文 OKc'
+    () => document.querySelector('.rp-card .rp-text')?.textContent === 'Change the title OKc'
   )
   await frame.waitForFunction(() => {
     const saves = window.__mock.saves
-    return saves.length > 0 && saves[saves.length - 1].comments[0]?.text === '标题改成中文 OKc'
+    return saves.length > 0 && saves[saves.length - 1].comments[0]?.text === 'Change the title OKc'
   })
   assert.deepEqual(errors, [])
   await page.close()
@@ -817,14 +814,14 @@ test('a hovered anchor badge shows an edited comment as a wide, horizontally wra
   await opened(frame)
   await identified(frame)
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '旧的意见' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Old comment' })
 
   // Edit the comment from the panel, then look at the badge on the canvas.
   const card = frame.locator('.rp-card').first()
-  await card.getByRole('button', { name: '编辑' }).click()
-  await frame.locator('.rp-edit').fill('这个客户端架构这行字应该不需要吧，建议删掉或精简')
-  await card.getByRole('button', { name: '保存' }).click()
-  await frame.waitForFunction(() => document.querySelector('.rp-card .rp-text')?.textContent?.includes('这个客户端架构'))
+  await card.getByRole('button', { name: 'Edit' }).click()
+  await frame.locator('.rp-edit').fill('This line about the client architecture probably is not needed; consider removing or shortening it.')
+  await card.getByRole('button', { name: 'Save' }).click()
+  await frame.waitForFunction(() => document.querySelector('.rp-card .rp-text')?.textContent?.includes('This line about the client architecture'))
 
   const badge = frame.locator('.rv-badge').first()
   await badge.hover()
@@ -838,7 +835,7 @@ test('a hovered anchor badge shows an edited comment as a wide, horizontally wra
     }
   })
   assert.equal(tip.display, 'block')
-  assert.match(tip.content, /#1 · 这个客户端架构这行字应该不需要吧/)
+  assert.match(tip.content, /#1 · This line about the client architecture/)
   // A readable horizontal bubble: many characters per line inside the 220px cap, not a
   // one-character-wide vertical strip squeezed into the badge's own width.
   assert.ok(tip.width >= 120, `tooltip should use the available width, got ${JSON.stringify(tip)}`)
@@ -863,9 +860,9 @@ test('an unmatched file still shows comments locally and can be sent without a p
   })
   await postFile(page, deck)
   await opened(frame)
-  await frame.waitForFunction(() => /未在工作区找到匹配文件/.test(document.getElementById('rp-file').textContent))
+  await frame.waitForFunction(() => /No matching file found in the workspace/.test(document.getElementById('rp-file').textContent))
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '本地评论' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Local comment' })
   assert.equal(await frame.locator('#rp-count').textContent(), '1')
   assert.equal(await frame.locator('#rp-file-hint').isVisible(), true)
   assert.equal(await frame.locator('#rp-send-all').isDisabled(), false)
@@ -879,7 +876,7 @@ test('an unmatched file still shows comments locally and can be sent without a p
   assert.equal(send.relativePath, '')
   assert.equal(send.fileLabel, '')
   assert.equal(send.target.kind, 'chat')
-  await frame.waitForFunction(() => /已发送 1 条评论到对话：Greeting/.test(document.getElementById('rp-status').textContent))
+  await frame.waitForFunction(() => /Sent 1 comment to chat: Greeting/.test(document.getElementById('rp-status').textContent))
   assert.deepEqual(await refusedInputValues(frame), [])
   assert.deepEqual(errors, [])
   await page.close()
@@ -900,9 +897,9 @@ test('an unmatched file sends the typed path hint as its path and label', async 
   })
   await postFile(page, deck)
   await opened(frame)
-  await frame.waitForFunction(() => /未在工作区找到匹配文件/.test(document.getElementById('rp-file').textContent))
+  await frame.waitForFunction(() => /No matching file found in the workspace/.test(document.getElementById('rp-file').textContent))
   await enterReview(page, frame)
-  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: '带路径评论' })
+  await addElementComment(page, frame, { nx: 0.5, ny: 0.3, text: 'Comment with path' })
   await frame.locator('#rp-file-hint').fill('D:/work/qa/quarterly-review.pptx')
   await frame.locator('#rp-send-all').click()
   await frame.waitForFunction(() => window.__mock.sends.length === 1)

@@ -17,7 +17,7 @@ use super::wire::{codex_initialize, CODEX_APP_SERVER, CODEX_INITIALIZED};
 use super::STDERR_KEEP;
 
 /// How long a one-shot catalog question may take: a cold start plus one answer.
-pub(super) const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Start a throwaway `agent`, write `request`, and read stdout until `answer` recognizes a line. The process tree is gone when this returns; `None` means no line was recognized before the process ended or `ONE_SHOT_TIMEOUT` passed.
 pub(super) fn ask_once<T: Send + 'static>(

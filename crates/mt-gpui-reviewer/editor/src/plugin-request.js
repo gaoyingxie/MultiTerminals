@@ -34,7 +34,7 @@ function toPlainJson(value) {
 function messageOf(error) {
   const text = error?.message ?? String(error)
   // A rejected `plugin.request` carries the worker's own error text, sometimes wrapped.
-  return text.replace(/^plugin\.request failed:\s*/i, '').trim() || 'Orca 工作进程没有响应'
+  return text.replace(/^plugin\.request failed:\s*/i, '').trim() || 'Orca worker did not respond'
 }
 
 export async function request(name, input = null, { timeoutMs = 30000 } = {}) {
@@ -50,5 +50,5 @@ export async function request(name, input = null, { timeoutMs = 30000 } = {}) {
   } catch (error) {
     throw new Error(messageOf(error))
   }
-  throw new Error('Orca 插件接口不可用：无法连接到工作进程')
+  throw new Error('Orca plugin API is unavailable: could not reach the worker')
 }

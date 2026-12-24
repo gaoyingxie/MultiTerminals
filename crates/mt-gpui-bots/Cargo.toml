@@ -15,6 +15,7 @@ path = "src/bin/headless_smoke.rs"
 required-features = ["test-fixtures"]
 
 [features]
+default = ["test-fixtures"]
 test-fixtures = []
 
 [dependencies]

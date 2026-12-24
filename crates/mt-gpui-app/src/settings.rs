@@ -108,6 +108,7 @@ pub struct SettingsState {
     pub shell: Option<String>,
     pub plugins: PluginSettings,
     pub notifications: NotificationSettings,
+    pub chat_agent_host: bool,
 }
 
 impl Default for SettingsState {
@@ -132,6 +133,7 @@ impl SettingsState {
             shell: normalized.shell,
             plugins: normalized.plugins,
             notifications: normalized.notifications,
+            chat_agent_host: normalized.chat_agent_host,
         }
     }
 
@@ -149,11 +151,20 @@ impl SettingsState {
             chat_width: self.chat_width,
             plugins: self.plugins.clone(),
             notifications: self.notifications.clone(),
+            chat_agent_host: self.chat_agent_host,
         })
     }
 
     pub fn normalize(&mut self) {
         *self = Self::from_settings(&self.to_settings());
+    }
+
+    pub fn set_chat_agent_host(&mut self, enabled: bool) {
+        self.chat_agent_host = enabled;
+    }
+
+    pub fn toggle_chat_agent_host(&mut self) {
+        self.chat_agent_host = !self.chat_agent_host;
     }
 
     pub fn set_theme(&mut self, theme: AppTheme) {
@@ -312,6 +323,7 @@ mod tests {
                 sound: NotificationSound::TwoTone,
                 volume: 35.0,
             },
+            chat_agent_host: true,
         }
     }
 
@@ -325,6 +337,7 @@ mod tests {
         assert!(state.sidebar_visible);
         assert_eq!(state.default_surface, DefaultSurface::Chat);
         assert_eq!(state.font_size, DEFAULT_FONT_SIZE);
+        assert!(state.chat_agent_host);
     }
 
     #[test]
@@ -381,6 +394,7 @@ mod tests {
         assert_eq!(state.shell.as_deref(), Some("C:\\Windows\\System32\\wsl.exe"));
         assert_eq!(state.plugins, core.plugins);
         assert_eq!(state.notifications, core.notifications);
+        assert!(state.chat_agent_host);
         assert_eq!(state.to_settings(), core);
     }
 

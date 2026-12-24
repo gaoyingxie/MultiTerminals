@@ -5,9 +5,8 @@ use mt_gpui_shell::window::platform_capabilities;
 
 use crate::close_flow;
 
-use super::dialogs::capability_label;
-use super::sessions::{merge_chat_sessions, same_workspace_path, working_chat_keys};
 use super::render::{empty_project_actions, empty_project_description, empty_row_subtitle, session_has_chat_face, EmptyAction};
+use super::sessions::{merge_chat_sessions, same_workspace_path, working_chat_keys};
 use super::tabs::{project_scope_id, project_strip_entries};
 use super::{main_window_title, AgentEntry, AppMessage, AppView, MainTab};
 
@@ -192,9 +191,7 @@ fn window_title_without_project_uses_tab_only() {
 }
 
 #[test]
-fn platform_capability_footer_values_are_english() {
-    assert_eq!(capability_label(true), "supported");
-    assert_eq!(capability_label(false), "unsupported");
+fn platform_capabilities_report_flash_and_sounds() {
     let caps = platform_capabilities();
     assert_eq!(caps.window_flash, cfg!(windows));
     assert!(caps.bundled_sounds);
@@ -694,6 +691,20 @@ fn titlebar_strip_is_the_one_tab_bar_for_every_surface() {
 }
 
 #[test]
+fn titlebar_has_no_manual_browser_button() {
+    let render = include_str!("render.rs");
+    let title_bar = render
+        .split("pub(super) fn render_title_bar")
+        .nth(1)
+        .and_then(|rest| rest.split("pub(super) fn render_main").next())
+        .unwrap_or_default();
+    assert!(!title_bar.is_empty(), "title bar source not found");
+    assert!(!title_bar.contains("open-browser"), "title bar must not expose the browser button");
+    assert!(!title_bar.contains("IconName::Globe"), "title bar must not render the browser globe icon");
+    assert!(!title_bar.contains("open_browser"), "title bar must not wire manual browser opening");
+}
+
+#[test]
 fn titlebar_never_shows_internal_refresh_noise() {
     let events = include_str!("events.rs");
     let render = include_str!("render.rs");
@@ -885,12 +896,10 @@ fn sidebar_rows_hide_right_agent_text_and_map_workers_to_brand_icons() {
 #[test]
 fn every_main_navigation_entry_clears_the_orchestration_overlay() {
     let cases = [
-        (include_str!("actions.rs"), vec!["fn select_project(", "fn select_tab(", "fn close_current_tab(", "fn toggle_gear_menu(", "ShellAction::OpenSettings", "\"settings.panel\""]),
+        (include_str!("actions.rs"), vec!["fn select_project(", "fn select_tab(", "fn close_current_tab(", "fn toggle_gear_menu("]),
         (include_str!("sessions.rs"), vec!["fn switch_to_project(", "fn show_session(", "fn focus_or_add_session(", "fn apply_created_terminal(", "fn close_session_tab(", "fn close_chat_session_tab("]),
         (include_str!("tabs.rs"), vec!["fn activate_titlebar_tab(", "fn close_titlebar_tab("]),
         (include_str!("events.rs"), vec!["MainTab::Bots; self.clear_orch_overlay(cx);", "MainTab::Chat; self.clear_orch_overlay(cx);"]),
-        (include_str!("sidebar.rs"), vec!["this.settings_open = !this.settings_open; this.clear_orch_overlay(cx);"]),
-        (include_str!("dialogs.rs"), vec!["this.settings_open = true; this.clear_orch_overlay(cx);"]),
         (include_str!("../app.rs"), vec!["MainTab::Terminal; self.clear_orch_overlay(cx);"]),
     ];
     for (source, entries) in cases {
@@ -900,4 +909,137 @@ fn every_main_navigation_entry_clears_the_orchestration_overlay() {
             assert!(window.contains("clear_orch_overlay") || entry.contains("clear_orch_overlay"), "{entry} must clear the orchestration overlay");
         }
     }
+}
+
+
+#[test]
+fn settings_entries_all_toggle_the_gear_menu_and_the_drawer_is_gone() {
+    let actions = include_str!("actions.rs");
+    let sidebar = include_str!("sidebar.rs");
+    let dialogs = include_str!("dialogs.rs");
+    let app = include_str!("../app.rs");
+    let render = include_str!("render.rs");
+    let menu_ui = include_str!("../menu_ui.rs");
+
+    let open_settings = actions
+        .split("ShellAction::OpenSettings => {")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .unwrap_or_default();
+    assert!(
+        open_settings.contains("toggle_gear_menu"),
+        "Ctrl+, must open the gear settings menu"
+    );
+    assert!(actions.contains("self.toggle_gear_menu(cx)"));
+    assert!(sidebar.contains(".on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_gear_menu(cx)))"));
+    assert!(sidebar.contains(".tooltip(tooltip_builder(\"Settings\"))"));
+    let gear = sidebar
+        .split(".id(\"sidebar-settings\")")
+        .nth(1)
+        .and_then(|rest| rest.split(".child(resizer)").next())
+        .unwrap_or_default();
+    assert!(
+        gear.matches("toggle_gear_menu(cx)").count() >= 2,
+        "left and right click on the gear must both toggle the gear menu"
+    );
+
+    let removed = [
+        concat!("settings", "_open"),
+        concat!("render_", "settings"),
+        concat!("settings", ".panel"),
+        concat!("SETTINGS_PANEL_", "W"),
+        concat!("SETTINGS_NAV_", "W"),
+        concat!("Settings", "Section"),
+    ];
+    for (name, source) in [
+        ("actions", actions),
+        ("dialogs", dialogs),
+        ("app", app),
+        ("render", render),
+        ("sidebar", sidebar),
+        ("menu_ui", menu_ui),
+    ] {
+        for token in removed {
+            assert!(!source.contains(token), "{name} still references {token}");
+        }
+    }
+    assert!(
+        !std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(concat!("src/app/dialogs/settings_", "view.rs"))
+            .exists(),
+        "the duplicate settings drawer file must be deleted"
+    );
+}
+
+#[test]
+fn gear_menu_keeps_original_items_and_adds_terminal_submenu() {
+    use crate::context_menu::ShellEntry;
+    use crate::settings::SettingsState;
+
+    let shells = vec![
+        ShellEntry {
+            path: "C:\\shells\\pwsh.exe".into(),
+            label: "PowerShell 7".into(),
+        },
+        ShellEntry {
+            path: "C:\\shells\\bash.exe".into(),
+            label: "Git Bash".into(),
+        },
+    ];
+    let mut settings = SettingsState::default();
+    settings.shell = Some("C:\\shells\\bash.exe".into());
+    settings.scrollback = 20_000;
+
+    let items = super::actions::gear_menu_items_for(&settings, &shells, "1.0.0");
+    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+    for expected in [
+        "Theme",
+        "Agent tabs open in",
+        "Font size",
+        "Chat width",
+        "Notifications",
+        "Plugins",
+        "Check for updates",
+        "Version 1.0.0",
+        "Terminal",
+    ] {
+        assert!(labels.contains(&expected), "gear menu missing {expected}: {labels:?}");
+    }
+
+    let terminal = items
+        .iter()
+        .find(|item| item.id == "settings.terminal")
+        .expect("terminal submenu");
+    assert_eq!(terminal.label, "Terminal");
+    let default_shell = terminal
+        .submenu
+        .iter()
+        .find(|item| item.id == "settings.terminal.default-shell")
+        .expect("default shell submenu");
+    let shell_labels: Vec<&str> = default_shell.submenu.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(shell_labels, ["System default", "PowerShell 7", "Git Bash"]);
+    let bash = default_shell
+        .submenu
+        .iter()
+        .find(|item| item.label == "Git Bash")
+        .expect("git bash row");
+    assert_eq!(bash.checked, Some(true));
+    let system = default_shell
+        .submenu
+        .iter()
+        .find(|item| item.label == "System default")
+        .expect("system default row");
+    assert_eq!(system.checked, Some(false));
+
+    let scrollback = terminal
+        .submenu
+        .iter()
+        .find(|item| item.id == crate::menu_ui::SCROLLBACK_MENU_ID)
+        .expect("scrollback row");
+    assert_eq!(scrollback.label, "Scrollback");
+    assert_eq!(scrollback.value.as_deref(), Some("20000 lines"));
+    assert!(
+        crate::menu_ui::slider_spec(&scrollback.id).is_some(),
+        "scrollback must stay adjustable from the gear menu"
+    );
 }

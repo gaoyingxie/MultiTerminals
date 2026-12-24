@@ -1449,6 +1449,10 @@ impl AppView {
                     self.active_chat_session = Some(tab_id.clone());
                 }
             }
+            ChatWorkspaceEvent::SessionsChanged => {
+                self.sync_chat_sessions_to_state(cx);
+                self.persist_state();
+            }
             ChatWorkspaceEvent::SwitchToTerminal { tab_id, following } => {
                 if *following { self.show_session(tab_id, cx); } else { self.switch_chat_tab_to_terminal(tab_id, cx); }
             }

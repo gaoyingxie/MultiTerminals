@@ -52,14 +52,14 @@ const ORCA_SHIM = `(function () {
         title: 'Greeting',
         agent: 'claude',
         state: 'idle',
-        groupLabel: '工作区',
-        detail: '你好，我是 Greeting。'
+        groupLabel: 'Workspace',
+        detail: 'Hello, I am Greeting.'
       },
-      { targetKey: 'terminal:t-claude', kind: 'terminal', id: 't-claude', terminalId: 't-claude', title: 'Claude', agent: 'claude', state: 'working', groupLabel: '终端', detail: '' },
-      { targetKey: 'terminal:t-codex', kind: 'terminal', id: 't-codex', terminalId: 't-codex', title: 'Codex', agent: 'codex', state: 'done', groupLabel: '终端', detail: '' },
-      { targetKey: 'terminal:t-shell', kind: 'terminal', id: 't-shell', terminalId: 't-shell', title: 'zsh', agent: null, state: null, groupLabel: '终端', detail: '' },
-      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude 对话', agent: 'claude', state: null, groupLabel: '新建', detail: '在当前工作区新建会话并带入评审意见' },
-      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex 对话', agent: 'codex', state: null, groupLabel: '新建', detail: '在当前工作区新建会话并带入评审意见' }
+      { targetKey: 'terminal:t-claude', kind: 'terminal', id: 't-claude', terminalId: 't-claude', title: 'Claude', agent: 'claude', state: 'working', groupLabel: 'Terminal', detail: '' },
+      { targetKey: 'terminal:t-codex', kind: 'terminal', id: 't-codex', terminalId: 't-codex', title: 'Codex', agent: 'codex', state: 'done', groupLabel: 'Terminal', detail: '' },
+      { targetKey: 'terminal:t-shell', kind: 'terminal', id: 't-shell', terminalId: 't-shell', title: 'zsh', agent: null, state: null, groupLabel: 'Terminal', detail: '' },
+      { targetKey: 'new:claude', kind: 'new', id: 'claude', title: 'Claude Chat', agent: 'claude', state: null, groupLabel: 'New', detail: 'Create a new chat in this workspace with the review comments' },
+      { targetKey: 'new:codex', kind: 'new', id: 'codex', title: 'Codex Chat', agent: 'codex', state: null, groupLabel: 'New', detail: 'Create a new chat in this workspace with the review comments' }
     ],
     comments: [],
     calls: [],

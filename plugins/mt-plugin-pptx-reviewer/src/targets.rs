@@ -77,7 +77,7 @@ pub fn order_chat_targets(candidates: &[ChatTargetCandidate]) -> Vec<ReviewTarge
                 "saved".to_string()
             }),
             group_label: if chat.group_label.trim().is_empty() {
-                "对话".to_string()
+                "Chat".to_string()
             } else {
                 chat.group_label.clone()
             },
@@ -104,13 +104,13 @@ pub fn order_terminal_targets(candidates: &[TerminalTargetCandidate]) -> Vec<Rev
             id: term.id.clone(),
             terminal_id: Some(term.id.clone()),
             title: if term.title.trim().is_empty() {
-                "终端".to_string()
+                "Terminal".to_string()
             } else {
                 term.title.clone()
             },
             agent: term.agent.clone(),
             state: term.state.clone(),
-            group_label: "终端".to_string(),
+            group_label: "Terminal".to_string(),
             detail: String::new(),
         })
         .collect()
@@ -135,8 +135,8 @@ pub fn build_target_list(
             title: agent.title.clone(),
             agent: Some(agent.id.clone()),
             state: None,
-            group_label: "新建".to_string(),
-            detail: "在当前项目新建会话并带入评审意见".to_string(),
+            group_label: "New".to_string(),
+            detail: "Create a new chat in this project with the review comments".to_string(),
         });
     }
     TargetListResult {
@@ -226,11 +226,11 @@ mod tests {
         let new_agents = vec![
             NewAgentOption {
                 id: "codex".into(),
-                title: "Codex 对话".into(),
+                title: "Codex Chat".into(),
             },
             NewAgentOption {
                 id: "claude".into(),
-                title: "Claude 对话".into(),
+                title: "Claude Chat".into(),
             },
         ];
         let only_new = build_target_list(None, None, &[], &[], &new_agents);

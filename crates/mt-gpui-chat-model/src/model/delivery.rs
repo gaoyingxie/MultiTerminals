@@ -397,6 +397,12 @@ impl DeliveryStore {
         RestartReport { settled: report.settled, unconfirmed: report.unconfirmed, unreadable, held: restored }
     }
 
+    /// Hot reconnect: load the persisted ledger without cold-restart
+    /// reconciliation, keeping open sends/queues intact for the live turn.
+    pub fn load_live(&mut self, raw: Option<&Value>, agent: &str, conversation_id: Option<&str>) {
+        self.ledger = parse_ledger(raw, agent, conversation_id);
+    }
+
     pub fn record(&mut self, id: &str, text: &str, at: u64) {
         self.ledger = with_attempt(&self.ledger, SendAttempt::new(id, text, at));
     }

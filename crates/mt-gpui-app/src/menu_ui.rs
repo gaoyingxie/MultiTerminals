@@ -2,8 +2,8 @@
 //!
 //! `mt-gpui-shell::menu` owns the row data; this module owns the interaction
 //! state that the old `menu.ts` kept inside the DOM: one active row per level,
-//! the chain of open flyouts, arrow/Home/End/Enter/Esc navigation, and the three
-//! draggable sliders (font size, chat width, volume). Everything here is pure so
+//! the chain of open flyouts, arrow/Home/End/Enter/Esc navigation, and the
+//! draggable sliders (font size, chat width, scrollback, volume). Everything here is pure so
 //! the navigation rules are unit-testable without a window.
 
 use mt_core::types::NotificationSound;
@@ -11,8 +11,11 @@ use mt_gpui_shell::menu::MenuItem;
 
 use crate::settings::{
     chat_width_from_slider, chat_width_to_slider, SettingsState, CHAT_WIDTH_FULL,
-    CHAT_WIDTH_MIN, CHAT_WIDTH_STEP, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, VOLUME_STEP,
+    CHAT_WIDTH_MIN, CHAT_WIDTH_STEP, FONT_SIZE_MAX, FONT_SIZE_MIN, FONT_SIZE_STEP, SCROLLBACK_MAX,
+    VOLUME_STEP,
 };
+
+pub const SCROLLBACK_MENU_ID: &str = "settings.scrollback";
 
 /// Key names after `menu_ui::key_from_name` normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,7 @@ pub enum SliderKind {
     FontPx,
     ChatWidth,
     Percent,
+    Lines,
 }
 
 impl SliderSpec {
@@ -91,6 +95,7 @@ impl SliderSpec {
         match self.kind {
             SliderKind::FontPx => format!("{} px", format_num(value)),
             SliderKind::Percent => format!("{}%", format_num(value)),
+            SliderKind::Lines => format!("{} lines", format_num(value)),
             SliderKind::ChatWidth => {
                 if value >= CHAT_WIDTH_FULL {
                     "Wide".to_string()
@@ -146,6 +151,12 @@ pub fn slider_spec(id: &str) -> Option<SliderSpec> {
             step: VOLUME_STEP,
             kind: SliderKind::Percent,
         }),
+        SCROLLBACK_MENU_ID => Some(SliderSpec {
+            min: 500.0,
+            max: f64::from(SCROLLBACK_MAX),
+            step: 500.0,
+            kind: SliderKind::Lines,
+        }),
         _ => None,
     }
 }
@@ -155,6 +166,7 @@ pub fn slider_value(id: &str, settings: &SettingsState) -> Option<f64> {
         "settings.font-size" => Some(settings.font_size),
         "settings.chat-width" => Some(chat_width_to_slider(settings.chat_width)),
         "notify.volume" => Some(settings.notifications.volume),
+        SCROLLBACK_MENU_ID => Some(f64::from(settings.scrollback)),
         _ => None,
     }
 }
@@ -166,6 +178,7 @@ pub fn apply_slider_value(settings: &mut SettingsState, id: &str, value: f64) {
         "settings.font-size" => settings.set_font_size(value),
         "settings.chat-width" => settings.set_chat_width(chat_width_from_slider(value)),
         "notify.volume" => settings.set_volume(value),
+        SCROLLBACK_MENU_ID => settings.set_scrollback(value.max(0.0).round() as u32),
         _ => {}
     }
 }
@@ -489,8 +502,8 @@ pub fn open_path(nav: &MenuNav) -> &[usize] {
     &nav.open_rows
 }
 
-/// Sound option rows in menu order, shared with tests so the settings panel
-/// and the menu pick from the same set (including Windows default).
+/// Sound option rows in menu order, shared with tests so the gear menu
+/// picks from the same set (including Windows default).
 pub fn sound_choices() -> [(NotificationSound, &'static str, &'static str); 5] {
     [
         (NotificationSound::System, "Windows default", "settings-sound-system"),
@@ -700,6 +713,16 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_slider_snaps_and_formats_lines() {
+        let spec = slider_spec(SCROLLBACK_MENU_ID).unwrap();
+        assert_eq!(spec.snap(10_000.0), 10_000.0);
+        assert_eq!(spec.snap(12_400.0), 12_500.0);
+        assert_eq!(spec.format(10_000.0), "10000 lines");
+        assert_eq!(spec.value_at(0.0), 500.0);
+        assert_eq!(spec.value_at(1.0), f64::from(SCROLLBACK_MAX));
+    }
+
+    #[test]
     fn font_slider_clamps_to_ten_and_twenty() {
         let spec = slider_spec("settings.font-size").unwrap();
         assert_eq!(spec.snap(9.0), 10.0);
@@ -719,6 +742,8 @@ mod tests {
         assert_eq!(settings.chat_width, Some(1000.0));
         apply_slider_value(&mut settings, "settings.chat-width", CHAT_WIDTH_FULL);
         assert_eq!(settings.chat_width, None);
+        apply_slider_value(&mut settings, SCROLLBACK_MENU_ID, 15_000.0);
+        assert_eq!(settings.scrollback, 15_000);
     }
 
     #[test]

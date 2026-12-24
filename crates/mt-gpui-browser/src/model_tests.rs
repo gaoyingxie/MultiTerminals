@@ -172,3 +172,61 @@ fn browser_shortcuts_and_address_sync_focus_guard_behave_as_expected() {
     assert_eq!(classify_browser_shortcut("w", true, false, false, false), Some(BrowserShortcut::CloseWindow));
     assert_eq!(classify_browser_shortcut("w", false, false, false, false), None);
 }
+
+
+#[test]
+fn attach_state_coalesces_newer_urls_without_duplicate_builds() {
+    let mut attach = AttachState::default();
+    assert_eq!(attach.request("http://localhost:3000"), AttachRequest::Schedule);
+    assert_eq!(attach.request("http://localhost:3000/first"), AttachRequest::Queued);
+    assert_eq!(attach.begin().as_deref(), Some("http://localhost:3000/first"));
+    assert!(attach.is_attaching());
+
+    // Re-entrant navigation during the in-flight build must not start another build,
+    // and the latest target URL must be retained for post-build navigation.
+    assert_eq!(attach.begin(), None);
+    assert_eq!(attach.request("http://localhost:3000/second"), AttachRequest::Queued);
+    assert_eq!(attach.request("http://localhost:3000/latest"), AttachRequest::Queued);
+    assert_eq!(attach.finish().as_deref(), Some("http://localhost:3000/latest"));
+    assert!(!attach.is_attaching());
+
+    assert_eq!(attach.request("http://localhost:3000/next"), AttachRequest::Schedule);
+    assert_eq!(attach.begin().as_deref(), Some("http://localhost:3000/next"));
+    assert_eq!(attach.finish(), None);
+}
+
+#[test]
+fn attach_state_recovers_after_failure_or_cancellation() {
+    let mut attach = AttachState::default();
+    assert_eq!(attach.request("http://localhost:3000"), AttachRequest::Schedule);
+    assert_eq!(attach.begin().as_deref(), Some("http://localhost:3000"));
+    assert!(attach.is_attaching());
+
+    // A failed build aborts the in-flight state instead of hanging in Attaching.
+    attach.abort();
+    assert!(!attach.is_attaching());
+    assert_eq!(attach.begin(), None);
+
+    // Retry is allowed, and cancellation during an in-flight build resets cleanly.
+    assert_eq!(attach.request("http://localhost:3000/retry"), AttachRequest::Schedule);
+    assert_eq!(attach.begin().as_deref(), Some("http://localhost:3000/retry"));
+    assert_eq!(attach.request("http://localhost:3000/queued"), AttachRequest::Queued);
+    attach.abort();
+    assert!(!attach.is_attaching());
+    assert_eq!(attach.begin(), None);
+    assert_eq!(attach.request("http://localhost:3000/retry-2"), AttachRequest::Schedule);
+    assert_eq!(attach.begin().as_deref(), Some("http://localhost:3000/retry-2"));
+}
+
+
+#[test]
+fn failed_fallback_is_cleared_by_retry_navigation() {
+    let mut state = BrowserState::new(BrowserTheme::Dark);
+    let _ = state.navigate_input("localhost:3000");
+    state.set_runtime_unavailable("WebView2 unavailable".into());
+    assert!(state.fallback().is_some());
+    assert!(!state.is_loading());
+    assert_eq!(state.navigate_input("localhost:3000"), Ok("http://localhost:3000".to_string()));
+    assert!(state.fallback().is_none());
+    assert!(state.is_loading());
+}

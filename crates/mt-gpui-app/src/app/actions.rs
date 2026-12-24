@@ -1,6 +1,9 @@
 //! Commands, shortcuts, menus, context actions, prompts, and workspace mutations.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+
+use mt_core::agent_host::ChatBackend;
 
 use gpui::{px, Context, Entity, ExternalPaths, Focusable, KeyDownEvent, Window};
 use mt_core::platform::PlatformOps;
@@ -15,14 +18,13 @@ use mt_gpui_theme::apply_theme;
 use mt_workspace_model::layout::{self as pane_layout, SplitSide};
 
 use crate::actions::{self, KeyIntercept, MenuEffect};
-use crate::context_menu::{self, ContextAction, ContextTarget};
+use crate::context_menu::{self, ContextAction, ContextTarget, ShellEntry};
 use crate::drop_paths::DropAction;
 use crate::menu_ui::{self, MenuNav, MenuOutcome};
 use crate::notify;
 use crate::plugins::headless_requested;
 use crate::project_layouts::{self, NewTerminalOptions};
 use crate::settings::{AppTheme, SettingsState, FONT_SIZE_STEP};
-use crate::sound;
 use crate::terminal::TerminalStatus;
 use crate::updates::{self, UpdateCommand};
 use crate::workspace::{
@@ -51,14 +53,24 @@ fn menu_item(id: &str, label: &str, group_start: bool) -> MenuItem {
     }
 }
 
-fn close_chat_process_sync(tab_id: &str, pid: Option<u32>, was_started: bool) {
+fn close_chat_process_sync(
+    backend: &Arc<dyn ChatBackend>,
+    tab_id: &str,
+    pid: Option<u32>,
+    was_started: bool,
+) {
     if !was_started {
         return;
     }
-    let _ = match pid {
-        Some(pid) => mt_core::chat_process::close_and_wait_if_pid(tab_id, pid, "switch-to-terminal"),
-        None => mt_core::chat_process::close_and_wait(tab_id, "switch-to-terminal"),
-    };
+    let _ = backend.close_if_pid(tab_id, pid, "switch-to-terminal");
+}
+
+/// The shell settings rows plus the `Terminal >` submenu migrated from the removed drawer.
+pub(super) fn gear_menu_items_for(settings: &SettingsState, shells: &[ShellEntry], version: &str) -> Vec<MenuItem> {
+    let mut items = mt_gpui_shell::menu::settings_menu(&settings.to_settings(), version);
+    let at = items.iter().position(|item| item.id == "settings.notifications").unwrap_or(items.len());
+    items.insert(at, actions::terminal_menu(settings, shells));
+    items
 }
 
 impl AppView {
@@ -203,14 +215,6 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn adjust_volume(&mut self, delta: f64, cx: &mut Context<Self>) {
-        self.update_settings(cx, |s| s.adjust_volume(delta));
-    }
-
-    pub(super) fn toggle_mute(&mut self, cx: &mut Context<Self>) {
-        self.update_settings(cx, |s| s.toggle_mute());
-    }
-
     pub(super) fn project_default_tab(&self, project_id: &str) -> (MainTab, Option<String>) {
         match preferred_chat_session(&self.workspace.state.sessions, project_id, self.active_chat_session.as_deref()) {
             Some(chat) => (MainTab::Chat, Some(chat.id.clone())),
@@ -299,34 +303,6 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn play_test_sound(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.notifications.enabled {
-            self.status = "Notifications are disabled".to_string();
-            cx.notify();
-            return;
-        }
-        let plan = mt_gpui_shell::notifications::sound_plan(&self.settings.notifications);
-        if plan.tone.is_none() && !plan.system_sound {
-            self.status = "Notification sound is muted".to_string();
-            cx.notify();
-            return;
-        }
-        let config = self.settings.sound_config();
-        let sender = self.bridge.sender();
-        let res = self.bridge.spawn(async move {
-            let outcome = match plan.tone {
-                Some(tone) => sound::play_notice(tone, plan.volume, &config),
-                None => sound::play_system_default(),
-            };
-            let _ = sender.send(AppMessage::Status(format!("Sound test: {}", outcome.label())));
-        });
-        self.status = match res {
-            Ok(_) => "Sound test queued".to_string(),
-            Err(error) => format!("Cannot play sound: {error}"),
-        };
-        cx.notify();
-    }
-
     fn preview_notification(&mut self, cx: &mut Context<Self>) {
         let notifications = self.settings.notifications.clone();
         let mut sink = self.os_sink();
@@ -397,8 +373,6 @@ impl AppView {
             self.update_dialog_open = false;
         } else if self.menu_open {
             self.menu_open = false;
-        } else if self.settings_open {
-            self.settings_open = false;
         } else {
             return false;
         }
@@ -487,9 +461,10 @@ impl AppView {
             ShellAction::OpenPptxReviewer => self.pick_presentation_to_review(cx),
             ShellAction::ToggleTheme => self.toggle_theme(cx),
             ShellAction::OpenSettings => {
-                self.settings_open = true; self.clear_orch_overlay(cx); self.workspace_review = None;
-                self.status = "Settings opened".to_string();
-                cx.notify();
+                self.toggle_gear_menu(cx);
+                if self.menu_open {
+                    self.status = "Settings opened".to_string();
+                }
             }
             ShellAction::ZoomIn => self.adjust_font_size(FONT_SIZE_STEP, cx),
             ShellAction::ZoomOut => self.adjust_font_size(-FONT_SIZE_STEP, cx),
@@ -880,10 +855,6 @@ impl AppView {
                     self.preview_settings(|s| menu_ui::apply_slider_value(s, &id, value), cx);
                     self.commit_settings(cx);
                 }
-                MenuOutcome::Pick { id, .. } if id == "settings.panel" => {
-                    self.menu_open = false;
-                    self.settings_open = true; self.clear_orch_overlay(cx); self.workspace_review = None;
-                }
                 MenuOutcome::Pick { id, action } => {
                     self.apply_menu_effect(actions::menu_effect_for(&id, action), window, cx);
                 }
@@ -893,12 +864,6 @@ impl AppView {
             return;
         }
         if is_esc {
-            if self.settings_open {
-                cx.stop_propagation();
-                self.settings_open = false;
-                cx.notify();
-                return;
-            }
             if self.update_dialog_open {
                 cx.stop_propagation();
                 self.dismiss_update(cx);
@@ -944,7 +909,6 @@ impl AppView {
                     == crate::orchestration_ui::WorkerOverlayMode::Review);
         if !is_esc
             && review_visible
-            && !self.settings_open
             && !self.update_dialog_open
             && self
                 .review
@@ -954,8 +918,7 @@ impl AppView {
             return;
         }
         let action = actions::action_for_keystroke(&event.keystroke);
-        let overlays_open = self.settings_open
-            || self.menu_open
+        let overlays_open = self.menu_open
             || self.update_dialog_open
             || self.text_prompt.is_some()
             || self.continuation.is_some()
@@ -992,6 +955,7 @@ impl AppView {
             }
             MenuEffect::SetTheme(theme) => self.set_theme(theme, cx),
             MenuEffect::SetDefaultSurface(surface) => self.set_default_surface(surface, cx),
+            MenuEffect::SetShell(shell) => self.update_settings(cx, |s| s.shell = shell),
             MenuEffect::ToggleNotificationsEnabled => self.update_settings(cx, |s| s.toggle_sound()),
             MenuEffect::ToggleTaskComplete => self.update_settings(cx, |s| s.notifications.task_complete = !s.notifications.task_complete),
             MenuEffect::ToggleNeedsInput => self.update_settings(cx, |s| s.notifications.needs_input = !s.notifications.needs_input),
@@ -1002,6 +966,17 @@ impl AppView {
             MenuEffect::ToggleBots => self.toggle_plugin(PluginSurface::Bots, window, cx),
             MenuEffect::ToggleGroups => self.toggle_plugin(PluginSurface::Groups, window, cx),
             MenuEffect::ToggleWorkflows => self.toggle_plugin(PluginSurface::Workflows, window, cx),
+            MenuEffect::ToggleChatAgentHost => {
+                self.update_settings(cx, |s| s.toggle_chat_agent_host());
+                let enabled = self.settings.chat_agent_host;
+                let message = if enabled {
+                    "Background chat keepalive enabled for next launch."
+                } else {
+                    "Background chat keepalive disabled."
+                };
+                self.status = message.to_string();
+                self.set_toast(message, false);
+            }
             MenuEffect::TogglePptxReviewer => self.toggle_pptx_reviewer(cx),
             MenuEffect::None => {}
         }
@@ -1118,13 +1093,14 @@ impl AppView {
     }
 
     pub(super) fn gear_menu_items(&self) -> Vec<MenuItem> {
-        mt_gpui_shell::menu::settings_menu(&self.settings.to_settings(), updates::current_version())
+        gear_menu_items_for(&self.settings, &self.shells, updates::current_version())
     }
 
     pub(super) fn toggle_gear_menu(&mut self, cx: &mut Context<Self>) {
         self.clear_orch_overlay(cx); self.menu_open = !self.menu_open;
         if self.menu_open {
             self.context_menu = None;
+            self.workspace_review = None;
             let items = self.gear_menu_items();
             self.menu_nav = MenuNav::new(&items);
         }
@@ -1263,10 +1239,11 @@ impl AppView {
             self.active_chat_session = None;
         }
         self.groups = sidebar_groups(&self.workspace.state);
+        let backend = self.chat.read(cx).backend_arc();
         if let Ok(handle) = self.bridge.handle() {
             let sender = self.bridge.sender();
             drop(handle.spawn_blocking(move || {
-                close_chat_process_sync(&target.tab_id, target.pid, target.was_started);
+                close_chat_process_sync(&backend, &target.tab_id, target.pid, target.was_started);
                 let _ = sender.send(AppMessage::ChatTerminalReady {
                     session_id: target.tab_id,
                     project_id,
@@ -1277,7 +1254,7 @@ impl AppView {
                 });
             }));
         } else {
-            close_chat_process_sync(&target.tab_id, target.pid, target.was_started);
+            close_chat_process_sync(&backend, &target.tab_id, target.pid, target.was_started);
             self.open_terminal_from_chat_target(
                 &target.tab_id,
                 &project_id,
@@ -1478,15 +1455,6 @@ impl AppView {
             }
             DropAction::Ignore => {}
         }
-        cx.notify();
-    }
-
-    pub(super) fn open_data_dir(&mut self, cx: &mut Context<Self>) {
-        let dir = self.workspace.path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        self.status = match self.platform.open_path_default(&dir) {
-            Ok(()) => format!("Opened {dir}"),
-            Err(error) => format!("Open failed: {error}"),
-        };
         cx.notify();
     }
 

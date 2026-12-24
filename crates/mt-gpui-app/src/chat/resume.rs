@@ -13,6 +13,21 @@ const RESUME_KEY_CONTEXT: &str = "ChatResumePicker";
 const LIST_MAX_HEIGHT: f32 = 280.0;
 const ROW_PAD_X: f32 = 8.0;
 const ROW_INDENT: f32 = 12.0;
+const RESUME_TITLE_MAX_CHARS: usize = 120;
+const RESUME_TITLE_FALLBACK: &str = "Chat";
+
+fn normalize_resume_title(title: &str) -> String {
+    let flat = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return RESUME_TITLE_FALLBACK.to_string();
+    }
+    if flat.chars().count() <= RESUME_TITLE_MAX_CHARS {
+        return flat;
+    }
+    let mut clipped: String = flat.chars().take(RESUME_TITLE_MAX_CHARS - 1).collect();
+    clipped.push('…');
+    clipped
+}
 
 impl ChatSessionState {
     pub fn apply_resume_target(&mut self, conversation_id: &str, session_path: Option<&str>) {
@@ -23,6 +38,34 @@ impl ChatSessionState {
         self.usage = None; self.pending_tps = None;
         self.approval = None;
         self.pending_history_replay = true;
+    }
+
+    /// True when this state is the locked Bot Main coordinator thread.
+    pub fn is_fixed_main(&self) -> bool {
+        self.bot_id.is_some()
+            && self.title.trim().eq_ignore_ascii_case("main")
+            && self.title_auto != Some(true)
+    }
+
+    /// Adopt the title of the history session picked by `/resume`.
+    ///
+    /// An explicit switch replaces the old auto or hand-edited title, while
+    /// the fixed Bot Main thread stays `"Main"`. `title_auto` is reset so a
+    /// later agent-reported name (Pi `session_info_changed`, Claude
+    /// `session_title_changed`, Codex `thread/name/updated`) can refine it.
+    /// Returns true when the title or its auto flag changed.
+    pub fn apply_resume_title(&mut self, title: Option<&str>) -> bool {
+        if self.is_fixed_main() {
+            return false;
+        }
+        let next = title.map(normalize_resume_title).unwrap_or_else(|| self.header_title());
+        let next_auto = Some(true);
+        if self.title == next && self.title_auto == next_auto {
+            return false;
+        }
+        self.title = next;
+        self.title_auto = next_auto;
+        true
     }
 
     pub fn resume_pi_session(&mut self, session_id: &str, session_path: &str) -> Vec<Effect> {

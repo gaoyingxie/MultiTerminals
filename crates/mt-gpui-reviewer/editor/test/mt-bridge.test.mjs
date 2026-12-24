@@ -72,11 +72,11 @@ test('bridge correlates IPC requests and handles errors and timeouts', async () 
 
   const errPromise = bridge.orca.plugin.request('sendReview', {})
   assert.equal(posted.length, 2)
-  bridge.resolveRequest(posted[1].id, false, { message: '会话已关闭' })
-  await assert.rejects(errPromise, /会话已关闭/)
+  bridge.resolveRequest(posted[1].id, false, { message: 'Session closed' })
+  await assert.rejects(errPromise, /Session closed/)
 
   const timeoutPromise = bridge.orca.plugin.request('slowOp', {}, { timeoutMs: 15 })
-  await assert.rejects(timeoutPromise, /超时/)
+  await assert.rejects(timeoutPromise, /timed out/)
   assert.equal(bridge.pendingCount(), 0)
 })
 

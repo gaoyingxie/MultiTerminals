@@ -1,11 +1,12 @@
 //! Wire builders and control-request correlation for the three agents.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::codex::codex_permission_config;
 use crate::model::types::{ChatImage, ChatPermission};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlPurpose {
     McpStatus, McpReconnect(String), McpToggle { server: String, enabled: bool }, McpAuthenticate(String),
     SetModel(Option<String>), SetPermissionMode(String), SetEffort(String), GetSettings,
@@ -22,10 +23,10 @@ impl ControlPurpose {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingControl { pub id: String, pub purpose: ControlPurpose, pub deadline_ms: u64 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlTracker { pending: Vec<PendingControl>, counter: u64 }
 
 impl ControlTracker {
@@ -134,6 +135,7 @@ pub fn pi_command_line(id: &str, mut command: Value) -> String {
 pub fn pi_get_state_line(id: &str) -> String { pi_command_line(id, json!({"type": "get_state"})) }
 pub fn pi_get_commands_line(id: &str) -> String { pi_command_line(id, json!({"type": "get_commands"})) }
 pub fn pi_get_available_thinking_levels_line(id: &str) -> String { pi_command_line(id, json!({"type": "get_available_thinking_levels"})) }
+pub fn pi_get_available_models_line(id: &str) -> String { pi_command_line(id, json!({"type": "get_available_models"})) }
 pub fn pi_set_model_line(id: &str, provider: &str, model_id: &str) -> String { pi_command_line(id, json!({"type": "set_model", "provider": provider, "modelId": model_id})) }
 pub fn pi_set_thinking_level_line(id: &str, level: &str) -> String { pi_command_line(id, json!({"type": "set_thinking_level", "level": level})) }
 pub fn pi_fork_line(id: &str, entry_id: &str) -> String { pi_command_line(id, json!({"type": "fork", "entryId": entry_id})) }
@@ -384,6 +386,7 @@ mod tests {
             pi_get_state_line("a"),
             pi_get_commands_line("b"),
             pi_get_available_thinking_levels_line("c"),
+            pi_get_available_models_line("d"),
             pi_switch_session_line("e", "/tmp/x"),
             pi_new_session_line("f"),
             pi_get_session_stats_line("g"),

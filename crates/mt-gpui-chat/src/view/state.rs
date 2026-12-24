@@ -293,6 +293,7 @@ pub enum ApprovalAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPickerKind { Model, Thinking, Effort, Permission }
+pub enum CompletionKeyOutcome { Ignored, Moved(usize), Accept, Closed }
 
 /// Events emitted by the GPUI chat view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -846,6 +847,12 @@ impl ChatState {
 
     pub fn move_completion(&mut self, delta: isize) {
         if let Some(s) = self.completion.as_mut() { s.move_step(delta); }
+    }
+
+    pub fn handle_completion_key(&mut self, key: &str) -> CompletionKeyOutcome {
+        if self.completion().is_none() { return CompletionKeyOutcome::Ignored; }
+        if matches!(key, "down" | "up") { self.move_completion(if key == "down" { 1 } else { -1 }); return CompletionKeyOutcome::Moved(self.completion().map_or(0, |s| s.index)); }
+        match key { "enter" | "tab" => CompletionKeyOutcome::Accept, "escape" => { self.close_completion(); CompletionKeyOutcome::Closed } _ => CompletionKeyOutcome::Ignored }
     }
 
     pub fn accept_completion(&mut self) -> Option<String> {

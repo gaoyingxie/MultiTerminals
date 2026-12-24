@@ -116,6 +116,7 @@ pub(super) fn parse_json<T: DeserializeOwned>(req: &Request, label: &str) -> Res
 
 fn extract_caller(req: &Request) -> Result<Caller, HttpErr> {
     let session_id = trim_opt(req.header("x-mt-session-id"))
+        .or_else(|| trim_opt(req.header("x-mt-bot-session-id")))
         .ok_or_else(|| HttpErr::bad_request("missing X-MT-Session-Id header"))?;
     Ok(Caller {
         session_id,
@@ -318,4 +319,27 @@ pub fn discover_models(agent: Option<&str>) -> Value {
         map.insert("codex".into(), v);
     }
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(path: &str, headers: &[(&str, &str)]) -> Request {
+        let headers = headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        Request::from_parts("GET", path, "", headers, Vec::new())
+    }
+
+    #[test]
+    fn extract_caller_falls_back_to_bot_session_header() {
+        let caller = extract_caller(&request("/v1/bots/items", &[("X-MT-Bot-Session-Id", "bot-sess-1")])).unwrap();
+        assert_eq!(caller.session_id, "bot-sess-1");
+    }
+
+    #[test]
+    fn extract_caller_prefers_session_header_and_rejects_missing() {
+        let both = request("/v1/workers", &[("X-MT-Session-Id", "orch-sess"), ("X-MT-Bot-Session-Id", "bot-sess")]);
+        assert_eq!(extract_caller(&both).unwrap().session_id, "orch-sess");
+        assert_eq!(extract_caller(&request("/v1/workers", &[])).unwrap_err().status, 400);
+    }
 }

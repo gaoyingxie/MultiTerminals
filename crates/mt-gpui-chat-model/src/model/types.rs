@@ -117,18 +117,18 @@ pub struct ChatBackgroundTask {
     #[serde(rename = "startedAt")] pub started_at: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SubagentStatus { Running, Done, Failed }
 impl SubagentStatus {
     pub fn label(self) -> &'static str { match self { Self::Running => "Running", Self::Done => "Done", Self::Failed => "Failed" } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentStep {
     pub key: String, pub kind: String, pub title: String, pub detail: String, pub output: String, pub is_error: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentRun {
     pub label: String, pub prompt: String, pub status: SubagentStatus, pub tokens: Option<u64>,
     pub steps: Vec<SubagentStep>, pub reply: String, pub reply_is_error: bool, pub reply_truncated: bool,

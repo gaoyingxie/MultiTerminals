@@ -11,6 +11,7 @@ pub use mt_host::{
     which,
 };
 
+pub mod agent_host;
 pub mod agent_process;
 pub mod agent_session;
 pub mod agents;

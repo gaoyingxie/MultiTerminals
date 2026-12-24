@@ -70,7 +70,7 @@ pub(crate) fn read_untracked_bounded(full_path: &Path) -> Result<UntrackedPrevie
 /// Load a bounded [`ReviewSnapshot`] for a Worker worktree or Workspace directory.
 pub fn load_review_snapshot(target: &ReviewTarget) -> Result<ReviewSnapshot, String> {
     match target {
-        ReviewTarget::Worker { worker_id } => load_worker_review_snapshot(require_global()?, worker_id),
+        ReviewTarget::Worker { worker_id } => load_worker_review_snapshot(require_global()?.as_ref(), worker_id),
         ReviewTarget::Workspace { cwd, .. } => build_snapshot(target, &resolve_workspace_context(Path::new(cwd))?),
     }
 }
@@ -91,7 +91,7 @@ pub fn load_worker_review_snapshot(
 /// Load a single file's diff on demand (used when full snapshot diff was truncated).
 pub fn load_single_file_diff(target: &ReviewTarget, path: &str) -> Result<ReviewFile, String> {
     match target {
-        ReviewTarget::Worker { worker_id } => load_worker_single_file_diff(require_global()?, worker_id, path),
+        ReviewTarget::Worker { worker_id } => load_worker_single_file_diff(require_global()?.as_ref(), worker_id, path),
         ReviewTarget::Workspace { cwd, .. } => load_single_file_from_context(&resolve_workspace_context(Path::new(cwd))?, path),
     }
 }

@@ -306,6 +306,10 @@ pub fn merge_settings(base: &Settings, map: &Map<String, Value>, ipc: bool) -> S
                 _ => base.chat_width,
             }
         },
+        chat_agent_host: map
+            .get("chatAgentHost")
+            .and_then(Value::as_bool)
+            .unwrap_or(base.chat_agent_host),
         plugins: match map.get("plugins").and_then(Value::as_object) {
             Some(p_map) => PluginSettings {
                 bots: p_map
@@ -1222,5 +1226,27 @@ mod tests {
             }
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chat_agent_host_setting_defaults_on_and_roundtrips_through_merge() {
+        let base = Settings::default();
+        assert!(base.chat_agent_host);
+        let disabled: Map<String, Value> = serde_json::from_str(r#"{"chatAgentHost":false}"#).unwrap();
+        assert!(!merge_settings(&base, &disabled, false).chat_agent_host);
+        let bad: Map<String, Value> = serde_json::from_str(r#"{"chatAgentHost":"yes"}"#).unwrap();
+        assert!(merge_settings(&base, &bad, true).chat_agent_host);
+        let base_off = Settings {
+            chat_agent_host: false,
+            ..base.clone()
+        };
+        let legacy: Map<String, Value> = serde_json::from_str(r#"{"fontSize":15}"#).unwrap();
+        assert!(merge_settings(&base, &legacy, false).chat_agent_host);
+        assert!(!merge_settings(&base_off, &legacy, false).chat_agent_host);
+        let raw = serde_json::to_value(&base_off).unwrap();
+        assert_eq!(raw["chatAgentHost"], Value::Bool(false));
+        let back: Settings = serde_json::from_value(raw).unwrap();
+        assert!(!back.chat_agent_host);
+        assert!(Settings::default().chat_agent_host);
     }
 }

@@ -4,8 +4,8 @@ use serde_json::json;
 
 use mt_core::chat_process::{normalize_launch_spec, ChatProcessSpec, LaunchSpecInput, LaunchSurface, ValidatedLaunchSpec};
 use mt_gpui_chat::model::protocol::{
-    claude_get_settings_request, codex_request_line, pi_get_available_thinking_levels_line,
-    pi_get_commands_line, pi_get_state_line,
+    claude_get_settings_request, codex_request_line, pi_get_available_models_line,
+    pi_get_available_thinking_levels_line, pi_get_commands_line, pi_get_state_line,
 };
 use mt_gpui_chat::model::types::ChatPermission;
 
@@ -153,11 +153,12 @@ pub fn clear_persisted_pi_model(state: &mut ChatSessionState) {
 impl ChatSessionState {
     pub fn pi_handshake_requests(&mut self) -> Vec<Effect> {
         if self.agent != AgentKind::Pi || !self.is_live() { return Vec::new(); }
-        let (id1, id2, id3) = (self.next_pi_id(), self.next_pi_id(), self.next_pi_id());
+        let (id1, id2, id3, id4) = (self.next_pi_id(), self.next_pi_id(), self.next_pi_id(), self.next_pi_id());
         vec![
             Effect::SendLine(pi_get_state_line(&id1)),
             Effect::SendLine(pi_get_available_thinking_levels_line(&id2)),
             Effect::SendLine(pi_get_commands_line(&id3)),
+            Effect::SendLine(pi_get_available_models_line(&id4)),
         ]
     }
 
@@ -173,6 +174,12 @@ impl ChatSessionState {
 
     pub fn startup_handshake_requests(&mut self, info: &mt_core::chat_process::ChatProcessInfo) -> Vec<Effect> {
         if !self.is_live() { return Vec::new(); }
+        if info.reused && (self.busy || self.compacting) {
+            if matches!(self.agent, AgentKind::Claude | AgentKind::Pi) {
+                self.handshake_deferred = true;
+                return Vec::new();
+            }
+        }
         match self.agent {
             AgentKind::Claude => {
                 let cid = self.next_id("control");
@@ -247,6 +254,8 @@ mod tests {
         assert_eq!(restarted.bot_id.as_deref(), Some("bot-1"));
         assert_eq!(restarted.extra_args, vec!["--effort=high".to_string()]);
         assert!(mt_core::chat_process::validate(&restarted).is_ok());
+        let fresh_from_state = fresh_spec_from_state(&state, "bot-tab", &session_id);
+        assert_eq!(fresh_from_state.bot_id.as_deref(), Some("bot-1"));
     }
 
     #[test]

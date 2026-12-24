@@ -1,7 +1,5 @@
-//! GPUI Presentation Reviewer view: supports both right-hand docked embedding
-//! inside the main window (`ReviewerMode::Docked`, with automatic WebView2 HWND
-//! `hide`/`show` for overlays) and a standalone top-level window
-//! (`ReviewerMode::Standalone`).
+//! GPUI Presentation Reviewer view: docked right-hand panel inside the main window
+//! or a standalone top-level window with native toolbar above WebView2.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +7,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, Render, Window,
+    div, px, AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton, Render,
+    Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::Sizable;
@@ -93,8 +92,7 @@ impl ReviewerView {
         };
 
         if mode == ReviewerMode::Standalone {
-            // Flush pending debounced comment saves and drop WebView before parent
-            // window destruction so WebView2 never races HWND teardown.
+            // Flush saves and drop WebView before window teardown so WebView2 never races HWND destruction.
             let weak = cx.weak_entity();
             window.on_window_should_close(cx, move |_window, cx| {
                 if let Some(entity) = weak.upgrade() {
@@ -134,9 +132,7 @@ impl ReviewerView {
         self.state.path.clone()
     }
 
-    /// Temporarily hide or restore the native WebView2 child HWND without destroying
-    /// the page or comment state. Used in [`ReviewerMode::Docked`] whenever a main-window
-    /// modal, menu, or resize drag would otherwise be covered by WebView2's HWND airspace.
+    /// Temporarily hide or restore the WebView2 child HWND used in Docked mode when overlays cover it.
     pub fn set_webview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.webview_visible == visible {
             return;
@@ -346,8 +342,7 @@ impl ReviewerView {
         cx.notify();
     }
 
-    /// Background stat poller (~500 ms) with write-stability debounce (~280 ms)
-    /// and retries so in-place saves by `python-pptx` / PowerPoint settle cleanly.
+    /// Background stat poller (~500 ms) with write-stability debounce and retries for in-place saves.
     fn start_file_watcher(
         &self,
         gen: u64,
@@ -504,7 +499,7 @@ impl ReviewerView {
                     self.send_ipc_reply(
                         &id,
                         false,
-                        &json!({ "message": "Presentation Reviewer 宿主处理器未就绪" }),
+                        &json!({ "message": "Presentation Reviewer host handler is not ready" }),
                         cx,
                     );
                     return;
@@ -524,7 +519,7 @@ impl ReviewerView {
                             Err(_) => view.send_ipc_reply(
                                 &id,
                                 false,
-                                &json!({ "message": "宿主请求在完成前已取消" }),
+                                &json!({ "message": "Host request was cancelled before completion" }),
                                 cx,
                             ),
                         }
@@ -609,6 +604,12 @@ impl ReviewerView {
             .items_center()
             .gap_1()
             .flex_none()
+            // Keep Windows TitleBar drag hit-testing from swallowing toolbar clicks.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .child(
                 Button::new("pptx-reviewer-open")
                     .small()
@@ -784,8 +785,7 @@ impl Render for ReviewerView {
                     .child(webview.clone())
                     .into_any_element()
             } else {
-                // While an overlay/modal or resize drag hides the native child HWND,
-                // keep the layout slot painted cleanly in the Graphite canvas color.
+                // Keep the hidden WebView2 layout slot painted in the Graphite canvas color.
                 div()
                     .flex()
                     .flex_1()

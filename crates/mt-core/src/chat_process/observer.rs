@@ -80,6 +80,20 @@ pub(super) fn observe_events(events: &[NormalizedTurnEvent]) -> RecordObservatio
     best
 }
 
+/// Pi's interactive extension UI request (`select`/`confirm`/`input`/`editor` with an `id`) blocks the CLI waiting for a matching `extension_ui_response`, so it is an approval pause just like Claude's `control_request` and Codex's JSON-RPC server request.
+pub(super) fn pi_ui_request_method(record: &Value) -> Option<&str> {
+    if record.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
+        return None;
+    }
+    if record.get("id").is_none_or(Value::is_null) {
+        return None;
+    }
+    record
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| matches!(*method, "select" | "confirm" | "input" | "editor"))
+}
+
 /// Pure protocol observer shared by `read_records` and unit tests.
 ///
 /// Tracks only the coarse orchestration signals (turn start, assistant text snapshot for
@@ -87,6 +101,11 @@ pub(super) fn observe_events(events: &[NormalizedTurnEvent]) -> RecordObservatio
 /// full turn completion).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn observe_record(agent: Agent, record: &Value) -> RecordObservation {
+    if agent == Agent::Pi {
+        if let Some(method) = pi_ui_request_method(record) {
+            return RecordObservation::ApprovalRequested(Some(method.to_string()));
+        }
+    }
     observe_events(&decode_wire_record(agent, record))
 }
 

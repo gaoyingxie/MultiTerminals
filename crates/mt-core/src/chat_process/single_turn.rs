@@ -21,13 +21,17 @@ use crate::host_spi::{
 use crate::launch_spec::{LaunchSpecInput, LaunchSurface, ValidatedLaunchSpec};
 use crate::lock::LockOrRecover;
 
-use super::spawn::{agent_guidance, prepare_session_mcp_runtime, spawn_agent, TempFileGuard};
+use super::spawn::{
+    agent_guidance, prepare_session_mcp_runtime, spawn_agent_with_env, TempFileGuard,
+};
 use super::spec::{parse_agent, Agent};
 use super::threads::emit_wire_usage_for_single_turn;
 use super::wire::{
     codex_initialize, codex_thread_request_with_options, codex_turn_request, prompt_payload,
     CLAUDE_INITIALIZE, CODEX_INITIALIZED,
 };
+
+pub use self::run_single_turn_with_context as run_single_turn_resolved;
 
 /// Register the production [`SingleTurnRunner`] with `host_spi`.
 pub fn init_host_spi() {
@@ -326,15 +330,70 @@ impl SingleTurnRunner for ChatSingleTurnRunner {
         let validated = single_turn_spec(&req)?;
         let spec = validated.spec();
         let agent = parse_agent(spec)?;
-        let exec_policy = req.execution_policy;
         let run_session_id = spec.tab_id.clone();
-        let bot_home = req.home_path.clone();
-
         let ctx = crate::orchestration::LaunchContext::coordinator(&run_session_id);
-        let guidance = agent_guidance(agent, Some(&ctx), None, spec.bot_id.as_deref(), Some(spec.tab_id.as_str()));
+        let guidance = agent_guidance(
+            agent,
+            Some(&ctx),
+            None,
+            spec.bot_id.as_deref(),
+            Some(spec.tab_id.as_str()),
+        );
         let mcp_runtime = prepare_session_mcp_runtime(agent, spec.bot_id.as_deref());
         let _claude_mcp_guard = TempFileGuard(mcp_runtime.claude_mcp_config_path.clone());
-        let mut child = spawn_agent(spec, Some(&ctx), None, guidance.as_deref(), exec_policy, &mcp_runtime)?;
+        let extra_env = spec
+            .bot_id
+            .as_deref()
+            .map(|bot_id| crate::host_spi::env_for_session(bot_id, &spec.tab_id))
+            .unwrap_or_default();
+        let clear_env_keys = crate::host_spi::cleared_env_keys();
+        let context = crate::agent_host::SingleTurnRunContext::from_runtime(
+            extra_env,
+            clear_env_keys,
+            guidance,
+            mcp_runtime,
+        );
+        if crate::agent_host::launch_active() {
+            return crate::agent_host::run_single_turn_on_host(
+                &crate::paths::user_data_dir(),
+                req,
+                context,
+                sink,
+            );
+        }
+        run_single_turn_with_context(req, context, sink)
+    }
+}
+
+pub fn run_single_turn_with_context(
+    req: SingleTurnRequest,
+    context: crate::agent_host::SingleTurnRunContext,
+    sink: &dyn SingleTurnSink,
+) -> Result<SingleTurnResult, String> {
+    let validated = single_turn_spec(&req)?;
+    let spec = validated.spec();
+    let agent = parse_agent(spec)?;
+    let exec_policy = req.execution_policy;
+    let run_session_id = spec.tab_id.clone();
+    let bot_home = req.home_path.clone();
+    let ctx = crate::orchestration::LaunchContext::coordinator(&run_session_id);
+    let guidance = context.guidance.clone();
+    let mcp_runtime = context.mcp_config();
+    let extra_env: Vec<(String, String)> = context
+        .extra_env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut child = spawn_agent_with_env(
+        spec,
+        Some(&ctx),
+        None,
+        guidance.as_deref(),
+        exec_policy,
+        &mcp_runtime,
+        Some(&extra_env),
+        Some(&context.clear_env_keys),
+    )?;
         let job = crate::job::join(child.id()).ok();
         let cleanup = |child: &mut Child| {
             if let Some(j) = job.as_ref() {
@@ -573,4 +632,3 @@ impl SingleTurnRunner for ChatSingleTurnRunner {
             activity,
         })
     }
-}

@@ -571,10 +571,25 @@ pub(super) fn chat_record_from_session(session: &Session) -> Option<PersistedCha
     })
 }
 
+fn is_pristine_placeholder_session(session: &Session, placeholder_id: Option<&str>) -> bool {
+    placeholder_id == Some(session.id.as_str())
+        && chat_record_from_session(session)
+            .is_some_and(|record| is_pristine_chat_placeholder(&record))
+}
+
+pub(super) fn drop_pristine_placeholder_sessions(
+    sessions: &mut Vec<Session>,
+    placeholder_id: Option<&str>,
+) {
+    sessions.retain(|session| !is_pristine_placeholder_session(session, placeholder_id));
+}
+
 /// Merge the chat workspace's exported records into the shell's session list.
 ///
-/// `existing_sessions` is the full pre-sync list (non-chat rows are kept by the
-/// caller); deferred chat rows (not yet hydrated) are preserved. The single
+/// `existing_sessions` chat rows keep their original order: rows present in
+/// `records` are replaced in place, deferred rows (not yet hydrated) stay in
+/// place, and hydrated rows absent from `records` (closed chats) are removed.
+/// Only newly appearing records are appended in export order. The single
 /// untouched startup placeholder is skipped; every other exported chat —
 /// including an empty `Chat N` just created by `+` — becomes a session mapped
 /// to its project through `resolve_project_id_for_cwd` and deduplicated by id.
@@ -587,55 +602,38 @@ pub(super) fn merge_chat_sessions(
     hydrated_ids: &mut HashSet<String>,
     mut live_unread: impl FnMut(&str) -> bool,
 ) -> Vec<Session> {
-    let previous: HashMap<String, Session> = existing_sessions
-        .iter()
-        .filter(|s| is_chat_surface(s))
-        .map(|s| (s.id.clone(), s.clone()))
-        .collect();
-    let deferred: Vec<Session> = existing_sessions
-        .iter()
-        .filter(|s| is_chat_surface(s) && !hydrated_ids.contains(&s.id))
-        .cloned()
-        .collect();
-    let mut merged = Vec::new();
-    let mut emitted_ids = HashSet::new();
-    for session in deferred {
-        if emitted_ids.insert(session.id.clone()) {
-            merged.push(session);
-        }
-    }
+    let previous: HashMap<String, Session> = existing_sessions.iter().filter(|s| is_chat_surface(s)).map(|s| (s.id.clone(), s.clone())).collect();
+    let mut latest: HashMap<String, Session> = HashMap::new();
+    let mut record_order = Vec::new();
     for record in records {
         if placeholder_id.as_deref() == Some(record.id.as_str()) {
-            if is_pristine_chat_placeholder(&record) {
-                continue;
-            }
+            if is_pristine_chat_placeholder(&record) { continue; }
             *placeholder_id = None;
         }
-        if !emitted_ids.insert(record.id.clone()) {
-            continue;
-        }
+        if latest.contains_key(&record.id) { continue; }
         hydrated_ids.insert(record.id.clone());
         let prev = previous.get(&record.id);
-        let project_id = resolve_project_id_for_cwd(
-            projects,
-            prev.map(|s| s.project_id.as_str()),
-            &record.cwd,
-            fallback_project_id,
-        );
+        let project_id = resolve_project_id_for_cwd(projects, prev.map(|s| s.project_id.as_str()), &record.cwd, fallback_project_id);
         let mut session = session_from_chat_record(record, project_id);
         let has_live_unread = live_unread(&session.id);
         if let Some(prev) = prev {
             session.shell = prev.shell.clone();
             session.handoff_doc = prev.handoff_doc.clone();
-            session.unread = if has_live_unread {
-                Some(true)
-            } else {
-                prev.unread
-            };
+            session.unread = if has_live_unread { Some(true) } else { prev.unread };
         } else if has_live_unread {
             session.unread = Some(true);
         }
-        merged.push(session);
+        record_order.push(session.id.clone());
+        latest.insert(session.id.clone(), session);
+    }
+    let (mut merged, mut emitted_ids) = (Vec::new(), HashSet::new());
+    for session in existing_sessions.iter().filter(|s| is_chat_surface(s)) {
+        if is_pristine_placeholder_session(session, placeholder_id.as_deref()) || !emitted_ids.insert(session.id.clone()) { continue; }
+        if let Some(record) = latest.remove(&session.id) { merged.push(record); }
+        else if !hydrated_ids.contains(&session.id) { merged.push(session.clone()); }
+    }
+    for id in record_order {
+        if let Some(record) = latest.remove(&id) { merged.push(record); }
     }
     merged
 }
@@ -1090,5 +1088,113 @@ mod tests {
         registry.chat_surface_visible = false;
         assert!(registry.titlebar_entries().is_empty());
         assert_eq!(registry.plan_activate("gpui_1"), SessionActivatePlan::NotFound);
+    }
+
+    fn sync_order_for_test(
+        projects: &[ProjectRecord],
+        existing: &mut Vec<Session>,
+        records: Vec<PersistedChatSession>,
+        placeholder_id: &mut Option<String>,
+        hydrated_ids: &mut HashSet<String>,
+    ) -> Vec<String> {
+        let merged = merge_chat_sessions(projects, existing, records, "p1", placeholder_id, hydrated_ids, |_| false);
+        existing.retain(|s| !is_chat_surface(s));
+        existing.extend(merged);
+        existing.iter().map(|s| s.id.clone()).collect()
+    }
+
+    #[test]
+    fn merge_chat_sessions_keeps_order_across_hydration_new_chat_and_close() {
+        let projects = vec![project("p1", "C:/work")];
+        let mut existing = vec![
+            session("c1", "p1", Some("chat"), Some("claude")),
+            session("c2", "p1", Some("chat"), Some("claude")),
+            session("c3", "p1", Some("chat"), Some("claude")),
+        ];
+        let mut placeholder_id: Option<String> = None;
+        let mut hydrated = HashSet::new();
+        let mut records = Vec::new();
+        assert_eq!(
+            sync_order_for_test(&projects, &mut existing, records.clone(), &mut placeholder_id, &mut hydrated),
+            vec!["c1", "c2", "c3"]
+        );
+        for id in ["c1", "c3", "c2"] {
+            let mut record = chat_record_from_session(&session(id, "p1", Some("chat"), Some("claude"))).unwrap();
+            record.title = format!("Updated {id}");
+            records.push(record);
+            hydrated.insert(id.to_string());
+            assert_eq!(
+                sync_order_for_test(&projects, &mut existing, records.clone(), &mut placeholder_id, &mut hydrated),
+                vec!["c1", "c2", "c3"],
+                "hydrating {id} must not move its row"
+            );
+        }
+        assert_eq!(
+            existing.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(),
+            vec!["Updated c1", "Updated c2", "Updated c3"],
+            "hydrated rows are replaced in place with the latest record"
+        );
+
+        let mut c4 = chat_record_from_session(&session("c4", "p1", Some("chat"), Some("claude"))).unwrap();
+        c4.title = "Updated c4".into();
+        records.push(c4);
+        hydrated.insert("c4".into());
+        assert_eq!(
+            sync_order_for_test(&projects, &mut existing, records.clone(), &mut placeholder_id, &mut hydrated),
+            vec!["c1", "c2", "c3", "c4"],
+            "a newly created chat appends at the end"
+        );
+
+        records.retain(|record| record.id != "c2");
+        assert_eq!(
+            sync_order_for_test(&projects, &mut existing, records.clone(), &mut placeholder_id, &mut hydrated),
+            vec!["c1", "c3", "c4"],
+            "closing hydrated c2 removes it without moving other rows"
+        );
+        assert_eq!(placeholder_id, None);
+    }
+
+    #[test]
+    fn restored_live_workspace_does_not_leak_startup_placeholder() {
+        let projects = vec![project("engine", "F:\\G66\\G66Engine\\NeoX\\engine")];
+        let cwd = "F:\\G66\\G66Engine\\NeoX\\engine";
+        let mut placeholder = session("gpui_1", "engine", Some("chat"), Some("pi"));
+        placeholder.title = "Chat 1".into();
+        placeholder.cwd = cwd.into();
+        let mut hist = session("s_hist", "engine", Some("chat"), Some("claude"));
+        hist.title = "明日之后 shader 编译日志".into();
+        hist.conversation_id = Some("conv-1".into());
+        let mut placeholder_id = Some("gpui_1".to_string());
+        let mut hydrated = HashSet::new();
+        let merged = merge_chat_sessions(
+            &projects,
+            &[placeholder.clone()],
+            vec![
+                chat_record_from_session(&placeholder).unwrap(),
+                chat_record_from_session(&hist).unwrap(),
+            ],
+            "engine",
+            &mut placeholder_id,
+            &mut hydrated,
+            |_| false,
+        );
+        assert_eq!(
+            merged.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["s_hist"]
+        );
+        assert_eq!(placeholder_id.as_deref(), Some("gpui_1"));
+
+        let mut empty_chat = session("gpui_2", "engine", Some("chat"), Some("pi"));
+        empty_chat.title = "Chat 2".into();
+        let mut sessions = vec![placeholder, empty_chat, hist];
+        drop_pristine_placeholder_sessions(&mut sessions, Some("gpui_1"));
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpui_2", "s_hist"]);
+
+        let mut touched = session("gpui_1", "engine", Some("chat"), Some("pi"));
+        touched.conversation_id = Some("real-conversation".into());
+        let mut sessions = vec![touched];
+        drop_pristine_placeholder_sessions(&mut sessions, Some("gpui_1"));
+        assert_eq!(sessions.len(), 1, "a touched session is never dropped");
     }
 }

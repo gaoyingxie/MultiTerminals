@@ -10,13 +10,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::execution_policy::SessionExecutionPolicy;
 use crate::lock::LockOrRecover;
 
 /// Agent runtime kind understood across the host/plugin boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChatAgentKind {
     Pi,
     Claude,
@@ -142,7 +144,8 @@ pub trait OrchItemHook: Send + Sync + 'static {
 
 /// Progress phases emitted during a headless single-turn execution.
 #[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SingleTurnPhase {
     Starting,
     Streaming,
@@ -152,7 +155,8 @@ pub enum SingleTurnPhase {
 }
 
 /// Normalized streaming/transcript event emitted by a [`SingleTurnRunner`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum SingleTurnEvent {
     Progress {
         phase: SingleTurnPhase,
@@ -187,7 +191,8 @@ pub trait SingleTurnSink: Send + Sync {
 }
 
 /// Request payload for executing a single headless agent turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SingleTurnRequest {
     pub agent: ChatAgentKind,
     pub owner_id: String,
@@ -204,7 +209,8 @@ pub struct SingleTurnRequest {
 }
 
 /// Output returned by [`SingleTurnRunner::run_single_turn`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SingleTurnResult {
     pub reply_text: String,
     pub session_id: Option<String>,
@@ -381,6 +387,20 @@ fn worker_host_slot() -> &'static Mutex<Option<Arc<dyn WorkerHost>>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
+/// Live background work currently hosted by the agent host process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostLiveWork {
+    pub worker_ids: Vec<String>,
+    pub automation_run_ids: Vec<String>,
+}
+
+type LiveWorkFn = Arc<dyn Fn() -> HostLiveWork + Send + Sync + 'static>;
+
+fn live_work_slot() -> &'static Mutex<Option<LiveWorkFn>> {
+    static SLOT: OnceLock<Mutex<Option<LiveWorkFn>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
 fn step_session_host_slot() -> &'static Mutex<Option<Arc<dyn StepSessionHost>>> {
     static SLOT: OnceLock<Mutex<Option<Arc<dyn StepSessionHost>>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
@@ -435,6 +455,21 @@ where
 
 pub fn register_worker_host(host: Arc<dyn WorkerHost>) {
     *worker_host_slot().lock_or_recover() = Some(host);
+}
+
+pub fn register_live_work_provider<F>(f: F)
+where
+    F: Fn() -> HostLiveWork + Send + Sync + 'static,
+{
+    *live_work_slot().lock_or_recover() = Some(Arc::new(f));
+}
+
+pub fn live_work() -> HostLiveWork {
+    live_work_slot()
+        .lock_or_recover()
+        .as_ref()
+        .map(|provider| provider())
+        .unwrap_or_default()
 }
 
 pub fn register_step_session_host(host: Arc<dyn StepSessionHost>) {

@@ -350,29 +350,23 @@ impl ChatView {
     ) -> AnyElement {
         let prefix = completion.prefix.as_char();
         let mut list = v_stack(4.)
+            .id("chat-completion-popup")
+            .absolute().left(px(8.0 * zoom)).right(px(8.0 * zoom)).bottom(relative(1.0))
             .p(px(8.)).rounded(px(theme.metrics.radius))
-            .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla());
+            .border_1().border_color(theme.rule.to_hsla()).bg(theme.canvas.to_hsla())
+            .max_h(px(280.0)).overflow_y_scroll().occlude().track_scroll(&self.completion_scroll);
         for (index, item) in completion.items.iter().enumerate() {
             let detail = if item.detail.is_empty() { &item.hint } else { &item.detail };
             let mut row = h_stack(4.)
                 .id(ElementId::Name(format!("chat-completion-{index}").into()))
                 .cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(theme.metrics.radius))
                 .when(index == completion.index, |r| r.bg(theme.row_active.to_hsla()))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.accept_completion_item(index, window, cx);
-                }))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.accept_completion_item(index, window, cx)))
                 .child(label(theme.type_scale.small, theme.fg.to_hsla(), format!("{prefix}{}", item.value)));
-            if !detail.is_empty() {
-                row = row.child(label(theme.type_scale.small, theme.fg_faint.to_hsla(), detail.clone()));
-            }
+            if !detail.is_empty() { row = row.child(label(theme.type_scale.small, theme.fg_faint.to_hsla(), detail.clone())); }
             list = list.child(row);
         }
-        div()
-            .id("chat-completion-popup")
-            .absolute().left(px(8.0 * zoom)).right(px(8.0 * zoom)).bottom(relative(1.0))
-            .max_h(px(280.0)).overflow_y_scroll().occlude()
-            .child(list)
-            .into_any_element()
+        list.into_any_element()
     }
 }
 

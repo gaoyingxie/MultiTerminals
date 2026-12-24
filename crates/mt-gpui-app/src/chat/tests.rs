@@ -622,6 +622,49 @@ fn pi_resume_switches_live_session_without_rewind_notice() {
 }
 
 #[test]
+fn pi_handshake_requests_and_applies_available_models_without_clearing_on_empty() {
+    let mut state = resume_state(AgentKind::Pi);
+    let handshake = resume_lines(&state.pi_handshake_requests());
+    assert!(handshake.iter().any(|line| line.contains("\"get_available_models\"")));
+
+    let effects = state.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_available_models",
+        "success": true,
+        "data": {
+            "models": [{
+                "provider": "codemaker",
+                "id": "deepseek-flash",
+                "name": "DeepSeek Flash",
+                "contextWindow": 1000000
+            }]
+        }
+    }));
+    assert!(effects.is_empty());
+    assert_eq!(state.models.len(), 1);
+    assert_eq!(state.models[0].provider, "codemaker");
+    assert_eq!(state.models[0].id, "deepseek-flash");
+    assert_eq!(state.models[0].context_window, Some(1000000));
+
+    let _ = state.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_available_models",
+        "success": true,
+        "data": { "models": [] }
+    }));
+    assert_eq!(state.models.len(), 1);
+
+    let _ = state.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_available_models",
+        "success": false,
+        "error": "Unknown command"
+    }));
+    assert_eq!(state.models.len(), 1);
+    assert!(!state.messages.iter().any(|m| m.text.contains("Request failed")));
+}
+
+#[test]
 fn codex_live_resume_replays_turns_from_thread_resume() {
     let mut state = resume_state(AgentKind::Codex);
     state.conversation_id = Some("old-thread".into());
@@ -677,6 +720,175 @@ fn codex_live_resume_replays_turns_from_thread_resume() {
         .messages
         .iter()
         .any(|m| m.role == Role::Assistant && m.text.contains("earlier answer")));
+}
+
+#[test]
+fn resume_selected_history_updates_tab_and_persisted_title_for_all_agents() {
+    let old_title = "unslop skill 全局安装与手动触发";
+    let cases = [
+        (AgentKind::Claude, "话说这里的works with是什么意思"),
+        (AgentKind::Pi, "话说这里的works with是什么意思"),
+        (AgentKind::Codex, "恢复历史会话标题"),
+    ];
+    for (agent, target_title) in cases {
+        let mut state = resume_state(agent);
+        state.title = old_title.to_string();
+        state.title_auto = Some(true);
+        state.conversation_id = Some("old-conversation".into());
+        state
+            .messages
+            .push(ChatMessage::new(Role::User, "old prompt"));
+        assert!(state.apply_resume_title(Some(target_title)));
+        match agent {
+            AgentKind::Claude => {
+                state.apply_resume_target("22222222-2222-4222-8222-222222222222", None);
+                assert_eq!(
+                    state.apply_loaded_history(vec![ChatMessage::new(
+                        Role::User,
+                        "earlier question"
+                    )]),
+                    1
+                );
+            }
+            AgentKind::Pi => {
+                let effects = state.resume_pi_session("new-pi-session", "/tmp/new-pi.jsonl");
+                let line = resume_lines(&effects).remove(0);
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let _ = state.apply_pi_response(&json!({
+                    "type": "response",
+                    "id": request["id"],
+                    "command": "switch_session",
+                    "success": true,
+                    "data": {}
+                }));
+            }
+            AgentKind::Codex => {
+                let target = "11111111-1111-4111-8111-111111111111";
+                let effects = state.resume_codex_thread(target);
+                let line = resume_lines(&effects).remove(0);
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let _ = state.apply_codex_response(&json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "thread": {
+                            "id": target,
+                            "turns": [{
+                                "id": "turn-1",
+                                "status": "completed",
+                                "items": [{
+                                    "id": "u1",
+                                    "type": "userMessage",
+                                    "content": [{"type": "text", "text": "earlier question"}]
+                                }]
+                            }]
+                        }
+                    }
+                }));
+            }
+        }
+        assert_eq!(state.header_title(), target_title);
+        assert_eq!(state.title, target_title);
+        assert_eq!(state.title_auto, Some(true));
+        let persisted = state.to_persisted();
+        assert_eq!(persisted.title, target_title);
+        assert_eq!(persisted.title_auto, Some(true));
+    }
+
+    // A hand-renamed session also adopts the picked history title and resets
+    // title_auto so subsequent agent-reported names can refine it.
+    let mut manual = resume_state(AgentKind::Claude);
+    manual.title = "旧的自定义标题".into();
+    manual.title_auto = Some(false);
+    assert!(manual.apply_resume_title(Some("新历史会话标题")));
+    assert_eq!(manual.title, "新历史会话标题");
+    assert_eq!(manual.title_auto, Some(true));
+    manual.apply_claude_system(&json!({
+        "subtype": "session_title_changed",
+        "title": "Claude 更准确标题"
+    }));
+    assert_eq!(manual.title, "Claude 更准确标题");
+}
+
+#[test]
+fn resumed_title_can_be_refined_by_agent_session_info() {
+    let mut pi = resume_state(AgentKind::Pi);
+    pi.title = "旧标题".into();
+    pi.title_auto = Some(false);
+    pi.apply_resume_title(Some("历史标题"));
+    pi.apply_record(&json!({"type": "session_info_changed", "name": "Pi 更准确标题"}));
+    assert_eq!(pi.title, "Pi 更准确标题");
+    assert_eq!(pi.title_auto, Some(true));
+
+    let mut claude = resume_state(AgentKind::Claude);
+    claude.title = "旧标题".into();
+    claude.title_auto = Some(false);
+    claude.apply_resume_title(Some("历史标题"));
+    claude.apply_claude_system(&json!({
+        "subtype": "session_title_changed",
+        "title": "Claude 更准确标题"
+    }));
+    assert_eq!(claude.title, "Claude 更准确标题");
+
+    let mut codex = resume_state(AgentKind::Codex);
+    codex.title = "旧标题".into();
+    codex.title_auto = Some(false);
+    codex.apply_resume_title(Some("历史标题"));
+    codex.apply_record(&json!({
+        "method": "thread/name/updated",
+        "params": {"threadName": "Codex 更准确标题"}
+    }));
+    assert_eq!(codex.title, "Codex 更准确标题");
+}
+
+#[test]
+fn resume_title_clips_long_chinese_at_unicode_boundaries() {
+    let mut state = resume_state(AgentKind::Claude);
+    state.title = "旧标题".into();
+    state.title_auto = Some(true);
+    let long = format!("{} tail", "中文历史会话标题".repeat(30));
+    assert!(long.chars().count() > 120);
+    assert!(state.apply_resume_title(Some(&long)));
+    assert_eq!(state.title.chars().count(), 120);
+    assert!(state.title.ends_with('…'));
+    assert_eq!(
+        state.title.chars().take(119).collect::<String>(),
+        long.chars().take(119).collect::<String>()
+    );
+    assert_eq!(state.to_persisted().title, state.title);
+    assert!(!state.header_title().is_empty());
+
+    state.apply_resume_title(Some("   \n\t "));
+    assert_eq!(state.title, "Chat");
+    assert_eq!(state.header_title(), "Chat");
+    assert!(!state.to_persisted().title.is_empty());
+}
+
+#[test]
+fn resume_title_keeps_fixed_bot_main_thread_locked() {
+    let mut main = resume_state(AgentKind::Pi);
+    main.bot_id = Some("bot_alpha".into());
+    main.title = "Main".into();
+    main.title_auto = Some(false);
+    assert!(main.is_fixed_main());
+    assert!(!main.apply_resume_title(Some("另一条历史会话")));
+    assert_eq!(main.title, "Main");
+    assert_eq!(main.title_auto, Some(false));
+    assert_eq!(main.to_persisted().title, "Main");
+    main.apply_record(&json!({"type": "session_info_changed", "name": "自动改名尝试"}));
+    assert_eq!(main.title, "Main");
+    assert_eq!(main.title_auto, Some(false));
+
+    // A non-Main bot chat still adopts the picked history title.
+    let mut bot_chat = resume_state(AgentKind::Claude);
+    bot_chat.bot_id = Some("bot_alpha".into());
+    bot_chat.title = "旧会话".into();
+    bot_chat.title_auto = Some(false);
+    assert!(!bot_chat.is_fixed_main());
+    assert!(bot_chat.apply_resume_title(Some("新历史会话")));
+    assert_eq!(bot_chat.title, "新历史会话");
+    assert_eq!(bot_chat.title_auto, Some(true));
+    assert_eq!(bot_chat.to_persisted().title, "新历史会话");
 }
 
 
@@ -1084,6 +1296,7 @@ fn launch_paths_matrix_validates_for_all_agents_and_effort_levels() {
                 false,
                 false,
             );
+            assert_eq!(bot_spec.bot_id.as_deref(), Some("bot-1"));
             assert_effort_launch(&bot_spec, agent, level);
             if agent == AgentKind::Codex {
                 assert_eq!(bot_state.effort.as_deref(), Some(level));
@@ -1243,6 +1456,7 @@ fn workflow_and_bot_permission_tiers_map_to_cli_modes() {
                 false,
                 false,
             );
+            assert_eq!(bot_spec.bot_id.as_deref(), Some("bot-1"));
             assert_eq!(bot_state.permission, expected, "bot {agent:?} {tier}");
             assert_eq!(bot_spec.permission.as_deref(), Some(expected_str));
             assert!(

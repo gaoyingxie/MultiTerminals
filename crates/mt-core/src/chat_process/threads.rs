@@ -65,7 +65,7 @@ pub(super) fn parse_record(line: &str) -> Result<Value, (String, String)> {
 
 use mt_host::agent_wire::{decode_wire_record, NormalizedTurnEvent, WireUsage};
 
-use super::observer::{apply_observation_to_status, observe_events, RecordObservation, TurnEndOutcome};
+use super::observer::{apply_observation_to_status, observe_events, pi_ui_request_method, RecordObservation, TurnEndOutcome};
 
 /// What an outstanding Codex request answers, for the requests whose answer moves [`Status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +325,17 @@ pub(super) fn handle_record_observation(shared: &Shared, record: &Value) -> bool
             is_error: true,
             result_text: Some(message),
         },
-        Some(CodexRecord::Ours) | None => observe_events(&events),
+        Some(CodexRecord::Ours) | None => {
+            if shared.agent == Agent::Pi {
+                if let Some(method) = pi_ui_request_method(record) {
+                    RecordObservation::ApprovalRequested(Some(method.to_string()))
+                } else {
+                    observe_events(&events)
+                }
+            } else {
+                observe_events(&events)
+            }
+        }
     };
     let turn_ended = match &observation {
         RecordObservation::ApprovalRequested(tool) => {

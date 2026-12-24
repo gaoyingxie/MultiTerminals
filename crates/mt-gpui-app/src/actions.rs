@@ -7,10 +7,12 @@
 
 use gpui::Keystroke;
 use mt_core::types::{DefaultSurface, NotificationSound};
+use mt_gpui_shell::menu::MenuItem;
 use mt_gpui_shell::shortcuts::{resolve, Key, KeyEvent, Modifiers, ShellAction};
 
 use crate::app::MainTab;
-use crate::settings::AppTheme;
+use crate::context_menu::ShellEntry;
+use crate::settings::{AppTheme, SettingsState};
 
 /// Translate a logical key name (as GPUI prints it) into the shell key enum.
 pub fn key_from_name(raw: &str) -> Option<Key> {
@@ -133,12 +135,52 @@ pub fn cycle_tab(current: MainTab, backward: bool) -> MainTab {
 }
 
 
+/// Stable prefix for a shell choice row (`settings.terminal.shell:<path>`).
+pub const TERMINAL_SHELL_PREFIX: &str = "settings.terminal.shell:";
+
+/// The `Terminal >` submenu migrated from the removed right-hand settings drawer.
+pub fn terminal_menu(settings: &SettingsState, shells: &[ShellEntry]) -> MenuItem {
+    let mut shell_rows = vec![MenuItem::checkable(
+        "settings.terminal.shell-default",
+        "System default",
+        settings.shell.is_none(),
+        None,
+    )];
+    shell_rows.extend(shells.iter().map(|shell| {
+        MenuItem::checkable(
+            &format!("{TERMINAL_SHELL_PREFIX}{}", shell.path),
+            &shell.label,
+            settings.shell.as_deref() == Some(shell.path.as_str()),
+            None,
+        )
+    }));
+    MenuItem::submenu(
+        "settings.terminal",
+        "Terminal",
+        vec![
+            MenuItem::submenu("settings.terminal.default-shell", "Default shell", shell_rows),
+            MenuItem::readout(
+                crate::menu_ui::SCROLLBACK_MENU_ID,
+                "Scrollback",
+                format!("{} lines", settings.scrollback),
+            ),
+            MenuItem::checkable(
+                "settings.chat-agent-host",
+                "Background chat keepalive",
+                settings.chat_agent_host,
+                None,
+            ),
+        ],
+    )
+}
+
 /// What clicking a menu row (or choosing its stable id) does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuEffect {
     Dispatch(ShellAction),
     SetTheme(AppTheme),
     SetDefaultSurface(DefaultSurface),
+    SetShell(Option<String>),
     SetFontSize(f64),
     SetChatWidth(Option<f64>),
     SetVolume(f64),
@@ -152,6 +194,7 @@ pub enum MenuEffect {
     ToggleBots,
     ToggleGroups,
     ToggleWorkflows,
+    ToggleChatAgentHost,
     TogglePptxReviewer,
     /// A read-only/info row or a submenu header.
     None,
@@ -161,6 +204,12 @@ pub enum MenuEffect {
 pub fn menu_effect_for(id: &str, action: Option<ShellAction>) -> MenuEffect {
     if let Some(action) = action {
         return MenuEffect::Dispatch(action);
+    }
+    if id == "settings.terminal.shell-default" {
+        return MenuEffect::SetShell(None);
+    }
+    if let Some(path) = id.strip_prefix(TERMINAL_SHELL_PREFIX) {
+        return MenuEffect::SetShell(Some(path.to_string()));
     }
     match id {
         "settings.theme-dark" => MenuEffect::SetTheme(AppTheme::Dark),
@@ -181,6 +230,7 @@ pub fn menu_effect_for(id: &str, action: Option<ShellAction>) -> MenuEffect {
         "plugins.bots" => MenuEffect::ToggleBots,
         "plugins.groups" => MenuEffect::ToggleGroups,
         "plugins.workflows" => MenuEffect::ToggleWorkflows,
+        "settings.chat-agent-host" => MenuEffect::ToggleChatAgentHost,
         "plugins.pptx-reviewer" => MenuEffect::TogglePptxReviewer,
         _ => MenuEffect::None,
     }
@@ -424,6 +474,65 @@ mod tests {
         assert_eq!(
             menu_effect_for("settings.surface-chat", None),
             MenuEffect::SetDefaultSurface(DefaultSurface::Chat)
+        );
+    }
+
+    #[test]
+    fn terminal_menu_exposes_shell_choices_and_scrollback() {
+        let mut settings = SettingsState::default();
+        settings.shell = Some("C:\\shells\\pwsh.exe".into());
+        settings.scrollback = 25_000;
+        let shells = vec![
+            ShellEntry {
+                path: "C:\\shells\\pwsh.exe".into(),
+                label: "PowerShell 7".into(),
+            },
+            ShellEntry {
+                path: "C:\\shells\\bash.exe".into(),
+                label: "Git Bash".into(),
+            },
+        ];
+        let item = terminal_menu(&settings, &shells);
+        assert_eq!(item.id, "settings.terminal");
+        assert_eq!(item.label, "Terminal");
+        assert_eq!(item.submenu.len(), 3);
+
+        let default_shell = &item.submenu[0];
+        assert_eq!(default_shell.label, "Default shell");
+        assert_eq!(default_shell.submenu.len(), 3);
+        assert_eq!(default_shell.submenu[0].label, "System default");
+        assert_eq!(default_shell.submenu[0].checked, Some(false));
+        assert_eq!(default_shell.submenu[1].label, "PowerShell 7");
+        assert_eq!(default_shell.submenu[1].checked, Some(true));
+        assert_eq!(default_shell.submenu[2].label, "Git Bash");
+        assert_eq!(default_shell.submenu[2].checked, Some(false));
+
+        let scrollback = &item.submenu[1];
+        assert_eq!(scrollback.id, crate::menu_ui::SCROLLBACK_MENU_ID);
+        let keepalive = &item.submenu[2];
+        assert_eq!(keepalive.id, "settings.chat-agent-host");
+        assert_eq!(keepalive.label, "Background chat keepalive");
+        assert_eq!(keepalive.checked, Some(true));
+        assert_eq!(scrollback.value.as_deref(), Some("25000 lines"));
+    }
+
+    #[test]
+    fn menu_effect_maps_terminal_shell_choices() {
+        assert_eq!(
+            menu_effect_for("settings.terminal.shell-default", None),
+            MenuEffect::SetShell(None)
+        );
+        assert_eq!(
+            menu_effect_for("settings.terminal.shell:C:\\Windows\\System32\\wsl.exe", None),
+            MenuEffect::SetShell(Some("C:\\Windows\\System32\\wsl.exe".into()))
+        );
+    }
+
+    #[test]
+    fn menu_effect_maps_chat_agent_host_toggle() {
+        assert_eq!(
+            menu_effect_for("settings.chat-agent-host", None),
+            MenuEffect::ToggleChatAgentHost
         );
     }
 

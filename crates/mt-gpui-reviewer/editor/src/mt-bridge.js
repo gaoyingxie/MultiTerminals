@@ -108,19 +108,19 @@ export function createMtBridge(host) {
   function request(name, input = {}, { timeoutMs = 30000 } = {}) {
     return new Promise((resolve, reject) => {
       if (!token) {
-        reject(new Error('MultiTerminals 评审会话令牌无效'))
+        reject(new Error('MultiTerminals reviewer session token is invalid'))
         return
       }
       const post = host?.ipc?.postMessage
       if (typeof post !== 'function') {
-        reject(new Error('MultiTerminals IPC 通道不可用'))
+        reject(new Error('MultiTerminals IPC bridge is unavailable'))
         return
       }
       const id = `req-${++nextRequestId}`
       const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30000
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return
-        reject(new Error(`宿主请求超时：${name}`))
+        reject(new Error(`Host request timed out: ${name}`))
       }, effectiveTimeout)
       pending.set(id, { resolve, reject, timer })
       try {
@@ -133,7 +133,7 @@ export function createMtBridge(host) {
       } catch (error) {
         clearTimeout(timer)
         pending.delete(id)
-        reject(new Error(error?.message || '无法发送 IPC 请求'))
+        reject(new Error(error?.message || 'Failed to send IPC request'))
       }
     })
   }
@@ -153,7 +153,7 @@ export function createMtBridge(host) {
             ? payload.message
             : typeof payload?.error === 'string'
               ? payload.error
-              : '宿主请求失败'
+              : 'Host request failed'
       entry.reject(new Error(msg))
     }
     return true

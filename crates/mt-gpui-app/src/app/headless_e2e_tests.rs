@@ -103,7 +103,7 @@ struct HeadlessIntegrationDriver {
     active_session: Option<String>,
     active_chat_session: Option<String>,
     sidebar_visible: bool,
-    settings_open: bool,
+    menu_open: bool,
     find_bar_open: bool,
     zoom_delta: f64,
     chat_slots: Vec<HeadlessChatSlot>,
@@ -190,7 +190,7 @@ impl HeadlessIntegrationDriver {
             active_session,
             active_chat_session: None,
             sidebar_visible: true,
-            settings_open: false,
+            menu_open: false,
             find_bar_open: false,
             zoom_delta: 0.0,
             chat_slots: vec![HeadlessChatSlot::new(placeholder)],
@@ -297,11 +297,16 @@ impl HeadlessIntegrationDriver {
             &mut self.hydrated_chat_ids,
             |_| false,
         );
-        self.workspace
-            .state
-            .sessions
-            .retain(|s| s.surface.as_deref() != Some("chat"));
-        self.workspace.state.sessions.extend(merged);
+        let existing = std::mem::take(&mut self.workspace.state.sessions);
+        let mut latest: Vec<Option<Session>> = merged.into_iter().map(Some).collect();
+        let mut slot: std::collections::HashMap<String, usize> = latest.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (s.id.clone(), i))).collect();
+        let mut sessions = Vec::with_capacity(existing.len() + latest.len());
+        for session in existing {
+            if session.surface.as_deref() != Some("chat") { sessions.push(session); }
+            else if let Some(i) = slot.remove(&session.id) { sessions.extend(latest[i].take()); }
+        }
+        sessions.extend(latest.into_iter().flatten());
+        self.workspace.state.sessions = sessions;
     }
 
     /// Click `+` in the Chat tab strip: mint an empty standalone `Chat N`,
@@ -576,7 +581,7 @@ impl HeadlessIntegrationDriver {
     /// and `actions::intercept_decision`, then execute the resulting `ShellAction`.
     fn press_keystroke(&mut self, keystroke: &Keystroke) -> KeyIntercept {
         let action = actions::action_for_keystroke(keystroke);
-        let overlays_open = self.settings_open;
+        let overlays_open = self.menu_open;
         let terminal_active = self.active_tab == MainTab::Terminal && !overlays_open;
         let decision = actions::intercept_decision(action, overlays_open, terminal_active);
         if let KeyIntercept::Dispatch(shell_action) = decision {
@@ -620,10 +625,10 @@ impl HeadlessIntegrationDriver {
                 self.sidebar_visible = !self.sidebar_visible;
             }
             ShellAction::OpenSettings => {
-                self.settings_open = true;
+                self.menu_open = !self.menu_open;
             }
             ShellAction::DismissOverlay => {
-                self.settings_open = false;
+                self.menu_open = false;
             }
             ShellAction::ZoomIn => self.zoom_delta += 1.0,
             ShellAction::ZoomOut => self.zoom_delta -= 1.0,
@@ -1835,7 +1840,7 @@ fn e2e_09_keyboard_shortcut_dispatch_matches_actual_bindings() {
     );
     assert_eq!(driver.zoom_delta, 0.0);
 
-    // 7. Ctrl+B toggles sidebar; Ctrl+, opens settings; Escape dismisses overlay
+    // 7. Ctrl+B toggles sidebar; Ctrl+, toggles the gear settings menu; Escape dismisses overlay
     //    only while an overlay is open (otherwise Propagates).
     assert!(driver.sidebar_visible);
     assert_eq!(
@@ -1852,12 +1857,13 @@ fn e2e_09_keyboard_shortcut_dispatch_matches_actual_bindings() {
         driver.press_keystroke(&keystroke(",", true, false, false)),
         KeyIntercept::Dispatch(ShellAction::OpenSettings)
     );
-    assert!(driver.settings_open);
+    assert!(driver.menu_open);
     assert_eq!(
         driver.press_keystroke(&keystroke("escape", false, false, false)),
         KeyIntercept::Dispatch(ShellAction::DismissOverlay)
     );
-    assert!(!driver.settings_open);
+    assert!(!driver.menu_open);
+
 
     // 8. Ctrl+2 selects second project.
     assert_eq!(

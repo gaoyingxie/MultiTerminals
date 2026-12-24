@@ -1289,3 +1289,57 @@ fn active_codex_turn_refusal_does_not_end_the_running_turn() {
     );
     assert!(status.working && status.turn_active, "active turn stays alive after a refused follow-up turn/start");
 }
+
+#[test]
+fn pi_interactive_extension_ui_request_is_tracked_as_an_approval_pause() {
+    for method in ["select", "confirm", "input", "editor"] {
+        let record = serde_json::json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": method,
+            "title": "Pick one",
+            "options": ["A", "B"]
+        });
+        assert_eq!(
+            observe_record(Agent::Pi, &record),
+            RecordObservation::ApprovalRequested(Some(method.to_string()))
+        );
+    }
+    let mut status = Status::default();
+    let request = serde_json::json!({
+        "type": "extension_ui_request",
+        "id": "ui-1",
+        "method": "confirm",
+        "title": "Allow?"
+    });
+    apply_observation_to_status(&mut status, observe_record(Agent::Pi, &request));
+    status.pending_control_request = Some(request);
+    assert!(status.pending_control_request.is_some());
+    // Notify/setStatus requests and missing ids are not blocking approvals.
+    assert_eq!(
+        observe_record(
+            Agent::Pi,
+            &serde_json::json!({ "type": "extension_ui_request", "method": "notify", "message": "hi" })
+        ),
+        RecordObservation::None
+    );
+    assert_eq!(
+        observe_record(
+            Agent::Pi,
+            &serde_json::json!({ "type": "extension_ui_request", "method": "select", "title": "missing id" })
+        ),
+        RecordObservation::None
+    );
+    assert_eq!(
+        super::observer::pi_ui_request_method(&serde_json::json!({
+            "type": "extension_ui_request", "id": "ui-2", "method": "select"
+        })),
+        Some("select")
+    );
+    assert_eq!(
+        super::observer::pi_ui_request_method(&serde_json::json!({
+            "type": "extension_ui_request", "id": "ui-2", "method": "notify"
+        })),
+        None
+    );
+}

@@ -42,3 +42,7 @@ pub mod sound;
 pub mod terminal;
 pub mod updates;
 pub mod workspace;
+
+/// Re-exported so the thin root binary can reach `mt_core::agent_host::run_from_args`
+/// without adding a second root dependency.
+pub use mt_core;

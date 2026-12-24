@@ -25,7 +25,6 @@ use crate::terminal::TerminalStatus;
 use crate::terminal_agent;
 use crate::workspace::sidebar_groups;
 
-use super::dialogs::SETTINGS_PANEL_W;
 use super::plugin_surface::PluginSurface;
 use super::*;
 
@@ -114,12 +113,11 @@ impl AppView {
         }
         let viewport = window.viewport_size();
         let x = if self.settings.sidebar_visible { self.settings.sidebar_width as f32 } else { 0.0 };
-        let right = if self.settings_open { SETTINGS_PANEL_W } else { 0.0 };
         let y = 34.0 + self.settings.theme.graphite().metrics.bar_h;
         UiRect {
             x,
             y,
-            w: (viewport.width.as_f32() - x - right).max(1.0),
+            w: (viewport.width.as_f32() - x).max(1.0),
             h: (viewport.height.as_f32() - y).max(1.0),
         }
     }
@@ -397,20 +395,12 @@ impl AppView {
                     |this, cx| this.pick_presentation_to_review(cx),
                 )))
             })
-            .child(stop_drag(div()).child(icon_button(
-                theme,
-                SharedString::from("open-browser"),
-                IconName::Globe,
-                "Open local browser (Ctrl+Shift+B)",
-                cx,
-                |this, cx| this.open_browser(None, cx),
-            )))
             .when(!sidebar_visible, |el| {
                 el.child(stop_drag(div()).child(icon_button(
                     theme,
                     SharedString::from("menu-toggle"),
                     IconName::Settings,
-                    "Settings & menu",
+                    "Settings",
                     cx,
                     |this, cx| this.toggle_gear_menu(cx),
                 )))

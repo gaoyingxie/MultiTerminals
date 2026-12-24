@@ -30,7 +30,7 @@ fn repo_lock(repo_root: &Path) -> Arc<Mutex<()>> {
 
 /// Merge a worker's isolated worktree back into its main repository using the global service.
 pub fn merge_worktree(req: &WorktreeMergeRequest) -> Result<MergeOutcome, String> {
-    merge_worktree_with_service(require_global()?, req)
+    merge_worktree_with_service(require_global()?.as_ref(), req)
 }
 
 /// Transactional merge executed against a specific [`OrchestrationService`].

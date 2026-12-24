@@ -36,8 +36,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, AnyElement, App, Context, Entity, EventEmitter, Image, ImageFormat,
-    KeyDownEvent, Render, Subscription, Window,
+    canvas, div, px, AnyElement, App, Context, Entity, EventEmitter, Focusable, Image, ImageFormat,
+    KeyDownEvent, Render, ScrollHandle, Subscription, Window,
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
@@ -57,7 +57,7 @@ pub use markdown_view::render_blocks;
 pub use state::{
     build_display_rows, build_timeline, estimate_item_height, estimate_text_lines,
     format_timestamp, ApprovalAction, ChatHintBar, ChatMessage, ChatState, ChatViewEvent,
-    ComposerPickerKind, DisplayRow, MessageStatus, Role, SubagentDetail, SubagentTarget,
+    ComposerPickerKind, CompletionKeyOutcome, DisplayRow, MessageStatus, Role, SubagentDetail, SubagentTarget,
     TimelineItem, TimelineMetrics,
 };
 
@@ -95,6 +95,7 @@ pub struct ChatView {
     pub(super) row_text_sig: HashMap<(usize, usize), u64>,
     pub(super) session_generation: u64,
     pub(super) composer_input: Entity<TextareaState>,
+    completion_scroll: ScrollHandle,
     pub(super) approval_input: Entity<TextareaState>,
     pub(super) approval_prompt_sig: Option<String>,
     pub(super) timeline_scroll: timeline_scroll::TimelineScroll,
@@ -146,7 +147,7 @@ impl ChatView {
                 .submit_on_enter(true)
                 .auto_grow(1, 3)
         });
-        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the transcript"));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search the transcript")); let weak_view = cx.weak_entity();
 
         let subscriptions = vec![
             cx.subscribe_in(&composer_input, window, |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
@@ -157,7 +158,7 @@ impl ChatView {
                     let files = (!this.file_index.is_empty()).then(|| this.file_index.clone());
                     let (commands, live) = (this.commands.clone(), this.live_commands);
                     this.state.refresh_completion(&text, text.len(), files.as_deref(), Some(&commands), live);
-                    cx.notify();
+                    this.completion_scroll.scroll_to_item(0); cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     if this.state.completion().is_some() {
@@ -191,6 +192,19 @@ impl ChatView {
                 InputEvent::PressEnter { shift, .. } if !*shift => this.submit_approval_custom(window, cx),
                 _ => {}
             }),
+            cx.intercept_keystrokes(move |event, window, cx| {
+                let key = event.keystroke.key.as_str(); if event.keystroke.modifiers.modified() || !matches!(key, "up" | "down" | "enter" | "tab" | "escape") { return; }
+                let handled = weak_view.update(cx, |this, cx| {
+                    if !this.composer_input.read(cx).focus_handle(cx).is_focused(window) { return false; } match this.state.handle_completion_key(key) {
+                        CompletionKeyOutcome::Ignored => {}
+                        CompletionKeyOutcome::Moved(index) => { this.completion_scroll.scroll_to_item(index); cx.notify(); return true; }
+                        CompletionKeyOutcome::Accept => { this.accept_completion(window, cx); return true; }
+                        CompletionKeyOutcome::Closed => { cx.notify(); return true; }
+                    }
+                    if matches!(key, "up" | "down") && (this.state.composer().trim().is_empty() || this.state.history().index() >= 0) { this.recall_history(if key == "up" { -1 } else { 1 }, window, cx); return true; }
+                    false
+                }).unwrap_or(false); if handled { cx.stop_propagation(); }
+            }),
         ];
 
         Self {
@@ -202,6 +216,7 @@ impl ChatView {
             row_text_sig: HashMap::new(),
             session_generation: 0,
             composer_input,
+            completion_scroll: ScrollHandle::new(),
             approval_input,
             approval_prompt_sig: None,
             timeline_scroll: timeline_scroll::TimelineScroll::new(),
@@ -774,25 +789,10 @@ impl ChatView {
             self.cancel_approval(cx);
             return;
         }
-        if self.state.completion().is_some() {
-            match key {
-                "down" => { cx.stop_propagation(); self.state.move_completion(1); cx.notify(); return; }
-                "up" => { cx.stop_propagation(); self.state.move_completion(-1); cx.notify(); return; }
-                "tab" => { cx.stop_propagation(); self.accept_completion(window, cx); return; }
-                "escape" => { cx.stop_propagation(); self.state.close_completion(); cx.notify(); return; }
-                _ => {}
-            }
-        }
         if key == "escape" && (self.state.selection_quote().is_some() || !self.selection.is_empty()) {
             cx.stop_propagation();
             self.clear_selection(cx);
             return;
-        }
-        if matches!(key, "up" | "down")
-            && (self.state.composer().trim().is_empty() || self.state.history().index() >= 0)
-        {
-            cx.stop_propagation();
-            self.recall_history(if key == "up" { -1 } else { 1 }, window, cx);
         }
     }
 }

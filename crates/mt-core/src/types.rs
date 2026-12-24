@@ -421,6 +421,10 @@ pub struct Settings {
     /// impossible to notice.
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// Background chat keepalive (`--agent-host`). Enabled by default; set
+    /// `MT_AGENT_HOST=0` or this setting to false to force the in-process path.
+    #[serde(default)]
+    pub chat_agent_host: bool,
 }
 
 impl Default for Settings {
@@ -438,6 +442,7 @@ impl Default for Settings {
             chat_width: None,
             plugins: PluginSettings::default(),
             notifications: NotificationSettings::default(),
+            chat_agent_host: true,
         }
     }
 }

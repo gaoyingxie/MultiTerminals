@@ -1027,3 +1027,60 @@ fn long_conversation_scroll_windows_stay_bounded() {
     assert!(state.is_pinned_to_bottom());
 }
 
+
+#[test]
+fn view_completion_keyboard_navigation_and_actions() {
+    let commands = vec![
+        crate::model::types::ChatCommand { name: "alpha".into(), description: "First".into(), source: "builtin".into(), argument_hint: None },
+        crate::model::types::ChatCommand { name: "beta".into(), description: "Second".into(), source: "builtin".into(), argument_hint: None },
+        crate::model::types::ChatCommand { name: "gamma".into(), description: "Third".into(), source: "builtin".into(), argument_hint: None },
+    ];
+    let mut state = ChatState::new();
+    state.set_composer_text("/");
+    assert!(matches!(state.refresh_completion("/", 1, None, Some(&commands), true), CompletionUpdate::Show(_)));
+    assert_eq!(state.completion().map(|s| s.index), Some(0));
+    assert!(matches!(state.handle_completion_key("down"), CompletionKeyOutcome::Moved(1)));
+    assert_eq!(state.completion().map(|s| s.index), Some(1));
+    assert!(matches!(state.handle_completion_key("up"), CompletionKeyOutcome::Moved(0)));
+    assert!(matches!(state.handle_completion_key("up"), CompletionKeyOutcome::Moved(2)));
+    assert!(matches!(state.handle_completion_key("down"), CompletionKeyOutcome::Moved(0)));
+    assert!(matches!(state.handle_completion_key("x"), CompletionKeyOutcome::Ignored));
+    assert_eq!(state.completion().map(|s| s.index), Some(0));
+
+    assert!(matches!(state.handle_completion_key("tab"), CompletionKeyOutcome::Accept));
+    state.accept_completion();
+    assert_eq!(state.composer(), "/alpha ");
+    assert!(state.completion().is_none());
+
+    state.set_composer_text("/ga");
+    state.refresh_completion("/ga", 3, None, Some(&commands), true);
+    assert_eq!(state.completion().map(|s| s.index), Some(0));
+    assert!(matches!(state.handle_completion_key("enter"), CompletionKeyOutcome::Accept));
+    state.accept_completion();
+    assert_eq!(state.composer(), "/gamma ");
+    assert!(state.completion().is_none());
+
+    state.set_composer_text("/be");
+    state.refresh_completion("/be", 3, None, Some(&commands), true);
+    assert!(matches!(state.handle_completion_key("escape"), CompletionKeyOutcome::Closed));
+    assert!(state.completion().is_none());
+    assert_eq!(state.composer(), "/be");
+
+    state.set_composer_text("/al");
+    state.refresh_completion("/al", 3, None, Some(&commands), true);
+    assert_eq!(state.completion().map(|s| s.items.len()), Some(1));
+    assert!(matches!(state.handle_completion_key("down"), CompletionKeyOutcome::Moved(0)));
+    assert!(matches!(state.handle_completion_key("up"), CompletionKeyOutcome::Moved(0)));
+}
+
+#[test]
+fn view_completion_keys_are_ignored_without_open_popup() {
+    let mut state = ChatState::new();
+    state.set_composer_text("hello");
+    for key in ["up", "down", "enter", "tab", "escape"] {
+        assert!(matches!(state.handle_completion_key(key), CompletionKeyOutcome::Ignored));
+    }
+    assert_eq!(state.composer(), "hello");
+    assert!(state.completion().is_none());
+}
+

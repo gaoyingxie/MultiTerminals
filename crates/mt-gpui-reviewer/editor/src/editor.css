@@ -66,11 +66,11 @@ input:disabled, select:disabled, textarea:disabled { opacity: .4; }
 .rv-anchors { position: absolute; inset: 0; pointer-events: none; }
 .rv-anchor { position: absolute; border: 2px solid #f59e0b; border-radius: 3px; pointer-events: none; }
 .rv-anchor.rv-area { border-style: dashed; }
-/* Sent comments only join the canvas when 「画布显示已发送」 is on: faded, so they read as the
+/* Sent comments only join the canvas when "Show sent on canvas" is on: faded, so they read as the
    previous round next to this round's pending anchors. */
 .rv-anchor.rv-sent { border-color: #3b82f6; opacity: .5; }
 .rv-anchor.rv-resolved { border-color: #9ca3af; opacity: .5; }
-/* The comment 「定位」 just flashed stays fully drawn, even when its status keeps it off the canvas. */
+/* The comment just located stays fully drawn, even when its status keeps it off the canvas. */
 .rv-anchor.rv-focused { opacity: 1; border-color: #f97316; }
 .rv-anchor.rv-focused .rv-badge { opacity: 1; }
 .rv-anchor.rv-selected { border-color: #f97316; box-shadow: 0 0 0 2px var(--orca-ring, #a1a1a1); }

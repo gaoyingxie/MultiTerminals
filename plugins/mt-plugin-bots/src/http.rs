@@ -27,6 +27,7 @@ fn bot_id_header(req: &Request) -> Result<&str, HttpErr> {
 
 fn session_id_header(req: &Request) -> Option<String> {
     req.header("x-mt-bot-session-id")
+        .or_else(|| req.header("x-mt-session-id"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -427,4 +428,23 @@ struct ToolProposeBody { name: String, url: String, #[serde(default)] reason: Op
 struct ThreadCloseBody {
     #[serde(default)] id: Option<String>, #[serde(default)] thread_id: Option<String>,
     #[serde(default)] session_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(headers: &[(&str, &str)]) -> Request {
+        let headers = headers.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        Request::from_parts("GET", "/v1/bots/profile", "", headers, Vec::new())
+    }
+
+    #[test]
+    fn session_id_header_accepts_bot_session_or_generic_session() {
+        let both = request(&[("X-MT-Bot-Session-Id", "bot-sess"), ("X-MT-Session-Id", "orch-sess")]);
+        assert_eq!(session_id_header(&both).as_deref(), Some("bot-sess"));
+        assert_eq!(session_id_header(&request(&[("X-MT-Bot-Session-Id", "bot-sess")])).as_deref(), Some("bot-sess"));
+        assert_eq!(session_id_header(&request(&[("X-MT-Session-Id", "orch-sess")])).as_deref(), Some("orch-sess"));
+        assert_eq!(session_id_header(&request(&[])), None);
+    }
 }

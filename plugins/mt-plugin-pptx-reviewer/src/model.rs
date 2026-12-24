@@ -132,7 +132,7 @@ impl SendReviewInput {
         if let Some(target) = &self.target {
             let id = target.id.trim();
             if id.is_empty() || id.len() > 200 {
-                return Err("缺少有效的发送目标".to_string());
+                return Err("Missing valid send target".to_string());
             }
             return Ok((target.kind, id.to_string()));
         }
@@ -141,7 +141,7 @@ impl SendReviewInput {
                 return Ok((ReviewTargetKind::Terminal, tid.to_string()));
             }
         }
-        Err("缺少发送目标".to_string())
+        Err("Missing send target".to_string())
     }
 }
 
@@ -158,9 +158,9 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 pub fn clean_comment_values(raw: &[Value], max_count: usize) -> Result<Vec<Value>, String> {
     if raw.len() > max_count {
         return Err(if max_count == MAX_SEND_COMMENTS {
-            "一次发送的评论数量超过上限".to_string()
+            "Too many comments to send at once".to_string()
         } else {
-            "评论数量超过上限".to_string()
+            "Too many comments".to_string()
         });
     }
     let mut out = Vec::with_capacity(raw.len());
@@ -189,7 +189,7 @@ pub fn parse_send_comments(raw: &[Value]) -> Result<Vec<ReviewComment>, String> 
     let mut out = Vec::with_capacity(cleaned.len());
     for (idx, val) in cleaned.into_iter().enumerate() {
         let mut comment: ReviewComment = serde_json::from_value(val)
-            .map_err(|err| format!("评论数据格式无效：{err}"))?;
+            .map_err(|err| format!("Invalid comment data: {err}"))?;
         if comment.status.as_deref() == Some("resolved") {
             continue;
         }
@@ -202,7 +202,7 @@ pub fn parse_send_comments(raw: &[Value]) -> Result<Vec<ReviewComment>, String> 
         out.push(comment);
     }
     if out.is_empty() {
-        return Err("没有可发送的评论".to_string());
+        return Err("No comments to send".to_string());
     }
     Ok(out)
 }

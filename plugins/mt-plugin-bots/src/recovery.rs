@@ -123,19 +123,37 @@ fn note_update(text: &str, now: u64) -> BotItemUpdate {
 impl BotsService {
     pub fn recover_after_restart(&self, now: u64) -> usize {
         let workers = mt_host::host_spi::list_workers(None);
-        self.recover_after_restart_with_workers(now, &workers)
+        let live = mt_host::host_spi::live_work();
+        self.recover_after_restart_with_live_work(now, &workers, &live)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn recover_after_restart_with_workers(&self, now: u64, workers: &[HostWorkerRecord]) -> usize {
-        let active_worker_ids: HashSet<&str> = workers
+        self.recover_after_restart_with_live_work(now, workers, &mt_host::host_spi::HostLiveWork::default())
+    }
+
+    pub(crate) fn recover_after_restart_with_live_work(
+        &self,
+        now: u64,
+        workers: &[HostWorkerRecord],
+        live_work: &mt_host::host_spi::HostLiveWork,
+    ) -> usize {
+        let mut active_worker_ids: HashSet<&str> = workers
             .iter()
             .filter(|w| w.status.is_active())
             .map(|w| w.id.as_str())
             .collect();
+        active_worker_ids.extend(live_work.worker_ids.iter().map(String::as_str));
+        let live_run_ids: HashSet<&str> =
+            live_work.automation_run_ids.iter().map(String::as_str).collect();
         let (settled_runs, settled_tasks, notified_items) = {
             let mut inner = self.inner.lock_or_recover();
             let (mut settled_runs, mut item_ids, mut auto_ids) = (0usize, Vec::new(), Vec::new());
-            for run in inner.runs.iter_mut().filter(|r| r.status == BotAutomationRunStatus::Running) {
+            for run in inner
+                .runs
+                .iter_mut()
+                .filter(|r| r.status == BotAutomationRunStatus::Running && !live_run_ids.contains(r.id.as_str()))
+            {
                 run.status = BotAutomationRunStatus::Failed;
                 run.error = Some(INTERRUPTED_RUN_ERROR.into());
                 run.finished_at = Some(now);
@@ -151,10 +169,7 @@ impl BotsService {
                     if !session.is_active_task() {
                         continue;
                     }
-                    let live_in_orch = session
-                        .worker_id
-                        .as_deref()
-                        .is_some_and(|wid| active_worker_ids.contains(wid));
+                    let live_in_orch = session.worker_id.as_deref().is_some_and(|wid| active_worker_ids.contains(wid));
                     if live_in_orch {
                         continue;
                     }
@@ -440,6 +455,76 @@ mod tests {
             .find(|r| r.id == "run_orphan")
             .unwrap();
         assert_eq!(run.status, BotAutomationRunStatus::Failed);
+    }
+
+    #[test]
+    fn live_host_runs_and_workers_survive_restart_while_missing_ones_settle() {
+        let dir = temp_dir("live-host");
+        let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
+        let now = now_ms();
+        let item_live = bot_with_item(&svc, BotItemStatus::Working, now - 60_000);
+        let item_dead = bot_with_item(&svc, BotItemStatus::Working, now - 60_000);
+        {
+            let mut inner = svc.inner.lock_or_recover();
+            let bot_id = inner.bots[0].id.clone();
+            let base = inner.bots[0].sessions[0].clone();
+            for (tab_id, worker_id) in [("tab-live", "wrk_live"), ("tab-dead", "wrk_dead")] {
+                let mut session = base.clone();
+                session.id = tab_id.to_string();
+                session.title = tab_id.to_string();
+                session.session_id = format!("session-{tab_id}");
+                session.source = crate::types::BotSessionSource::Task;
+                session.worker_id = Some(worker_id.to_string());
+                session.worker_status = Some("running".to_string());
+                inner.bots[0].sessions.push(session);
+            }
+            for (run_id, automation_id, item_id) in [
+                ("run_live", "auto_live", Some(item_live.clone())),
+                ("run_dead", "auto_dead", Some(item_dead.clone())),
+            ] {
+                inner.runs.push(BotAutomationRun {
+                    id: run_id.to_string(),
+                    automation_id: automation_id.to_string(),
+                    bot_id: bot_id.clone(),
+                    trigger: BotAutomationTrigger::Schedule,
+                    status: BotAutomationRunStatus::Running,
+                    started_at: now - 60_000,
+                    finished_at: None,
+                    duration_ms: 0,
+                    summary: None,
+                    error: None,
+                    session_id: None,
+                    item_id,
+                    attempts: 1,
+                    retried_reason: None,
+                    activity: Vec::new(),
+                    has_transcript: false,
+                    kind: None,
+                    extra: serde_json::Map::new(),
+                });
+            }
+        }
+        let live = mt_host::host_spi::HostLiveWork {
+            worker_ids: vec!["wrk_live".to_string()],
+            automation_run_ids: vec!["run_live".to_string()],
+        };
+        assert_eq!(svc.recover_after_restart_with_live_work(now, &[], &live), 2);
+
+        let snap = svc.snapshot();
+        let run_live = snap.runs.iter().find(|r| r.id == "run_live").unwrap();
+        assert_eq!(run_live.status, BotAutomationRunStatus::Running);
+        let run_dead = snap.runs.iter().find(|r| r.id == "run_dead").unwrap();
+        assert_eq!(run_dead.status, BotAutomationRunStatus::Failed);
+        assert_eq!(run_dead.error.as_deref(), Some(INTERRUPTED_RUN_ERROR));
+        let item_live = snap.items.iter().find(|i| i.id == item_live).unwrap();
+        assert!(!item_live.updates.iter().any(|u| u.text == INTERRUPTED_RUN_NOTE));
+        let item_dead = snap.items.iter().find(|i| i.id == item_dead).unwrap();
+        assert!(item_dead.updates.iter().any(|u| u.text == INTERRUPTED_RUN_NOTE));
+        let bot = snap.bots.iter().find(|b| b.id == snap.bots[0].id).unwrap();
+        let live_session = bot.sessions.iter().find(|s| s.id == "tab-live").unwrap();
+        assert_eq!(live_session.worker_status.as_deref(), Some("running"));
+        let dead_session = bot.sessions.iter().find(|s| s.id == "tab-dead").unwrap();
+        assert_eq!(dead_session.worker_status.as_deref(), Some("interrupted"));
     }
 
     #[test]

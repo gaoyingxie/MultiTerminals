@@ -202,6 +202,7 @@ mod tests {
                 sound: NotificationSound::TwoTone,
                 volume: 35.0,
             },
+            chat_agent_host: true,
         }
     }
 

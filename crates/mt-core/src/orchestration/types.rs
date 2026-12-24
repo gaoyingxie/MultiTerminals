@@ -205,7 +205,7 @@ pub struct WakeItem {
     pub created_at: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum OrchEvent {
     WorkerSpawned { worker: WorkerRecord },

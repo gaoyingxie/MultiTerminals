@@ -149,7 +149,7 @@ impl AppView {
                         })),
                 ),
         );
-        let gear_active = self.menu_open || self.settings_open;
+        let gear_active = self.menu_open;
         let footer = h_stack(0.)
             .flex_none().justify_between().h(px(34.)).px(px(8.))
             .border_t_1().border_color(theme.rule.to_hsla())
@@ -160,14 +160,12 @@ impl AppView {
                     .size(px(26.)).rounded(px(theme.metrics.radius)).cursor_pointer()
                     .when(gear_active, |el| el.bg(theme.row_active.to_hsla()))
                     .hover(|s| s.bg(theme.row_hover.to_hsla()))
-                    .tooltip(tooltip_builder("Settings & menu (Right-click for full settings)"))
+                    .tooltip(tooltip_builder("Settings"))
                     .child(colored_icon(IconName::Settings, 14., if gear_active { theme.fg.to_hsla() } else { theme.fg_dim.to_hsla() }))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_gear_menu(cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        this.menu_open = false;
-                        this.settings_open = !this.settings_open; this.clear_orch_overlay(cx);
-                        cx.notify();
+                        this.toggle_gear_menu(cx);
                     })),
             );
 

@@ -1,11 +1,13 @@
 //! Core UI-agnostic chat message types shared between persistence/protocol
 //! models and the GPUI chat view layer.
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::timeline::ChatToolState;
 use crate::model::types::{ChatImage, ChatRowModel, SubagentRun};
 
 /// Who produced a timeline message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
     User,
     Assistant,
@@ -41,7 +43,7 @@ impl Role {
 }
 
 /// Streaming / lifecycle state shown next to the role label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MessageStatus {
     Complete,
     Streaming,
@@ -61,7 +63,7 @@ impl MessageStatus {
 }
 
 /// One chat message as handed to the view.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: Option<String>,
     pub role: Role,

@@ -6,6 +6,7 @@ mod store;
 mod tasks;
 mod types;
 mod wake;
+mod remote;
 mod workers;
 mod worktree;
 
@@ -19,7 +20,7 @@ mod tests_cleanup;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -111,6 +112,7 @@ impl OrchestrationService {
     }
 
     pub fn base_url(&self) -> String { format!("http://{}", self.addr) }
+    pub fn endpoint(&self) -> (String, String) { (self.base_url(), self.token.clone()) }
     #[cfg(test)] pub fn token(&self) -> &str { &self.token }
     #[cfg(test)] pub fn bridge_script_path(&self) -> Option<&Path> { self.bridge_script.as_deref() }
     #[cfg(test)] pub(super) fn worktrees_dir(&self) -> &Path { &self.worktrees_dir }
@@ -247,79 +249,312 @@ impl OrchRuntime for LiveRuntime {
     }
 }
 
-// Global singleton wired by the shell and consumed by `chat_process`.
-static GLOBAL: OnceLock<Arc<OrchestrationService>> = OnceLock::new();
-
-pub(crate) fn require_global() -> Result<&'static Arc<OrchestrationService>, String> {
-    GLOBAL.get().ok_or_else(|| "orchestration service is not initialized".to_string())
+// Global backend wired by the shell (or the agent host) and consumed by `chat_process`.
+enum Backend {
+    Local(Arc<OrchestrationService>),
+    Remote(Arc<remote::RemoteOrch>),
 }
 
-pub fn init(app: Arc<App>, events: Arc<dyn OrchEventSink>, data_dir: &Path) {
-    if GLOBAL.get().is_some() { return; }
-    match OrchestrationService::start(data_dir, Arc::new(LiveRuntime { app, events })) {
-        Ok(s) => {
-            crate::log::log("orch", "orchestration control server listening", Some(&format!("url={}", s.base_url())));
-            let _ = GLOBAL.set(s);
-        }
-        Err(err) => crate::log::log("orch", "orchestration disabled for this launch", Some(&err)),
+static GLOBAL: Mutex<Option<Backend>> = Mutex::new(None);
+
+fn local_service() -> Option<Arc<OrchestrationService>> {
+    match GLOBAL.lock_or_recover().as_ref() {
+        Some(Backend::Local(service)) => Some(Arc::clone(service)),
+        _ => None,
     }
 }
 
-pub fn shutdown() { if let Some(s) = GLOBAL.get() { s.shutdown(); } }
+fn remote_orch() -> Option<Arc<remote::RemoteOrch>> {
+    match GLOBAL.lock_or_recover().as_ref() {
+        Some(Backend::Remote(remote)) => Some(Arc::clone(remote)),
+        _ => None,
+    }
+}
+
+pub(crate) fn require_global() -> Result<Arc<OrchestrationService>, String> {
+    local_service().ok_or_else(|| "orchestration service is not initialized".to_string())
+}
+
+pub fn install_service(service: Arc<OrchestrationService>) {
+    *GLOBAL.lock_or_recover() = Some(Backend::Local(service));
+}
+
+pub fn uninstall_service(service: &Arc<OrchestrationService>) {
+    let mut guard = GLOBAL.lock_or_recover();
+    let matches = matches!(guard.as_ref(), Some(Backend::Local(current)) if Arc::ptr_eq(current, service));
+    if matches {
+        *guard = None;
+    }
+}
+
+pub fn init(app: Arc<App>, events: Arc<dyn OrchEventSink>, data_dir: &Path) {
+    init_with_agent_host(app, events, data_dir, false);
+}
+
+/// Initialize either the in-process service or the IPC proxy to the agent host.
+pub fn init_with_agent_host(
+    app: Arc<App>,
+    events: Arc<dyn OrchEventSink>,
+    data_dir: &Path,
+    use_host: bool,
+) -> bool {
+    let mut guard = GLOBAL.lock_or_recover();
+    let existing_remote = matches!(guard.as_ref(), Some(Backend::Remote(_)));
+    if guard.is_some() {
+        return existing_remote;
+    }
+    if use_host {
+        match crate::agent_host::runtime::ensure_host_discovery(data_dir) {
+            Ok(_record) => {
+                let remote = remote::RemoteOrch::start(data_dir.to_path_buf(), events);
+                let endpoint = remote::http_endpoint(&remote);
+                crate::log::log(
+                    "orch",
+                    "orchestration control plane hosted by the agent host",
+                    endpoint.map(|(url, _)| format!("url={url}")).as_deref(),
+                );
+                *guard = Some(Backend::Remote(remote));
+                return true;
+            }
+            Err(err) => crate::log::log(
+                "orch",
+                "agent host unavailable; falling back to the in-process orchestration service",
+                Some(&err),
+            ),
+        }
+    }
+    match OrchestrationService::start(data_dir, Arc::new(LiveRuntime { app, events })) {
+        Ok(service) => {
+            crate::log::log(
+                "orch",
+                "orchestration control server listening",
+                Some(&format!("url={}", service.base_url())),
+            );
+            *guard = Some(Backend::Local(service));
+        }
+        Err(err) => crate::log::log("orch", "orchestration disabled for this launch", Some(&err)),
+    }
+    false
+}
+
+/// Stop the in-process service. Remote proxies leave the host orchestration alive.
+pub fn shutdown() {
+    if let Some(service) = local_service() {
+        service.shutdown();
+    }
+}
+
+/// Stop orchestration everywhere (KillAndClose). Remote mode asks the host to stop.
+pub fn shutdown_background() {
+    if let Some(remote) = remote_orch() {
+        remote::shutdown_orchestration(&remote);
+        remote.disconnect();
+        return;
+    }
+    if let Some(service) = local_service() {
+        service.shutdown();
+    }
+}
+
+/// Drop the UI-side proxy/event stream without ending host workers or sessions.
+pub fn disconnect_remote() {
+    if let Some(remote) = remote_orch() {
+        remote.disconnect();
+    }
+}
+
 #[allow(dead_code)]
-pub fn http_endpoint() -> Option<(String, String)> { GLOBAL.get().map(|s| (s.base_url(), s.token.clone())) }
-pub fn on_session_idle(session_id: &str) { if let Some(s) = GLOBAL.get() { s.on_session_idle(session_id); } }
-pub fn on_parent_exit(session_id: &str) { if let Some(s) = GLOBAL.get() { s.on_parent_exit(session_id); } }
+pub fn http_endpoint() -> Option<(String, String)> {
+    if let Some(remote) = remote_orch() {
+        return remote::http_endpoint(&remote);
+    }
+    local_service().map(|service| (service.base_url(), service.token.clone()))
+}
+
+pub fn on_session_idle(session_id: &str) {
+    if let Some(service) = local_service() {
+        service.on_session_idle(session_id);
+    }
+}
+
+pub fn on_parent_exit(session_id: &str) {
+    if let Some(service) = local_service() {
+        service.on_parent_exit(session_id);
+    }
+}
+
 pub fn on_worker_turn_end_with_limit(tab_id: &str, text: &str, is_error: bool, hit_limit: bool) {
-    if let Some(s) = GLOBAL.get() { s.on_worker_turn_end_with_limit(tab_id, text, is_error, hit_limit); }
+    if let Some(service) = local_service() {
+        service.on_worker_turn_end_with_limit(tab_id, text, is_error, hit_limit);
+    }
 }
+
 pub fn on_worker_exit(tab_id: &str, code: Option<i32>, stderr_tail: &str, reason: &str, last_text: &str) {
-    if let Some(s) = GLOBAL.get() { s.on_worker_exit(tab_id, code, stderr_tail, reason, last_text); }
+    if let Some(service) = local_service() {
+        service.on_worker_exit(tab_id, code, stderr_tail, reason, last_text);
+    }
 }
+
 pub fn on_worker_approval_changed(tab_id: &str, waiting: bool, tool: Option<String>) {
-    if let Some(s) = GLOBAL.get() { s.on_worker_approval_changed(tab_id, waiting, tool); }
+    if let Some(service) = local_service() {
+        service.on_worker_approval_changed(tab_id, waiting, tool);
+    }
 }
+
+pub fn on_worker_activity(tab_id: &str, usage_delta: Option<WorkerUsage>, total_cost_usd: Option<f64>) {
+    if let Some(service) = local_service() {
+        service.on_worker_activity(tab_id, usage_delta, total_cost_usd);
+    }
+}
+
 pub fn list_workers(parent_session_id: Option<&str>) -> Vec<WorkerRecord> {
-    GLOBAL.get().map_or_else(Vec::new, |s| match parent_session_id { Some(p) => s.list_workers(p), None => s.list_all_workers() })
+    if let Some(remote) = remote_orch() {
+        return remote::worker_list(&remote, parent_session_id);
+    }
+    local_service().map_or_else(Vec::new, |service| match parent_session_id {
+        Some(parent) => service.list_workers(parent),
+        None => service.list_all_workers(),
+    })
 }
+
 pub fn stop_worker(worker_id: &str) -> Result<WorkerRecord, String> {
-    GLOBAL.get().ok_or_else(|| "orchestration service is not running".to_string())?.stop_worker_from_ui(worker_id)
+    if let Some(remote) = remote_orch() {
+        return remote::stop_worker(&remote, worker_id);
+    }
+    local_service()
+        .ok_or_else(|| "orchestration service is not running".to_string())?
+        .stop_worker_from_ui(worker_id)
 }
+
 pub fn stop_all(parent_session_id: &str) -> Vec<WorkerRecord> {
-    GLOBAL.get().map_or_else(Vec::new, |s| s.stop_all_for_parent_from_ui(parent_session_id))
+    if let Some(remote) = remote_orch() {
+        return remote::stop_all(&remote, parent_session_id);
+    }
+    local_service().map_or_else(Vec::new, |service| {
+        service.stop_all_for_parent_from_ui(parent_session_id)
+    })
 }
+
 pub fn close_workers(worker_ids: &[String]) -> usize {
-    GLOBAL.get().map_or(0, |s| s.close_workers_from_ui(worker_ids))
+    if let Some(remote) = remote_orch() {
+        return remote::close_workers(&remote, worker_ids);
+    }
+    local_service().map_or(0, |service| service.close_workers_from_ui(worker_ids))
 }
+
 pub fn close_workers_for_session(session_id: &str, conversation_id: Option<&str>) -> usize {
-    let ids: Vec<String> = list_workers(None).into_iter().filter(|w| w.parent_session_id == session_id || conversation_id == Some(w.parent_session_id.as_str())).map(|w| w.id).collect();
+    let ids: Vec<String> = list_workers(None)
+        .into_iter()
+        .filter(|w| w.parent_session_id == session_id || conversation_id == Some(w.parent_session_id.as_str()))
+        .map(|w| w.id)
+        .collect();
     close_workers(&ids)
 }
-pub fn list_notices() -> Vec<ParentNoticeSnapshot> { GLOBAL.get().map_or_else(Vec::new, |s| s.list_manual_notices()) }
-pub fn dismiss_notices(parent_session_id: &str) -> Vec<WakeItem> {
-    GLOBAL.get().map_or_else(Vec::new, |s| s.take_manual_notices(parent_session_id))
-}
-pub fn on_worker_activity(tab_id: &str, usage_delta: Option<WorkerUsage>, total_cost_usd: Option<f64>) {
-    if let Some(s) = GLOBAL.get() { s.on_worker_activity(tab_id, usage_delta, total_cost_usd); }
-}
-pub fn list_circuit_breakers() -> Vec<CircuitBreakerSnapshot> { GLOBAL.get().map_or_else(Vec::new, |s| s.list_circuit_breakers()) }
-pub fn reset_circuit_breaker(parent_session_id: &str) -> bool { GLOBAL.get().is_some_and(|s| s.reset_circuit_breaker(parent_session_id, false)) }
-pub fn reset_circuit_breaker_if_open(parent_session_id: &str) -> bool { GLOBAL.get().is_some_and(|s| s.reset_circuit_breaker(parent_session_id, true)) }
-pub fn worktree_diff(worker_id: &str) -> Result<WorktreeDiffSnapshot, String> { require_global()?.worktree_diff(worker_id) }
-pub fn worktree_merge(worker_id: &str) -> Result<WorktreeMergeResult, String> { require_global()?.worktree_merge(worker_id) }
-pub fn resume_worker(worker_id: &str, message: Option<&str>) -> Result<WorkerRecord, String> { require_global()?.resume_worker(worker_id, message) }
-pub fn send_to_worker(worker_id: &str, message: &str) -> Result<WorkerRecord, String> { require_global()?.send_to_worker(worker_id, message) }
-pub fn list_runs(parent_session_id: Option<&str>) -> Vec<OrchRun> { GLOBAL.get().map(|s| s.list_runs(parent_session_id)).unwrap_or_default() }
-pub fn list_tasks(parent_session_id: Option<&str>, run_id: Option<&str>, ready_only: bool) -> Vec<OrchTask> {
-    GLOBAL.get().map(|s| s.list_tasks(parent_session_id, run_id, ready_only)).unwrap_or_default()
-}
-pub fn decide_gate(task_id: &str, approved: bool, note: Option<&str>) -> Result<OrchTask, String> { require_global()?.decide_gate(task_id, approved, note) }
-pub fn worktree_clean(worker_id: &str, force: bool) -> Result<WorkerRecord, String> { require_global()?.worktree_clean(worker_id, force) }
-pub fn env_for_launch(ctx: &LaunchContext) -> Vec<(String, String)> { GLOBAL.get().map(|s| s.env_for_launch(ctx)).unwrap_or_default() }
 
+pub fn list_notices() -> Vec<ParentNoticeSnapshot> {
+    if let Some(remote) = remote_orch() {
+        return remote::list_notices(&remote);
+    }
+    local_service().map_or_else(Vec::new, |service| service.list_manual_notices())
+}
+
+pub fn dismiss_notices(parent_session_id: &str) -> Vec<WakeItem> {
+    if let Some(remote) = remote_orch() {
+        return remote::dismiss_notices(&remote, parent_session_id);
+    }
+    local_service().map_or_else(Vec::new, |service| service.take_manual_notices(parent_session_id))
+}
+
+pub fn list_circuit_breakers() -> Vec<CircuitBreakerSnapshot> {
+    if let Some(remote) = remote_orch() {
+        return remote::list_breakers(&remote);
+    }
+    local_service().map_or_else(Vec::new, |service| service.list_circuit_breakers())
+}
+
+pub fn reset_circuit_breaker(parent_session_id: &str) -> bool {
+    if let Some(remote) = remote_orch() {
+        return remote::reset_breaker(&remote, parent_session_id);
+    }
+    local_service().is_some_and(|service| service.reset_circuit_breaker(parent_session_id, false))
+}
+
+pub fn reset_circuit_breaker_if_open(parent_session_id: &str) -> bool {
+    if let Some(remote) = remote_orch() {
+        return remote::reset_breaker(&remote, parent_session_id);
+    }
+    local_service().is_some_and(|service| service.reset_circuit_breaker(parent_session_id, true))
+}
+
+pub fn worktree_diff(worker_id: &str) -> Result<WorktreeDiffSnapshot, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::worktree_diff(&remote, worker_id);
+    }
+    require_global()?.worktree_diff(worker_id)
+}
+
+pub fn worktree_merge(worker_id: &str) -> Result<WorktreeMergeResult, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::worktree_merge(&remote, worker_id);
+    }
+    require_global()?.worktree_merge(worker_id)
+}
+
+pub fn resume_worker(worker_id: &str, message: Option<&str>) -> Result<WorkerRecord, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::resume_worker(&remote, worker_id, message);
+    }
+    require_global()?.resume_worker(worker_id, message)
+}
+
+pub fn send_to_worker(worker_id: &str, message: &str) -> Result<WorkerRecord, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::send_to_worker(&remote, worker_id, message);
+    }
+    require_global()?.send_to_worker(worker_id, message)
+}
+
+pub fn list_runs(parent_session_id: Option<&str>) -> Vec<OrchRun> {
+    if let Some(remote) = remote_orch() {
+        return remote::list_runs(&remote, parent_session_id);
+    }
+    local_service().map(|service| service.list_runs(parent_session_id)).unwrap_or_default()
+}
+
+pub fn list_tasks(parent_session_id: Option<&str>, run_id: Option<&str>, ready_only: bool) -> Vec<OrchTask> {
+    if let Some(remote) = remote_orch() {
+        return remote::list_tasks(&remote, parent_session_id, run_id, ready_only);
+    }
+    local_service()
+        .map(|service| service.list_tasks(parent_session_id, run_id, ready_only))
+        .unwrap_or_default()
+}
+
+pub fn decide_gate(task_id: &str, approved: bool, note: Option<&str>) -> Result<OrchTask, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::decide_gate(&remote, task_id, approved, note);
+    }
+    require_global()?.decide_gate(task_id, approved, note)
+}
+
+pub fn worktree_clean(worker_id: &str, force: bool) -> Result<WorkerRecord, String> {
+    if let Some(remote) = remote_orch() {
+        return remote::worktree_clean(&remote, worker_id, force);
+    }
+    require_global()?.worktree_clean(worker_id, force)
+}
+
+pub fn env_for_launch(ctx: &LaunchContext) -> Vec<(String, String)> {
+    if let Some(remote) = remote_orch() {
+        return remote::env_for_launch(&remote, ctx);
+    }
+    local_service().map(|service| service.env_for_launch(ctx)).unwrap_or_default()
+}
 /// Single-line, cmd.exe-safe system prompt appendix for Claude Code (`--append-system-prompt`).
 pub fn claude_system_prompt(role: OrchRole) -> Option<String> {
-    GLOBAL.get()?;
+    if local_service().is_none() && remote_orch().is_none() {
+        return None;
+    }
     Some(build_claude_system_prompt(role))
 }
 
@@ -343,7 +578,9 @@ pub fn build_claude_system_prompt(role: OrchRole) -> String {
 
 /// Single-line, cmd.exe-safe browser bridge appendix for non-bot Claude/Codex sessions.
 pub fn browser_system_prompt() -> Option<String> {
-    GLOBAL.get()?;
+    if local_service().is_none() && remote_orch().is_none() {
+        return None;
+    }
     Some(build_browser_system_prompt())
 }
 

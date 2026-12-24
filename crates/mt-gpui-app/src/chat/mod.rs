@@ -10,6 +10,7 @@ mod capabilities_popover;
 pub mod parity;
 pub mod session_rules;
 mod resume;
+pub(crate) mod hot_checkpoint;
 mod workspace_actions;
 pub(crate) use workspace_actions::load_agent_models_cached;
 mod workspace_events;
@@ -19,6 +20,8 @@ pub(crate) mod workspace_sessions;
 mod tests;
 #[cfg(test)]
 mod delivery_events_tests;
+#[cfg(test)]
+mod hot_recovery_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -34,6 +37,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
+use mt_core::agent_host::{
+    ChatBackend, ChatBackendRouter, HostSnapshot, HotAttachInfo,
+};
 use mt_core::chat_process::{
     ChatEventSink, ChatProcessInfo, ChatProcessSpec, ChatRpcEvent,
 };
@@ -73,12 +79,11 @@ use mt_gpui_chat::model::rewind::{invalid_choice_note as rewind_invalid_choice_n
 use parity::{fork_target_spec, parse_own_command, resolve_fork_point, OwnCommand};
 
 // ----------------------------------------------------------------- backend init
-
 static BACKEND_INIT: Once = Once::new();
 
 /// Initialize the process-wide `mt-core` services the chat workspace needs.
 /// Mirrors the Tauri shell startup order; called once, never in smoke mode.
-pub fn init_backend() {
+pub fn init_backend(agent_host_active: bool) {
     BACKEND_INIT.call_once(|| {
         let data_dir = mt_core::paths::user_data_dir();
         mt_core::paste::prune();
@@ -86,14 +91,48 @@ pub fn init_backend() {
         mt_core::chat_delivery::cleanup_stale();
         mt_core::chat_visuals::cleanup_stale();
         let app = Arc::new(App::load_with(Arc::new(GpuiShellBridge)));
-        mt_core::orchestration::init(
+        let effective_host = mt_core::orchestration::init_with_agent_host(
             app.clone(),
             Arc::new(GpuiOrchEvents),
             &data_dir,
+            agent_host_active,
         );
+        if !effective_host {
+            mt_core::log::log("gpui", "agent host backend unavailable; using in-process fallback", None);
+        }
+        mt_core::agent_host::set_launch_active(effective_host);
+        let agent_host_active = effective_host;
         mt_core::chat_process::init_host_spi();
-        mt_core::host_spi::register_close_chat_session(mt_core::chat_process::close_and_wait);
-        mt_core::host_spi::register_parent_session_state(|session_id| {
+        let close_dir = data_dir.clone();
+        mt_core::host_spi::register_close_chat_session(move |session_id, reason| {
+            if agent_host_active {
+                if let Some(result) =
+                    mt_core::agent_host::remote_close_session(&close_dir, session_id, reason)
+                {
+                    return result;
+                }
+            }
+            mt_core::chat_process::close_and_wait(session_id, reason)
+        });
+        let state_dir = data_dir.clone();
+        mt_core::host_spi::register_parent_session_state(move |session_id| {
+            if agent_host_active {
+                if let Some(state) =
+                    mt_core::agent_host::remote_parent_session_state(&state_dir, session_id)
+                {
+                    return match state {
+                        mt_core::orchestration::ParentSessionState::RpcIdle { tab_id, agent } => {
+                            mt_core::host_spi::HostSessionState::RpcIdle { tab_id, agent }
+                        }
+                        mt_core::orchestration::ParentSessionState::RpcBusy { tab_id, agent } => {
+                            mt_core::host_spi::HostSessionState::RpcBusy { tab_id, agent }
+                        }
+                        mt_core::orchestration::ParentSessionState::TerminalOrOffline => {
+                            mt_core::host_spi::HostSessionState::TerminalOrOffline
+                        }
+                    };
+                }
+            }
             match mt_core::chat_process::parent_session_state(session_id) {
                 mt_core::orchestration::ParentSessionState::RpcIdle { tab_id, agent } => {
                     mt_core::host_spi::HostSessionState::RpcIdle { tab_id, agent }
@@ -106,7 +145,25 @@ pub fn init_backend() {
                 }
             }
         });
-        mt_core::host_spi::register_send_prompt(mt_core::chat_process::send_prompt);
+        let send_dir = data_dir.clone();
+        mt_core::host_spi::register_send_prompt(move |tab_id, agent, text| {
+            if agent_host_active {
+                if let Some(result) =
+                    mt_core::agent_host::remote_send_prompt(&send_dir, tab_id, agent, text)
+                {
+                    return result;
+                }
+            }
+            mt_core::chat_process::send_prompt(tab_id, agent, text)
+        });
+        let live_dir = data_dir.clone();
+        mt_core::host_spi::register_live_work_provider(move || {
+            if agent_host_active {
+                mt_core::agent_host::live_work(&live_dir)
+            } else {
+                mt_core::host_spi::HostLiveWork::default()
+            }
+        });
         mt_core::host_spi::register_worker_host(Arc::new(GpuiWorkerHost));
         mt_core::host_spi::register_step_session_host(Arc::new(GpuiStepSessionHost { app }));
         mt_core::log::log("gpui", "chat backend initialized", None);
@@ -396,6 +453,10 @@ enum BackendMessage {
         tab_id: String,
         result: Result<ChatProcessInfo, String>,
     },
+    HotAttached {
+        tab_id: String,
+        result: Result<HotAttachInfo, String>,
+    },
     Closed {
         tab_id: String,
         result: Result<(), String>,
@@ -548,6 +609,13 @@ struct SessionSlot {
     file_index_cwd: Option<String>,
     /// Restored from workspace.json but not yet started; only focus may lazily start it.
     deferred_restore: bool,
+    /// Last host event `seq` applied to this slot's state machine.
+    last_applied_seq: u64,
+    /// Background host epoch the `instance_id`/`last_applied_seq` belong to.
+    host_epoch: u64,
+    instance_id: Option<String>,
+    /// True when this slot is attached to a live remote agent-host session.
+    hot_live: bool,
 }
 
 /// Events the chat workspace surfaces to the shell for OS actions.
@@ -581,6 +649,9 @@ pub enum ChatWorkspaceEvent {
     },
     /// The selected chat session changed; clears its unread mark.
     ActiveSessionChanged(String),
+    /// A chat session's title metadata changed and must be mirrored into the
+    /// shell's session list + persisted workspace state now.
+    SessionsChanged,
     /// A bot-bound session is leaving the workspace; persist its last known
     /// conversation id and title before the slot is dropped or reset.
     PersistBotBinding {
@@ -967,6 +1038,15 @@ pub struct ChatWorkspace {
     follow_loops: Vec<String>,
     bot_thread_activities: Vec<BotThreadActivityEvent>,
     bots_view: Option<gpui::WeakEntity<BotsView>>,
+    backend: Arc<dyn ChatBackend>,
+    host_snapshot: HostSnapshot,
+    hot_data_dir: std::path::PathBuf,
+}
+
+impl Drop for ChatWorkspace {
+    fn drop(&mut self) {
+        self.backend.disconnect();
+    }
 }
 
 /// Tuple returned by `ChatWorkspace::bot_bindings`:
@@ -1154,7 +1234,9 @@ impl ChatWorkspace {
         runtime: Option<tokio::runtime::Handle>,
         initial_cwd: String,
         project_name: Option<String>,
+        agent_host_enabled: bool,
     ) -> Self {
+        let backend: Arc<dyn ChatBackend> = Arc::new(ChatBackendRouter::new(agent_host_enabled));
         let (tx, rx) = flume::unbounded::<BackendMessage>();
         let cap_filter = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter MCP servers and skills")
@@ -1241,6 +1323,9 @@ impl ChatWorkspace {
             follow_loops: Vec::new(),
             bot_thread_activities: Vec::new(),
             bots_view: None,
+            backend,
+            host_snapshot: HostSnapshot::default(),
+            hot_data_dir: hot_checkpoint::default_data_dir(),
         };
         workspace.add_session(window, cx, false, 0);
 

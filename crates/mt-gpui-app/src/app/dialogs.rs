@@ -1,19 +1,16 @@
 //! Menus, context menus and modal dialogs built on `mt_gpui_ui`.
 
-mod settings_view;
-pub(crate) use settings_view::SETTINGS_PANEL_W;
-
 use gpui::{
-    canvas, div, px, AnyElement, ClickEvent, Context, FontWeight, Hsla, IntoElement, MouseButton,
+    canvas, div, px, AnyElement, ClickEvent, Context, FontWeight, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, SharedString, Window,
 };
 use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
-use mt_core::types::{CloseAnswer, DefaultSurface};
+use mt_core::types::CloseAnswer;
 use mt_gpui_chat::model::continuation::{has_full_context, ContinuationMode};
 use mt_gpui_shell::update::UpdatePrompt;
 use mt_gpui_theme::gpui_compat::themed_input;
-use mt_gpui_theme::{Color, GraphiteTheme};
+use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::{h_stack, v_stack, Button, ButtonKind, Callout, FormField, Hairline, ModalShell, Tone};
 
 use crate::actions;
@@ -25,31 +22,8 @@ use crate::updates;
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Shared helpers (also consumed by settings_view)
+// Shared helpers
 // ---------------------------------------------------------------------------
-
-fn format_setting_number(value: f64) -> String {
-    if value.is_finite() && value.fract() == 0.0 {
-        format!("{value:.0}")
-    } else {
-        format!("{value:.1}")
-    }
-}
-
-fn surface_key(surface: DefaultSurface) -> &'static str {
-    match surface {
-        DefaultSurface::Chat => "chat",
-        DefaultSurface::Tui => "tui",
-    }
-}
-
-pub(super) fn capability_label(supported: bool) -> &'static str {
-    if supported { "supported" } else { "unsupported" }
-}
-
-fn on_accent(theme: &GraphiteTheme) -> Hsla {
-    if theme.scheme.is_dark() { Color::hex(0x101114).to_hsla() } else { Color::hex(0xffffff).to_hsla() }
-}
 
 fn segmented_choice_chip<F>(
     theme: &GraphiteTheme,
@@ -82,24 +56,6 @@ where
         })
         .into_any_element()
 }
-
-fn pill_group(theme: &GraphiteTheme, items: Vec<AnyElement>, wrap: bool) -> AnyElement {
-    h_stack(2.)
-        .p(px(2.)).rounded(px(theme.metrics.radius_lg))
-        .bg(theme.canvas.to_hsla()).border_1().border_color(theme.rule.to_hsla())
-        .when(wrap, |el| el.flex_wrap())
-        .children(items)
-        .into_any_element()
-}
-
-fn segmented_pill_group(theme: &GraphiteTheme, items: Vec<AnyElement>) -> AnyElement {
-    pill_group(theme, items, false)
-}
-
-fn wrapping_pill_group(theme: &GraphiteTheme, items: Vec<AnyElement>) -> AnyElement {
-    pill_group(theme, items, true)
-}
-
 
 // ---------------------------------------------------------------------------
 // Text prompt helpers
@@ -234,27 +190,6 @@ impl AppView {
         track.into_any_element()
     }
 
-    fn slider_control(
-        &self,
-        theme: &GraphiteTheme,
-        track_key: &'static str,
-        spec_id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(spec) = menu_ui::slider_spec(spec_id) else {
-            return div().into_any_element();
-        };
-        let value = menu_ui::slider_value(spec_id, &self.settings).unwrap_or(spec.min);
-        self.render_slider_track(
-            theme,
-            format!("slider-{track_key}"),
-            track_key.to_string(),
-            spec_id.to_string(),
-            spec.fraction(value).clamp(0.0, 1.0),
-            None,
-            cx,
-        )
-    }
 
     pub(super) fn render_menu_overlay(
         &mut self,
@@ -352,11 +287,6 @@ impl AppView {
                         cx.stop_propagation();
                         let items = this.gear_menu_items();
                         match menu_ui::activate_at(&items, &mut this.menu_nav, depth, row) {
-                            MenuOutcome::Pick { id, action: _ } if id == "settings.panel" => {
-                                this.menu_open = false;
-                                this.settings_open = true; this.clear_orch_overlay(cx);
-                                cx.notify();
-                            }
                             MenuOutcome::Pick { id, action } => {
                                 this.apply_menu_effect(actions::menu_effect_for(&id, action), window, cx);
                             }
@@ -807,18 +737,4 @@ mod tests {
         assert!(!looks_absolute("C:"));
     }
 
-    #[test]
-    fn setting_numbers_drop_trailing_zeroes() {
-        assert_eq!(format_setting_number(14.0), "14");
-        assert_eq!(format_setting_number(14.5), "14.5");
-        assert_eq!(format_setting_number(f64::NAN), "NaN");
-    }
-
-    #[test]
-    fn surface_and_capability_labels_stay_stable() {
-        assert_eq!(surface_key(DefaultSurface::Chat), "chat");
-        assert_eq!(surface_key(DefaultSurface::Tui), "tui");
-        assert_eq!(capability_label(true), "supported");
-        assert_eq!(capability_label(false), "unsupported");
-    }
 }

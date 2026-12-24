@@ -457,6 +457,10 @@ impl ChatWorkspace {
             loading_history: false,
             file_index_cwd: None,
             deferred_restore: false,
+            last_applied_seq: 0,
+            host_epoch: 0,
+            instance_id: None,
+            hot_live: false,
         });
         self.sessions.len() - 1
     }
@@ -1098,6 +1102,10 @@ impl ChatWorkspace {
                 slot.workflow_step_live = false;
                 slot.opening = false;
                 slot.pid = None;
+                slot.last_applied_seq = 0;
+                slot.host_epoch = 0;
+                slot.instance_id = None;
+                slot.hot_live = false;
                 slot.loading_history = false;
                 slot.history_generation = slot.history_generation.wrapping_add(1);
                 slot._subscription = subscription;
@@ -1111,6 +1119,7 @@ impl ChatWorkspace {
             });
             self.emit_active_session(cx);
             cx.notify();
+            self.cleanup_hot_checkpoint(&target.tab_id);
             return Some(target);
         }
         let removed = self.sessions.remove(index);
@@ -1126,6 +1135,7 @@ impl ChatWorkspace {
             self.panel = None;
         }
         cx.notify();
+        self.cleanup_hot_checkpoint(&target.tab_id);
         Some(target)
     }
 
@@ -1541,7 +1551,7 @@ impl ChatWorkspace {
         });
     }
 
-    fn bot_binding_event(slot: &SessionSlot) -> Option<ChatWorkspaceEvent> {
+    pub(super) fn bot_binding_event(slot: &SessionSlot) -> Option<ChatWorkspaceEvent> {
         let bot_id = slot.state.bot_id.clone()?;
         Some(ChatWorkspaceEvent::PersistBotBinding {
             bot_id,
@@ -1593,6 +1603,7 @@ impl ChatWorkspace {
                 if first.state.started && !(first.workflow_step && first.workflow_step_live) {
                     self.spawn_close(&first.state.tab_id.clone(), "closed");
                 }
+                self.cleanup_hot_checkpoint(&first.state.tab_id);
                 if first.last_bot_activity != Some((false, false)) {
                     if let Some(bot_id) = first.state.bot_id.clone() {
                         self.bot_thread_activities.push(BotThreadActivityEvent {
@@ -1629,6 +1640,10 @@ impl ChatWorkspace {
                 slot.workflow_step_live = false;
                 slot.opening = false;
                 slot.pid = None;
+                slot.last_applied_seq = 0;
+                slot.host_epoch = 0;
+                slot.instance_id = None;
+                slot.hot_live = false;
                 slot.loading_history = false;
                 slot.history_generation = slot.history_generation.wrapping_add(1);
                 slot._subscription = subscription;
@@ -1725,6 +1740,7 @@ impl ChatWorkspace {
         if !record.cwd.is_empty() {
             self.selected_cwd = record.cwd.clone();
         }
+        let hot_plan = self.hot_plan_for(&record.id);
         self.add_session(
             window,
             cx,
@@ -1732,46 +1748,76 @@ impl ChatWorkspace {
             record.side_ordinal.unwrap_or(0) as usize,
         );
         let index = self.sessions.len() - 1;
-        self.sessions[index].state.apply_persisted(record);
-        super::session_rules::clear_persisted_pi_model(&mut self.sessions[index].state);
-        self.sessions[index].state.tab_id = record.id.clone();
-        if record.side == Some(true) && self.sessions[index].state.side_parent.is_none() {
-            self.sessions[index].state.side_parent = side_parent_from_tab_id(&record.id);
-        }
-        {
-            let tab_id = record.id.clone();
-            let mut unreadable = false;
-            let raw = match mt_core::chat_delivery::read(&tab_id) {
-                Some(value) => Some(value),
-                None => {
-                    let exists = mt_core::chat_delivery::ledger_path(&tab_id)
-                        .is_some_and(|path| path.exists());
-                    if exists && record.chat_delivery_ledger.is_none() {
-                        unreadable = true;
+        if let Some(plan) = hot_plan.as_ref() {
+            let mut effective = record.clone();
+            effective.chat_delivery_ledger = None;
+            self.sessions[index].state.apply_persisted(&effective);
+            super::session_rules::clear_persisted_pi_model(&mut self.sessions[index].state);
+            self.sessions[index].state.tab_id = record.id.clone();
+            if record.side == Some(true) && self.sessions[index].state.side_parent.is_none() {
+                self.sessions[index].state.side_parent = side_parent_from_tab_id(&record.id);
+            }
+            let raw = mt_core::chat_delivery::read(&record.id)
+                .or_else(|| record.chat_delivery_ledger.clone());
+            self.sessions[index].state.restore_delivery_live(raw.as_ref());
+            super::hot_checkpoint::apply_base_state(
+                &mut self.sessions[index].state,
+                agent,
+                plan,
+                record.conversation_id.as_deref(),
+            );
+            let slot = &mut self.sessions[index];
+            slot.last_applied_seq = plan.attach_after_seq;
+            slot.host_epoch = plan.host_epoch;
+            slot.instance_id = Some(plan.summary.instance_id.clone());
+            slot.hot_live = true;
+            slot.pid = Some(plan.summary.pid);
+            slot.opening = true;
+            slot.deferred_restore = false;
+        } else {
+            self.sessions[index].state.apply_persisted(record);
+            super::session_rules::clear_persisted_pi_model(&mut self.sessions[index].state);
+            self.sessions[index].state.tab_id = record.id.clone();
+            if record.side == Some(true) && self.sessions[index].state.side_parent.is_none() {
+                self.sessions[index].state.side_parent = side_parent_from_tab_id(&record.id);
+            }
+            {
+                let tab_id = record.id.clone();
+                let mut unreadable = false;
+                let raw = match mt_core::chat_delivery::read(&tab_id) {
+                    Some(value) => Some(value),
+                    None => {
+                        let exists = mt_core::chat_delivery::ledger_path(&tab_id)
+                            .is_some_and(|path| path.exists());
+                        if exists && record.chat_delivery_ledger.is_none() {
+                            unreadable = true;
+                        }
+                        record.chat_delivery_ledger.clone()
                     }
-                    record.chat_delivery_ledger.clone()
+                };
+                let proven = if raw.as_ref().is_some_and(ledger_has_open_sends) {
+                    let home = mt_core::paths::home_dir();
+                    Self::proven_ids_for(&self.sessions[index].state, &home)
+                } else {
+                    HashSet::new()
+                };
+                let report = self.sessions[index]
+                    .state
+                    .restore_delivery(raw.as_ref(), unreadable, &proven);
+                if report.unreadable {
+                    self.sessions[index].state.add_system(
+                        "Could not read the saved delivery ledger for this tab; unconfirmed messages may be missing.",
+                    );
                 }
-            };
-            let proven = if raw.as_ref().is_some_and(ledger_has_open_sends) {
-                let home = mt_core::paths::home_dir();
-                Self::proven_ids_for(&self.sessions[index].state, &home)
-            } else {
-                HashSet::new()
-            };
-            let report = self.sessions[index]
-                .state
-                .restore_delivery(raw.as_ref(), unreadable, &proven);
-            if report.unreadable {
-                self.sessions[index].state.add_system(
-                    "Could not read the saved delivery ledger for this tab; unconfirmed messages may be missing.",
-                );
+                for attempt in &report.unconfirmed {
+                    self.sessions[index].state.add_system(format!(
+                        "Not confirmed after the restart: {}",
+                        attempt.text
+                    ));
+                }
             }
-            for attempt in &report.unconfirmed {
-                self.sessions[index].state.add_system(format!(
-                    "Not confirmed after the restart: {}",
-                    attempt.text
-                ));
-            }
+            super::hot_checkpoint::remove(&self.hot_data_dir, &record.id);
+            self.sessions[index].deferred_restore = true;
         }
         let view = self.sessions[index].view.clone();
         self.sessions[index]._subscription = Self::subscribe_slot_view(&view, record.id.clone(), cx);
@@ -1781,13 +1827,170 @@ impl ChatWorkspace {
                 .view
                 .update(cx, |view, cx| view.set_composer_draft(&draft, window, cx));
         }
-        self.sessions[index].snapshot = self.sessions[index].state.snapshot();
-        self.sessions[index].deferred_restore = true;
         self.sync_session(index, cx);
+        if let Some(plan) = hot_plan {
+            self.spawn_hot_attach(index, plan.attach_after_seq, cx);
+        }
         cx.notify();
     }
 
+    pub(super) fn refresh_host_snapshot(&mut self) {
+        self.host_snapshot = self.backend.host_snapshot().unwrap_or_default();
+    }
+
+    pub(super) fn hot_plan_for(
+        &self,
+        tab_id: &str,
+    ) -> Option<super::hot_checkpoint::HotRecoveryPlan> {
+        if !self.backend.is_remote() {
+            return None;
+        }
+        let summary = self.host_snapshot.sessions.get(tab_id)?;
+        let plan = super::hot_checkpoint::plan_recovery(
+            &self.hot_data_dir,
+            self.host_snapshot.host_epoch,
+            summary,
+        );
+        (plan.level != super::hot_checkpoint::HotRecoveryLevel::Level4Cold).then_some(plan)
+    }
+
+    pub(super) fn cold_open_spec(&mut self, index: usize) -> ChatProcessSpec {
+        let tab_id = self.sessions[index].state.tab_id.clone();
+        let agent = self.sessions[index].state.agent;
+        let cwd = self.sessions[index].state.cwd.clone();
+        let stored_ok = self.sessions[index]
+            .state
+            .conversation_id
+            .as_deref()
+            .is_some_and(|id| resumable_conversation(agent, &cwd, id));
+        if stored_ok {
+            return self.sessions[index].state.restart_spec(&tab_id, None);
+        }
+        let fresh = new_session_id();
+        self.sessions[index].state.session_file = None;
+        if agent == AgentKind::Codex {
+            self.sessions[index].state.conversation_id = None;
+        } else {
+            self.sessions[index].state.conversation_id = Some(fresh.clone());
+        }
+        super::session_rules::fresh_spec_from_state(
+            &self.sessions[index].state,
+            &tab_id,
+            &fresh,
+        )
+    }
+
+    pub(super) fn write_hot_checkpoint(&self, index: usize) {
+        if !self.backend.is_remote() {
+            return;
+        }
+        let Some(slot) = self.sessions.get(index) else {
+            return;
+        };
+        if !slot.hot_live || !slot.state.is_running() {
+            return;
+        }
+        let checkpoint = super::hot_checkpoint::HotCheckpointV1::capture(
+            slot.host_epoch,
+            slot.instance_id.clone().unwrap_or_default(),
+            slot.last_applied_seq,
+            &slot.state,
+        );
+        if let Err(error) = super::hot_checkpoint::save(&self.hot_data_dir, &checkpoint) {
+            mt_core::log::log("chat", "hot checkpoint write failed", Some(&error));
+        }
+    }
+
+    pub fn flush_hot_checkpoints(&mut self) {
+        for index in 0..self.sessions.len() {
+            self.write_hot_checkpoint(index);
+        }
+    }
+
+    pub fn clear_hot_checkpoints(&self) {
+        for slot in &self.sessions {
+            super::hot_checkpoint::remove(&self.hot_data_dir, &slot.state.tab_id);
+        }
+    }
+
+    pub(super) fn cleanup_hot_checkpoint(&self, tab_id: &str) {
+        super::hot_checkpoint::remove(&self.hot_data_dir, tab_id);
+    }
+
+    pub fn disconnect_backend(&mut self) {
+        self.backend.disconnect();
+    }
+
+    pub fn shutdown_all_backend(&mut self) {
+        self.backend.shutdown_all();
+    }
+
+    pub fn backend_arc(&self) -> Arc<dyn ChatBackend> {
+        Arc::clone(&self.backend)
+    }
+
     /// Replace the chat workspace's sessions with persisted records.
+    pub fn has_live_non_project_session(&self) -> bool {
+        self.sessions.iter().any(|slot| {
+            slot.state.bot_id.is_some() || slot.worker_id.is_some() || slot.workflow_step
+        })
+    }
+
+    fn preserved_ids_on_restore(&self, reused_ids: &HashSet<&str>) -> HashSet<String> {
+        let mut preserved: HashSet<String> = self
+            .sessions
+            .iter()
+            .filter(|slot| {
+                (slot.state.bot_id.is_some() || slot.worker_id.is_some() || slot.workflow_step)
+                    && !reused_ids.contains(slot.state.tab_id.as_str())
+            })
+            .map(|slot| slot.state.tab_id.clone())
+            .collect();
+        let side_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|slot| {
+                !reused_ids.contains(slot.state.tab_id.as_str())
+                    && slot
+                        .state
+                        .side_parent
+                        .as_deref()
+                        .is_some_and(|parent| preserved.contains(parent))
+            })
+            .map(|slot| slot.state.tab_id.clone())
+            .collect();
+        preserved.extend(side_ids);
+        preserved
+    }
+
+    fn prepare_restored_record_start(
+        &mut self,
+        record: &PersistedChatSession,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, ChatProcessSpec)> {
+        let index = self.session_index(&record.id)?;
+        if self.sessions[index].hot_live {
+            return None;
+        }
+        let history_conv = record
+            .conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let tab_id = self.sessions[index].state.tab_id.clone();
+        let spec = self.cold_open_spec(index);
+        if let Some(conversation) = history_conv {
+            if self.sessions[index].state.conversation_id.as_deref()
+                == Some(conversation.as_str())
+            {
+                self.spawn_history_restore(index, conversation, cx);
+            }
+        }
+        self.sync_session(index, cx);
+        Some((tab_id, spec))
+    }
+
     pub fn restore_sessions(
         &mut self,
         window: &mut Window,
@@ -1795,44 +1998,55 @@ impl ChatWorkspace {
         records: &[PersistedChatSession],
     ) {
         let reused_ids: HashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+        let preserved_ids = self.preserved_ids_on_restore(&reused_ids);
         let closing: Vec<(String, Option<u32>)> = self
             .sessions
             .iter()
             .filter(|slot| {
                 (slot.state.started || slot.opening)
                     && !reused_ids.contains(slot.state.tab_id.as_str())
+                    && !preserved_ids.contains(slot.state.tab_id.as_str())
             })
             .map(|slot| (slot.state.tab_id.clone(), slot.pid))
             .collect();
         if !closing.is_empty() && !self.smoke {
+            let backend = Arc::clone(&self.backend);
+            let for_cleanup = closing.clone();
             if let Some(handle) = self.runtime.clone() {
                 handle.spawn_blocking(move || {
                     for (tab_id, pid) in closing {
-                        match pid {
-                            Some(pid) => {
-                                let _ = mt_core::chat_process::close_and_wait_if_pid(
-                                    &tab_id, pid, "restored",
-                                );
-                            }
-                            None => {
-                                let _ = mt_core::chat_process::close_and_wait(&tab_id, "restored");
-                            }
-                        }
+                        let _ = backend.close_if_pid(&tab_id, pid, "restored");
                     }
                 });
+            } else {
+                for (tab_id, pid) in closing {
+                    let _ = self.backend.close_if_pid(&tab_id, pid, "restored");
+                }
+            }
+            for (tab_id, _) in for_cleanup {
+                self.cleanup_hot_checkpoint(&tab_id);
             }
         }
-        self.sessions.clear();
-        self.follow_loops.clear();
-        self.follow_sends.clear();
+        self.sessions
+            .retain(|slot| preserved_ids.contains(slot.state.tab_id.as_str()));
+        self.follow_loops
+            .retain(|id| preserved_ids.contains(id.as_str()));
+        self.follow_sends
+            .retain(|send| preserved_ids.contains(send.tab_id.as_str()));
         if records.is_empty() {
-            self.add_session(window, cx, false, 0);
+            if self.sessions.is_empty() {
+                self.add_session(window, cx, false, 0);
+            }
         } else {
             for record in records {
                 self.restore_session(window, cx, record);
             }
         }
-        self.active = 0;
+        self.active = self
+            .sessions
+            .iter()
+            .position(|slot| reused_ids.contains(slot.state.tab_id.as_str()))
+            .unwrap_or(0);
         cx.notify();
     }
 
@@ -1846,53 +2060,16 @@ impl ChatWorkspace {
         records: &[PersistedChatSession],
         active_id: Option<&str>,
     ) {
+        self.refresh_host_snapshot();
         self.restore_sessions(window, cx, records);
         if records.is_empty() {
             return;
         }
         let mut starts = Vec::new();
         for record in records {
-            let Some(index) = self.session_index(&record.id) else {
-                continue;
-            };
-            let agent = self.sessions[index].state.agent;
-            let history_conv = record
-                .conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string);
-            let tab_id = self.sessions[index].state.tab_id.clone();
-            let stored_ok = self.sessions[index]
-                .state
-                .conversation_id
-                .as_deref()
-                .is_some_and(|id| resumable_conversation(agent, &record.cwd, id));
-            let spec = if stored_ok {
-                self.sessions[index].state.restart_spec(&tab_id, None)
-            } else {
-                let fresh = new_session_id();
-                self.sessions[index].state.session_file = None;
-                if agent == AgentKind::Codex {
-                    self.sessions[index].state.conversation_id = None;
-                } else {
-                    self.sessions[index].state.conversation_id = Some(fresh.clone());
-                }
-                super::session_rules::fresh_spec_from_state(
-                    &self.sessions[index].state,
-                    &tab_id,
-                    &fresh,
-                )
-            };
-            if let Some(conversation) = history_conv {
-                if self.sessions[index].state.conversation_id.as_deref()
-                    == Some(conversation.as_str())
-                {
-                    self.spawn_history_restore(index, conversation, cx);
-                }
+            if let Some(start) = self.prepare_restored_record_start(record, cx) {
+                starts.push(start);
             }
-            self.sync_session(index, cx);
-            starts.push((tab_id, spec));
         }
         if let Some(active_id) = active_id {
             if let Some(index) = self.session_index(active_id) {
@@ -1910,6 +2087,34 @@ impl ChatWorkspace {
                 if active_tab_id.as_deref() == Some(tab_id.as_str()) {
                     self.spawn_open(tab_id, spec);
                 }
+            }
+        }
+        self.emit_active_session(cx);
+        cx.notify();
+    }
+
+    /// Restore and start a single project chat record without replacing or
+    /// closing sessions already living in the workspace (such as Bot, worker,
+    /// or workflow step chats).
+    pub fn restore_and_start_one_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        record: &PersistedChatSession,
+    ) {
+        self.refresh_host_snapshot();
+        if self.session_index(&record.id).is_some() {
+            self.focus_session(&record.id, cx);
+            return;
+        }
+        self.restore_session(window, cx, record);
+        let Some(index) = self.session_index(&record.id) else {
+            return;
+        };
+        self.active = index;
+        if let Some((tab_id, spec)) = self.prepare_restored_record_start(record, cx) {
+            if !self.smoke {
+                self.spawn_open(tab_id, spec);
             }
         }
         self.emit_active_session(cx);
@@ -2016,6 +2221,7 @@ impl ChatWorkspace {
         if (removed.state.started || removed.opening) && !detach {
             self.spawn_close_slot(&removed.state.tab_id, removed.pid, true, "closed");
         }
+        self.cleanup_hot_checkpoint(&removed.state.tab_id);
         self.follow_loops.retain(|id| *id != removed.state.tab_id);
         if index < self.active {
             self.active = self.active.saturating_sub(1);

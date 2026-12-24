@@ -82,40 +82,40 @@ const html = `<!doctype html>
 <div class="rv-covered" id="rv-covered"></div>
 <div class="rv-anchors" id="rv-anchors"></div>
 <div class="review-bubble" id="review-bubble" hidden>
-<div class="rb-head"><span class="rb-title" id="rb-title"></span><span class="rb-meta" id="rb-meta"></span><button id="rb-close" type="button" class="rb-close" title="取消 (Esc)" aria-label="取消评论">×</button></div>
-<textarea id="rb-text" rows="3" placeholder="写下修改意见…" aria-label="评论内容"></textarea>
-<div class="rb-actions"><span class="rb-hint">Ctrl+Enter 保存 · Esc 取消</span><button id="rb-save" type="button" class="rb-primary">保存</button></div>
+<div class="rb-head"><span class="rb-title" id="rb-title"></span><span class="rb-meta" id="rb-meta"></span><button id="rb-close" type="button" class="rb-close" title="Cancel (Esc)" aria-label="Cancel comment">×</button></div>
+<textarea id="rb-text" rows="3" placeholder="Write a comment…" aria-label="Comment text"></textarea>
+<div class="rb-actions"><span class="rb-hint">Ctrl+Enter to save · Esc to cancel</span><button id="rb-save" type="button" class="rb-primary">Save</button></div>
 </div>
 </div>
 </div>
 <aside class="review-panel" id="review-panel" aria-label="Review comments" hidden>
 <div class="rp-header">
 <div class="rp-title-row"><span class="rp-title">Reviews</span><span class="rp-total" id="rp-count">0</span></div>
-<div class="rp-file" id="rp-file" data-tone="muted">打开演示文稿后可识别文件</div>
-<input id="rp-file-hint" class="rp-file-hint" type="text" placeholder="文件路径或文件名（未匹配工作区时可选填）" aria-label="文件路径或文件名" autocomplete="off" spellcheck="false" hidden>
+<div class="rp-file" id="rp-file" data-tone="muted">Open a presentation to identify the file</div>
+<input id="rp-file-hint" class="rp-file-hint" type="text" placeholder="File path or name (optional when unmatched)" aria-label="File path or name" autocomplete="off" spellcheck="false" hidden>
 <div class="rp-target-row">
-<select id="rp-terminal" aria-label="发送目标"></select>
-<button id="rp-refresh-targets" type="button" class="icon" title="刷新会话与终端列表" aria-label="刷新发送目标"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+<select id="rp-terminal" aria-label="Send target"></select>
+<button id="rp-refresh-targets" type="button" class="icon" title="Refresh chats and terminals" aria-label="Refresh send targets"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
 </div>
-<button id="rp-send-all" type="button" class="rp-send">发送待处理 (0)</button>
+<button id="rp-send-all" type="button" class="rp-send">Send pending (0)</button>
 <div class="rp-status" id="rp-status" role="status" hidden></div>
 </div>
 <div class="rp-filters">
-<div class="rp-seg" role="group" aria-label="按页筛选">
-<button type="button" data-filter-slide="current" aria-pressed="true">当前页</button>
-<button type="button" data-filter-slide="all" aria-pressed="false">全部</button>
+<div class="rp-seg" role="group" aria-label="Filter by slide">
+<button type="button" data-filter-slide="current" aria-pressed="true">Current slide</button>
+<button type="button" data-filter-slide="all" aria-pressed="false">All</button>
 </div>
-<div class="rp-seg" role="group" aria-label="按状态筛选">
-<button type="button" data-filter-status="pending" aria-pressed="true">待发送 (0)</button>
-<button type="button" data-filter-status="sent" aria-pressed="false">已发送 (0)</button>
-<button type="button" data-filter-status="any" aria-pressed="false">全部 (0)</button>
+<div class="rp-seg" role="group" aria-label="Filter by status">
+<button type="button" data-filter-status="pending" aria-pressed="true">Pending (0)</button>
+<button type="button" data-filter-status="sent" aria-pressed="false">Sent (0)</button>
+<button type="button" data-filter-status="any" aria-pressed="false">All (0)</button>
 </div>
 </div>
 <div class="rp-tools">
-<label class="rp-toggle"><input id="rp-show-sent" type="checkbox">画布显示已发送</label>
+<label class="rp-toggle"><input id="rp-show-sent" type="checkbox">Show sent on canvas</label>
 <div class="rp-batch">
-<button id="rp-resolve-sent" type="button" class="rp-link" disabled>全部标为已解决 (0)</button>
-<button id="rp-clear-resolved" type="button" class="rp-link" disabled>清空已解决 (0)</button>
+<button id="rp-resolve-sent" type="button" class="rp-link" disabled>Resolve all sent (0)</button>
+<button id="rp-clear-resolved" type="button" class="rp-link" disabled>Clear resolved (0)</button>
 </div>
 </div>
 <div class="rp-list" id="rp-list"></div>

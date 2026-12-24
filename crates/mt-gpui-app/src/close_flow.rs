@@ -33,12 +33,7 @@ pub struct CloseOption {
 
 impl CloseOption {
     fn new(label: &str, answer: CloseAnswer, primary: bool, danger: bool) -> Self {
-        Self {
-            label: label.to_string(),
-            answer,
-            primary,
-            danger,
-        }
+        Self { label: label.to_string(), answer, primary, danger }
     }
 }
 
@@ -56,17 +51,13 @@ pub struct ClosePrompt {
 }
 
 impl ClosePrompt {
-    pub fn option_for(&self, answer: CloseAnswer) -> Option<&CloseOption> {
-        self.options.iter().find(|o| o.answer == answer)
-    }
+    pub fn option_for(&self, answer: CloseAnswer) -> Option<&CloseOption> { self.options.iter().find(|o| o.answer == answer) }
 }
 
 /// Build the 0.9.9 close prompt. `None` means nothing is running, so the window
 /// can close immediately with the daemon sessions kept alive.
 pub fn close_prompt(running_terminals: usize, working_answers: usize) -> Option<ClosePrompt> {
-    if running_terminals == 0 && working_answers == 0 {
-        return None;
-    }
+    if running_terminals == 0 && working_answers == 0 { return None; }
     if running_terminals == 0 {
         let answer_word = if working_answers == 1 {
             "An answer is".to_string()
@@ -117,6 +108,32 @@ pub fn close_prompt(running_terminals: usize, working_answers: usize) -> Option<
     })
 }
 
+/// Build the close prompt: an active agent host asks quit-vs-keep-background,
+/// otherwise the existing terminal/answer prompt applies.
+pub fn close_prompt_with_host(running: usize, working: usize, agent_host: bool) -> Option<ClosePrompt> {
+    if !agent_host { return close_prompt(running, working); }
+    let mut note = String::from(
+        "The background agent host (mt-agent-host) is running. Keep running in background closes this window and leaves the host and its background tasks running; Quit completely stops the agent host, background tasks and terminals.",
+    );
+    if running == 1 { note.push_str(" A terminal is also running."); }
+    else if running > 1 { note.push_str(&format!(" {running} terminals are also running.")); }
+    if working == 1 { note.push_str(" A chat answer is still being written."); }
+    else if working > 1 { note.push_str(&format!(" {working} chat answers are still being written.")); }
+    Some(ClosePrompt {
+        title: "Quit completely or keep running in background?".to_string(),
+        note,
+        options: vec![
+            CloseOption::new("Keep running in background", CloseAnswer::Keep, true, false),
+            CloseOption::new("Quit completely", CloseAnswer::Kill, false, true),
+            CloseOption::new("Cancel", CloseAnswer::Cancel, false, false),
+        ],
+        running_terminals: running, working_answers: working,
+    })
+}
+
+/// Smoke and headless launches never block window close on a prompt.
+pub fn skip_close_prompt(smoke: bool, headless: bool) -> bool { smoke || headless }
+
 /// What a close decision means for the session state and the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseAction {
@@ -156,13 +173,9 @@ pub struct CloseController {
 }
 
 impl CloseController {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
-    pub fn claim_close(&mut self) -> CloseAsk {
-        self.claim_close_at(Instant::now())
-    }
+    pub fn claim_close(&mut self) -> CloseAsk { self.claim_close_at(Instant::now()) }
 
     pub fn claim_close_at(&mut self, now: Instant) -> CloseAsk {
         if self.closing {
@@ -182,27 +195,18 @@ impl CloseController {
 
     /// Record that the close was agreed to, so the next request closes instead
     /// of asking again.
-    pub fn allow_close(&mut self) {
-        self.closing = true;
-    }
+    pub fn allow_close(&mut self) { self.closing = true; }
 
     /// Cancel: forget the question so the next X asks again.
-    pub fn release_close(&mut self) {
-        self.closing = false;
-        self.asked_at = None;
-    }
+    pub fn release_close(&mut self) { self.closing = false; self.asked_at = None; }
 
-    pub fn is_closing(&self) -> bool {
-        self.closing
-    }
+    pub fn is_closing(&self) -> bool { self.closing }
 }
 
 /// Whether this launch participates in single-instance locking at all.
 /// Smoke, headless and fixture launches are isolated test runs and must never
 /// steal focus from (or exit because of) a real instance.
-pub fn uses_single_instance(smoke: bool, headless: bool, fixture: bool) -> bool {
-    !smoke && !headless && !fixture
-}
+pub fn uses_single_instance(smoke: bool, headless: bool, fixture: bool) -> bool { !smoke && !headless && !fixture }
 
 /// Result of the launch-time single-instance gate.
 pub enum SingleInstanceOutcome {
@@ -224,15 +228,10 @@ pub fn acquire_single_instance(
     fixture: bool,
     data_dir: &Path,
 ) -> SingleInstanceOutcome {
-    if !uses_single_instance(smoke, headless, fixture) {
-        return SingleInstanceOutcome::Skip;
-    }
+    if !uses_single_instance(smoke, headless, fixture) { return SingleInstanceOutcome::Skip; }
     match single_instance::claim(data_dir) {
         Instance::First(guard) => SingleInstanceOutcome::First(guard),
-        Instance::AlreadyRunning => {
-            let _ = single_instance::signal_existing(data_dir);
-            SingleInstanceOutcome::ActivateExisting
-        }
+        Instance::AlreadyRunning => { let _ = single_instance::signal_existing(data_dir); SingleInstanceOutcome::ActivateExisting }
     }
 }
 
@@ -385,5 +384,71 @@ mod tests {
         let b = acquire_single_instance(false, false, false, &dir_b);
         assert!(matches!(a, SingleInstanceOutcome::First(_)));
         assert!(matches!(b, SingleInstanceOutcome::First(_)));
+    }
+
+    #[test]
+    fn agent_host_prompt_offers_keep_background_quit_and_cancel() {
+        let prompt = close_prompt_with_host(0, 0, true).expect("host prompt");
+        assert_eq!(prompt.title, "Quit completely or keep running in background?");
+        assert!(prompt.note.contains("mt-agent-host"));
+        let labels: Vec<&str> = prompt.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Keep running in background", "Quit completely", "Cancel"]
+        );
+        assert!(prompt.options[0].primary);
+        assert_eq!(prompt.options[0].answer, CloseAnswer::Keep);
+        assert!(prompt.options[1].danger);
+        assert_eq!(prompt.options[1].answer, CloseAnswer::Kill);
+        assert_eq!(prompt.options[2].answer, CloseAnswer::Cancel);
+        assert_eq!(
+            close_action(prompt.options[0].answer),
+            CloseAction::KeepAndClose
+        );
+        assert_eq!(
+            close_action(prompt.options[1].answer),
+            CloseAction::KillAndClose
+        );
+        assert_eq!(close_action(prompt.options[2].answer), CloseAction::Cancel);
+    }
+
+    #[test]
+    fn agent_host_prompt_mentions_terminals_and_answers() {
+        let prompt = close_prompt_with_host(2, 1, true).expect("host prompt");
+        assert!(prompt.note.contains("2 terminals are also running."));
+        assert!(prompt.note.contains("A chat answer is still being written."));
+        assert_eq!(prompt.running_terminals, 2);
+        assert_eq!(prompt.working_answers, 1);
+        let singular = close_prompt_with_host(1, 3, true).expect("host prompt");
+        assert!(singular.note.contains("A terminal is also running."));
+        assert!(singular.note.contains("3 chat answers are still being written."));
+    }
+
+    #[test]
+    fn no_agent_host_keeps_existing_prompt_rules() {
+        assert!(close_prompt_with_host(0, 0, false).is_none());
+        assert_eq!(
+            close_prompt_with_host(2, 1, false),
+            close_prompt(2, 1)
+        );
+    }
+
+    #[test]
+    fn smoke_and_headless_skip_the_close_prompt() {
+        assert!(skip_close_prompt(true, false));
+        assert!(skip_close_prompt(false, true));
+        assert!(skip_close_prompt(true, true));
+        assert!(!skip_close_prompt(false, false));
+    }
+
+    #[test]
+    fn cancel_releases_controller_for_next_ask() {
+        let mut controller = CloseController::new();
+        let prompt = close_prompt_with_host(0, 0, true).expect("host prompt");
+        assert_eq!(controller.claim_close(), CloseAsk::Ask);
+        assert_eq!(close_action(CloseAnswer::Cancel), CloseAction::Cancel);
+        assert_eq!(prompt.options.last().map(|o| o.answer), Some(CloseAnswer::Cancel));
+        controller.release_close();
+        assert_eq!(controller.claim_close(), CloseAsk::Ask);
     }
 }

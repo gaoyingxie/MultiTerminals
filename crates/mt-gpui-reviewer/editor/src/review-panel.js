@@ -10,20 +10,20 @@ const element = (tag, className, text) => {
 }
 
 const TYPE_NAME = { shape: 'Shape', picture: 'Picture', table: 'Table', chart: 'Chart', group: 'Group', unknown: 'Element' }
-const KIND_TAG = { chat: '对话', terminal: '终端', new: '新建' }
+const KIND_TAG = { chat: 'Chat', terminal: 'Terminal', new: 'New' }
 
-/** `[对话] Greeting · claude (idle)`, `[终端] Claude Code (working)`, `[新建] Claude 对话`. */
+/** `[Chat] Greeting · claude (idle)`, `[Terminal] Claude Code (working)`, `[New] Claude Chat`. */
 function optionLabel(target) {
-  const tag = KIND_TAG[target.kind] ?? '目标'
+  const tag = KIND_TAG[target.kind] ?? 'Target'
   if (target.kind === 'chat') {
     const meta = []
     if (target.agent) meta.push(target.agent)
     if (target.state) meta.push(`(${target.state})`)
-    const name = target.title || target.agent || '对话'
+    const name = target.title || target.agent || 'Chat'
     return `[${tag}] ${name}${meta.length ? ` · ${meta.join(' ')}` : ''}`
   }
   if (target.kind === 'terminal') {
-    const name = (target.title && target.title !== '终端' ? target.title : null) || target.agent || target.title || '终端'
+    const name = (target.title && target.title !== 'Terminal' ? target.title : null) || target.agent || target.title || 'Terminal'
     return `[${tag}] ${name}${target.state ? ` (${target.state})` : ''}`
   }
   return `[${tag}] ${target.title || target.targetKey || ''}`
@@ -75,16 +75,16 @@ export function createReviewPanel({ root, store, state, actions }) {
       const path = state.identity?.relativePath || ''
       return { text: `✓ ${path}`, tone: 'ok', title: state.identity?.workspacePath ? `${state.identity.workspacePath}/${path}` : path }
     }
-    if (state.resolveState === 'resolving') return { text: '正在识别工作区文件…', tone: 'muted', title: '' }
-    if (state.resolveState === 'error') return { text: `无法连接工作区：${state.resolveError || '未知错误'}`, tone: 'error', title: '' }
+    if (state.resolveState === 'resolving') return { text: 'Identifying workspace file…', tone: 'muted', title: '' }
+    if (state.resolveState === 'error') return { text: `Could not connect to the workspace: ${state.resolveError || 'Unknown error'}`, tone: 'error', title: '' }
     if (state.resolveState === 'unmatched') {
       return {
-        text: '未在工作区找到匹配文件（可直接发送，或填写路径/文件名）',
+        text: 'No matching file found in the workspace (you can still send, or enter a path or file name)',
         tone: 'warn',
-        title: '未在当前工作区找到匹配文件；仍可发送，填写路径或文件名能让会话更准确地定位文件（评论仅本地保存）'
+        title: 'No matching file was found in this workspace. You can still send; entering a path or file name helps the chat locate the file more accurately (comments are stored locally only)'
       }
     }
-    if (state.resolveState === 'idle') return { text: '打开演示文稿后可识别文件', tone: 'muted', title: '' }
+    if (state.resolveState === 'idle') return { text: 'Open a presentation to identify the file', tone: 'muted', title: '' }
     return { text: '', tone: 'muted', title: '' }
   }
 
@@ -111,7 +111,7 @@ export function createReviewPanel({ root, store, state, actions }) {
       targetSignature = signature
       terminalSelect.replaceChildren()
       if (targets.length === 0) {
-        const option = element('option', '', state.targetsLoading ? '正在读取会话与终端…' : '未找到可发送的会话或终端')
+        const option = element('option', '', state.targetsLoading ? 'Loading chats and terminals…' : 'No chats or terminals available to send to')
         option.value = ''
         terminalSelect.append(option)
       } else {
@@ -125,21 +125,21 @@ export function createReviewPanel({ root, store, state, actions }) {
     const counts = statusCounts()
     const pending = counts.pending
     const hasFile = Boolean(state.identity?.relativePath) || state.resolveState === 'unmatched'
-    sendButton.textContent = `发送待处理 (${pending})`
+    sendButton.textContent = `Send pending (${pending})`
     sendButton.disabled = Boolean(state.sending) || pending === 0 || !hasFile || !state.targetKey
     sendButton.title = !hasFile
-      ? '未匹配到工作区文件，无法发送'
+      ? 'No matching workspace file; cannot send'
       : !state.targetKey
-        ? '请先选择发送目标'
-        : `把 ${pending} 条待发送评论发送到${targetLabel()}`
+        ? 'Choose a send target first'
+        : `Send ${pending} pending comment${pending === 1 ? '' : 's'} to ${targetLabel()}`
 
     showSentInput.checked = Boolean(state.showSentOnCanvas)
-    resolveSentButton.textContent = `全部标为已解决 (${counts.sent})`
+    resolveSentButton.textContent = `Resolve all sent (${counts.sent})`
     resolveSentButton.disabled = Boolean(state.sending) || counts.sent === 0
-    resolveSentButton.title = counts.sent === 0 ? '没有已发送、待验收的评论' : `把 ${counts.sent} 条已发送评论一键标为已解决`
-    clearResolvedButton.textContent = `清空已解决 (${counts.resolved})`
+    resolveSentButton.title = counts.sent === 0 ? 'No sent comments waiting for review' : `Mark ${counts.sent} sent comment${counts.sent === 1 ? '' : 's'} as resolved`
+    clearResolvedButton.textContent = `Clear resolved (${counts.resolved})`
     clearResolvedButton.disabled = counts.resolved === 0
-    clearResolvedButton.title = counts.resolved === 0 ? '没有已解决的评论可清除' : `从列表与存储中清除 ${counts.resolved} 条已解决评论`
+    clearResolvedButton.title = counts.resolved === 0 ? 'No resolved comments to clear' : `Remove ${counts.resolved} resolved comment${counts.resolved === 1 ? '' : 's'} from the list and storage`
 
     if (state.sendMessage) {
       statusLine.hidden = false
@@ -157,7 +157,7 @@ export function createReviewPanel({ root, store, state, actions }) {
     }
     for (const button of filterStatusButtons) {
       const value = button.dataset.filterStatus
-      button.textContent = `${value === 'any' ? '全部' : STATUS_LABEL[value] ?? value} (${counts[value] ?? 0})`
+      button.textContent = `${value === 'any' ? 'All' : STATUS_LABEL[value] ?? value} (${counts[value] ?? 0})`
       button.setAttribute('aria-pressed', String(value === state.filterStatus))
     }
   }
@@ -165,8 +165,8 @@ export function createReviewPanel({ root, store, state, actions }) {
   function targetLabel() {
     const target = (state.targets || []).find((candidate) => candidate.targetKey === state.targetKey)
     if (!target) return ''
-    const tag = KIND_TAG[target.kind] ?? '目标'
-    return `${tag}「${target.title || target.id}」`
+    const tag = KIND_TAG[target.kind] ?? 'Target'
+    return `${tag} "${target.title || target.id}"`
   }
 
   function excerptFor(comment) {
@@ -175,7 +175,7 @@ export function createReviewPanel({ root, store, state, actions }) {
       return text ? `"${text}"` : `${TYPE_NAME[comment.node.type] ?? 'Element'} · ${comment.node.name || comment.node.id || ''}`
     }
     const names = (comment.elements || []).slice(0, 3).map((node) => node.textPreview || node.name || node.type)
-    return names.filter(Boolean).length ? names.join(' · ') : '（区域）'
+    return names.filter(Boolean).length ? names.join(' · ') : '(region)'
   }
 
   /** Enters edit mode for a card and puts the caret in its textarea, ready to type. */
@@ -225,7 +225,7 @@ export function createReviewPanel({ root, store, state, actions }) {
 
     const head = element('div', 'rp-card-head')
     head.append(element('span', 'rp-num', `#${comment.number}`))
-    head.append(element('span', 'rp-slide', `第 ${comment.slideIndex + 1} 页`))
+    head.append(element('span', 'rp-slide', `Slide ${comment.slideIndex + 1}`))
     head.append(element('span', 'rp-mode', MODE_LABEL[comment.mode] ?? comment.mode))
     head.append(element('span', `rp-status rp-status-${comment.status}`, STATUS_LABEL[comment.status] ?? comment.status))
     card.append(head)
@@ -241,7 +241,7 @@ export function createReviewPanel({ root, store, state, actions }) {
       })
       card.append(editor)
       const editActions = element('div', 'rp-actions')
-      const save = element('button', 'rp-link rp-save', '保存')
+      const save = element('button', 'rp-link rp-save', 'Save')
       save.type = 'button'
       save.addEventListener('click', () => {
         const text = editingText.trim()
@@ -253,7 +253,7 @@ export function createReviewPanel({ root, store, state, actions }) {
         editingId = null
         render()
       })
-      const cancel = element('button', 'rp-link', '取消')
+      const cancel = element('button', 'rp-link', 'Cancel')
       cancel.type = 'button'
       cancel.addEventListener('click', () => {
         editingId = null
@@ -265,7 +265,7 @@ export function createReviewPanel({ root, store, state, actions }) {
     }
 
     card.append(element('div', 'rp-text', comment.text))
-    if (comment.elementChanged) card.append(element('div', 'rp-changed', '元素已变更（沿用旧位置）'))
+    if (comment.elementChanged) card.append(element('div', 'rp-changed', 'Element changed (using previous position)'))
 
     const row = element('div', 'rp-actions')
     const add = (label, handler, disabled = false) => {
@@ -276,11 +276,11 @@ export function createReviewPanel({ root, store, state, actions }) {
       row.append(button)
       return button
     }
-    add('定位', () => actions.locate(comment))
-    add('发送', () => actions.sendOne(comment), comment.status === STATUS.resolved || Boolean(state.sending))
-    add('编辑', () => beginEdit(comment))
-    add('删除', () => actions.remove(comment.id))
-    add(comment.status === STATUS.resolved ? '重开' : '标记解决', () => actions.toggleResolved(comment.id))
+    add('Locate', () => actions.locate(comment))
+    add('Send', () => actions.sendOne(comment), comment.status === STATUS.resolved || Boolean(state.sending))
+    add('Edit', () => beginEdit(comment))
+    add('Delete', () => actions.remove(comment.id))
+    add(comment.status === STATUS.resolved ? 'Reopen' : 'Mark resolved', () => actions.toggleResolved(comment.id))
     card.append(row)
     return card
   }
@@ -292,12 +292,12 @@ export function createReviewPanel({ root, store, state, actions }) {
     if (comments.length === 0) {
       const empty = element('div', 'rp-empty')
       if (store.comments.length === 0) {
-        empty.textContent = '在幻灯片上点击元素或框选区域，即可添加评论。'
+        empty.textContent = 'Click an element or drag a region on the slide to add a comment.'
       } else if (state.filterStatus === STATUS.pending && store.pending().length === 0) {
         empty.textContent =
-          '本轮评论已发送，可继续在幻灯片上点选/框选新一轮评论，或切到「已发送」验收并一键标为已解决。'
+          'This round of comments has been sent. Keep selecting or dragging on the slide to start a new round, or switch to "Sent" to review and resolve them in one click.'
       } else {
-        empty.textContent = '当前筛选下没有评论。'
+        empty.textContent = 'No comments match the current filter.'
       }
       list.append(empty)
       return

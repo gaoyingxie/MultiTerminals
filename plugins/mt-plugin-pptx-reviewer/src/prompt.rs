@@ -106,8 +106,8 @@ fn element_lines(elements: &[CommentNode]) -> Vec<String> {
 
 fn comment_block(comment: &ReviewComment) -> Result<String, String> {
     let tag = match comment.mode.as_str() {
-        "element" => "点击元素",
-        "area" => "框选区域",
+        "element" => "Element",
+        "area" => "Area",
         other => return Err(format!("unknown comment mode: {other}")),
     };
     let slide = comment.slide_index + 1;
@@ -140,7 +140,7 @@ fn comment_block(comment: &ReviewComment) -> Result<String, String> {
     lines.push(String::new());
     lines.push("Comment:".to_string());
     lines.push(if body.is_empty() {
-        "（无内容）".to_string()
+        "(no text)".to_string()
     } else {
         body
     });
@@ -150,14 +150,14 @@ fn comment_block(comment: &ReviewComment) -> Result<String, String> {
 /// Build one structured Markdown instruction for an agent session or terminal.
 pub fn build_review_prompt(req: &PromptRequest<'_>) -> Result<String, String> {
     if req.comments.is_empty() {
-        return Err("没有可发送的评论".to_string());
+        return Err("No comments to send".to_string());
     }
     if req.comments.len() > MAX_SEND_COMMENTS {
-        return Err("一次发送的评论数量超过上限".to_string());
+        return Err("Too many comments to send at once".to_string());
     }
     let path = clean(req.relative_path, MAX_PATH_CHARS);
     if req.matched && path.is_empty() {
-        return Err("缺少演示文稿路径，无法发送评论".to_string());
+        return Err("Missing presentation path; cannot send comments".to_string());
     }
 
     let mut ordered: Vec<&ReviewComment> = req.comments.iter().collect();
@@ -169,10 +169,10 @@ pub fn build_review_prompt(req: &PromptRequest<'_>) -> Result<String, String> {
     } else if !path.is_empty() {
         path.rsplit(['/', '\\'])
             .next()
-            .unwrap_or("当前打开的演示文稿")
+            .unwrap_or("Current presentation")
             .to_string()
     } else {
-        "当前打开的演示文稿".to_string()
+        "Current presentation".to_string()
     };
 
     let location = if !path.is_empty() {
@@ -182,7 +182,7 @@ pub fn build_review_prompt(req: &PromptRequest<'_>) -> Result<String, String> {
             format!("- Path: `{path}`")
         }
     } else {
-        "- Path: 未知 — 未能自动匹配到当前项目中的文件；这是用户在 MultiTerminals「Presentation Reviewer」窗口中打开的演示文稿，请从本对话上下文确认文件路径或向用户询问".to_string()
+        "- Path: unknown — could not match a file in the current project; this is the presentation the user opened in the MultiTerminals Presentation Reviewer window. Confirm the file path from the conversation context or ask the user.".to_string()
     };
 
     let header = [
@@ -251,7 +251,7 @@ mod tests {
                 w: 0.5,
                 h: 0.1,
             },
-            text: "把标题改成中文".into(),
+            text: "Rename the title".into(),
             status: Some("pending".into()),
             element_changed: false,
         }
@@ -284,7 +284,7 @@ mod tests {
                 w: 0.3,
                 h: 0.4,
             },
-            text: "这块配色太深".into(),
+            text: "This color scheme is too dark".into(),
             status: Some("pending".into()),
             element_changed: false,
         }
@@ -305,8 +305,8 @@ mod tests {
         assert!(prompt.contains("- File: `quarterly.pptx`"));
         assert!(prompt.contains("- Path: `decks/quarterly.pptx` (relative to the workspace root)"));
         assert!(prompt.contains("- Comments: 2"));
-        assert!(prompt.contains("## Slide 1 · #1 · [框选区域]"));
-        assert!(prompt.contains("## Slide 2 · #2 · [点击元素]"));
+        assert!(prompt.contains("## Slide 1 · #1 · [Area]"));
+        assert!(prompt.contains("## Slide 2 · #2 · [Element]"));
         let idx1 = prompt.find("## Slide 1 · #1").expect("slide 1");
         let idx2 = prompt.find("## Slide 2 · #2").expect("slide 2");
         assert!(idx1 < idx2);
@@ -315,8 +315,8 @@ mod tests {
         assert!(prompt.contains("- Element: Shape \"Title 2\" (id 5, text \"Revenue\")"));
         assert!(prompt.contains("- Table \"Table 1\" (id 7, text \"Region Q3\")"));
         assert!(prompt.contains("- Chart (id 8)"));
-        assert!(prompt.contains("Comment:\n把标题改成中文"));
-        assert!(prompt.contains("Comment:\n这块配色太深"));
+        assert!(prompt.contains("Comment:\nRename the title"));
+        assert!(prompt.contains("Comment:\nThis color scheme is too dark"));
         assert!(prompt.contains("cannot receive replies or orchestration messages"));
         assert!(prompt.contains("directly in the current conversation"));
         assert!(!prompt.contains("orca orchestration reply"));
@@ -345,7 +345,7 @@ mod tests {
                 w: 1.0,
                 h: 1.0,
             },
-            text: "检查这一块".into(),
+            text: "Check this area".into(),
             status: None,
             element_changed: true,
         }];
@@ -381,8 +381,8 @@ mod tests {
             comments: &comments,
         })
         .expect("unknown prompt");
-        assert!(unknown.contains("- File: `当前打开的演示文稿`"));
-        assert!(unknown.contains("- Path: 未知"));
+        assert!(unknown.contains("- File: `Current presentation`"));
+        assert!(unknown.contains("- Path: unknown"));
 
         assert!(build_review_prompt(&PromptRequest {
             file_label: "x.pptx",

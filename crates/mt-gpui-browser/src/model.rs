@@ -94,6 +94,27 @@ pub enum BrowserFallback {
     ProcessCrashed(String),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AttachState { scheduled: bool, attaching: bool, pending_url: Option<String> }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachRequest { Schedule, Queued }
+impl AttachState {
+    pub(crate) fn request(&mut self, url: &str) -> AttachRequest {
+        let schedule = !self.scheduled && !self.attaching;
+        self.scheduled |= schedule;
+        self.pending_url = Some(url.to_string());
+        if schedule { AttachRequest::Schedule } else { AttachRequest::Queued }
+    }
+    pub(crate) fn begin(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.scheduled) { return None; }
+        self.attaching = true;
+        self.pending_url.take()
+    }
+    pub(crate) fn is_attaching(&self) -> bool { self.attaching }
+    pub(crate) fn finish(&mut self) -> Option<String> { self.attaching = false; self.pending_url.take() }
+    pub(crate) fn abort(&mut self) { *self = Self::default(); }
+}
+
 /// Pure state machine backing [`crate::BrowserView`].
 #[derive(Debug, Clone)]
 pub struct BrowserState {

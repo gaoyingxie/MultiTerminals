@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.7
+
+（2026-12-24）Built-in Presentation Reviewer, background agent-host chat keepalive, unified Settings gear menu, and chat/browser fixes.
+
+- **Built-in Presentation Reviewer**：added a `.pptx` review workflow (`Ctrl+Shift+O` or the gear menu's `Plugins → Presentation Reviewer` toggle) with an offline editor in a docked split panel or standalone window, in-place element comments saved per file, and one-click review prompts sent to Chat or Terminal; `.pptx` links opened from Chat or Terminal route straight into the reviewer.
+- **Background agent host & chat keepalive**：Chat sessions and background orchestration can now stay hosted by `mt-agent-host` after the window closes and hot-reattach on the next launch with sequence replay, approval persistence, and checkpoints; enabled by default with a `Terminal → Background chat keepalive` toggle.
+- **Unified Settings gear menu & quit prompt**：settings now live in the single titlebar gear menu, including the migrated `Terminal` submenu and a new scrollback-lines slider, removing the duplicate Settings drawer; closing the window now offers `Keep running in background`, `Quit completely`, or `Cancel` when the agent host is active.
+- **Fixed chat restore and session state**：restored chats no longer lose message history or keep a leaked placeholder, live Bot/worker/workflow sessions survive project chat restore, resuming a session updates tab and sidebar titles, sidebar session order is preserved, and Pi model catalogs are requested during the host handshake.
+- **Menu, browser, and Bot fixes**：arrow keys now navigate the Chat `/` command menu, the redundant titlebar browser button is gone, the local browser defers WebView2 creation out of the GPUI app borrow, `mt-bot` loopback session headers are aligned, and Presentation Reviewer toolbar buttons no longer lose clicks to titlebar dragging.
+
 ## 1.0.6
 
 （2026-12-23）Native Diff Review loop, standalone WebView2 Local Browser with Design Mode and CDP agent bridge, `/compact` & Steer fixes, and Bot recovery hardening.

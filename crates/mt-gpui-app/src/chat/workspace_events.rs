@@ -413,6 +413,13 @@ impl ChatWorkspace {
                     x: *x,
                     y: *y,
                 });
+                if target == PickerMenu::Model {
+                    if let Some(index) = self.session_index(tab_id) {
+                        if self.sessions[index].state.models.is_empty() {
+                            self.ensure_models(index, cx);
+                        }
+                    }
+                }
                 cx.notify();
             }
             ChatViewEvent::Reopen => {
@@ -507,15 +514,15 @@ impl ChatWorkspace {
             if let Some(index) = self.session_index(&tab_id) { self.sessions[index].opening = false; }
             return;
         };
+        let backend = Arc::clone(&self.backend);
         let (tx, tab_ready, tx_ready) = (self.tx.clone(), tab_id.clone(), self.tx.clone());
         handle.spawn_blocking(move || {
-            if close_first { let _ = mt_core::chat_process::close_and_wait(&tab_id, "restart"); }
+            if close_first { let _ = backend.close(&tab_id, "restart"); }
             let (tx_sink, tab_sink) = (tx.clone(), tab_id.clone());
             let sink: ChatEventSink = Arc::new(move |event| {
                 let _ = tx_sink.send(BackendMessage::Rpc { tab_id: tab_sink.clone(), event });
             });
-            let result = mt_core::chat_process::ValidatedLaunchSpec::try_from_spec(spec)
-                .and_then(|v| mt_core::chat_process::open_validated(v, sink));
+            let result = backend.open(spec, sink);
             let _ = tx.send(BackendMessage::Opened { tab_id, result });
         });
         if !close_first && is_pi && !self.smoke {
@@ -534,10 +541,11 @@ impl ChatWorkspace {
     fn spawn_send_lines(&self, tab_id: &str, lines: Vec<String>) {
         if lines.is_empty() { return; }
         let Some(handle) = self.runtime.clone() else { return; };
+        let backend = Arc::clone(&self.backend);
         let (tx, tab_id) = (self.tx.clone(), tab_id.to_string());
         handle.spawn_blocking(move || {
             for line in lines {
-                if let Err(error) = mt_core::chat_process::send(&tab_id, &line) {
+                if let Err(error) = backend.send(&tab_id, &line) {
                     let _ = tx.send(BackendMessage::SendFailed { tab_id, error });
                     break;
                 }
@@ -547,18 +555,19 @@ impl ChatWorkspace {
 
     fn spawn_send_prompt_images(&self, tab_id: &str, agent: AgentKind, text: String, images: Vec<ChatImage>) {
         let Some(handle) = self.runtime.clone() else { return; };
+        let backend = Arc::clone(&self.backend);
         let (tx, tab_id) = (self.tx.clone(), tab_id.to_string());
         handle.spawn_blocking(move || {
             let result = if agent == AgentKind::Codex {
                 if images.is_empty() {
-                    mt_core::chat_process::send_prompt(&tab_id, agent.command(), &text)
+                    backend.send_prompt(&tab_id, agent.command(), &text)
                 } else {
                     let imgs: Vec<_> = images.iter().map(|i| mt_core::chat_process::PromptImage { data: i.data.clone(), mime_type: i.mime_type.clone() }).collect();
-                    mt_core::chat_process::send_prompt_with_images(&tab_id, agent.command(), &text, &imgs)
+                    backend.send_prompt_with_images(&tab_id, agent.command(), &text, &imgs)
                 }
             } else {
                 let line = build_send_payload_with_images(agent, &text, &images);
-                mt_core::chat_process::send(&tab_id, &line)
+                backend.send(&tab_id, &line)
             };
             if let Err(error) = result { let _ = tx.send(BackendMessage::SendFailed { tab_id, error }); }
         });
@@ -574,15 +583,117 @@ impl ChatWorkspace {
     pub(super) fn spawn_close_slot(&self, tab_id: &str, expected_pid: Option<u32>, was_active: bool, reason: &str) {
         if self.smoke { return; }
         let Some(handle) = self.runtime.clone() else { return; };
+        let backend = Arc::clone(&self.backend);
         let (tx, tab_id, reason) = (self.tx.clone(), tab_id.to_string(), reason.to_string());
         handle.spawn_blocking(move || {
-            let result = match expected_pid {
-                Some(pid) => mt_core::chat_process::close_and_wait_if_pid(&tab_id, pid, &reason),
-                None if was_active => mt_core::chat_process::close_and_wait(&tab_id, &reason),
-                None => Ok(()),
+            let result = if expected_pid.is_none() && !was_active {
+                Ok(())
+            } else {
+                backend.close_if_pid(&tab_id, expected_pid, &reason)
             };
             let _ = tx.send(BackendMessage::Closed { tab_id, result });
         });
+    }
+
+    pub(super) fn spawn_hot_attach(&mut self, index: usize, after_seq: u64, cx: &mut Context<Self>) {
+        let Some(slot) = self.sessions.get_mut(index) else { return; };
+        let tab_id = slot.state.tab_id.clone();
+        slot.opening = true;
+        let backend = Arc::clone(&self.backend);
+        let tx = self.tx.clone();
+        let sink_tx = tx.clone();
+        let sink_tab = tab_id.clone();
+        let sink: ChatEventSink = Arc::new(move |event| {
+            let _ = sink_tx.send(BackendMessage::Rpc { tab_id: sink_tab.clone(), event });
+        });
+        if let Some(handle) = self.runtime.clone() {
+            let call_tab = tab_id.clone();
+            handle.spawn_blocking(move || {
+                let result = backend.attach_hot(&call_tab, after_seq, sink);
+                let _ = tx.send(BackendMessage::HotAttached { tab_id: call_tab, result });
+            });
+        } else {
+            let result = backend.attach_hot(&tab_id, after_seq, sink);
+            self.handle_hot_attached(&tab_id, result, cx);
+        }
+    }
+
+    pub(super) fn handle_hot_attached(
+        &mut self,
+        tab_id: &str,
+        result: Result<HotAttachInfo, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.session_index(tab_id) else { return; };
+        match result {
+            Ok(info) => {
+                let mut effects = Vec::new();
+                {
+                    let slot = &mut self.sessions[index];
+                    slot.opening = false;
+                    slot.hot_live = true;
+                    if info.pid > 0 {
+                        slot.pid = Some(info.pid);
+                    }
+                    if !info.instance_id.is_empty() {
+                        slot.instance_id = Some(info.instance_id.clone());
+                    }
+                    if info.overflow {
+                        slot.last_applied_seq = slot.last_applied_seq.max(info.latest_seq);
+                    }
+                    if info.running {
+                        slot.state.started = true;
+                    }
+                    if slot.state.model.is_none() {
+                        if let Some(model) = info.model.clone() {
+                            slot.state.model = Some(model);
+                        }
+                    }
+                    if slot.state.agent != AgentKind::Pi {
+                        if let Some(perm) = info.permission.as_deref().and_then(ChatPermission::parse) {
+                            slot.state.permission = perm;
+                        }
+                    }
+                    if info.overflow {
+                        if let Some(record) = info.pending_approval_record.as_ref() {
+                            effects.extend(slot.state.apply_pending_approval_record(record));
+                        }
+                    }
+                    let process = ChatProcessInfo {
+                        tab_id: tab_id.to_string(),
+                        reused: true,
+                        pid: info.pid,
+                        developer_instructions: slot.state.codex_developer_instructions.clone(),
+                        thread_id: slot.state.codex_thread_id.clone(),
+                    };
+                    effects.extend(slot.state.startup_handshake_requests(&process));
+                }
+                self.sync_session(index, cx);
+                self.execute_effects(tab_id, effects, cx);
+            }
+            Err(error) => {
+                mt_core::log::log(
+                    "agent-host",
+                    "hot attach failed; falling back to local chat",
+                    Some(&error),
+                );
+                {
+                    let slot = &mut self.sessions[index];
+                    slot.opening = false;
+                    slot.hot_live = false;
+                    slot.host_epoch = 0;
+                    slot.instance_id = None;
+                    slot.last_applied_seq = 0;
+                }
+                self.cleanup_hot_checkpoint(tab_id);
+                let spec = self.cold_open_spec(index);
+                self.sessions[index]
+                    .state
+                    .add_system("Could not reattach to the background chat; continuing locally.");
+                self.spawn_open(tab_id.to_string(), spec);
+                self.sync_session(index, cx);
+            }
+        }
     }
 
     pub(super) fn spawn_history_restore(&mut self, index: usize, conversation_id: String, cx: &mut Context<Self>) {
@@ -686,12 +797,25 @@ impl ChatWorkspace {
         match message {
             BackendMessage::Rpc { tab_id, event } => {
                 let Some(index) = self.session_index(&tab_id) else { return; };
-                let effects = match event {
+                let was_busy = self.sessions[index].state.busy;
+                let (seq, event) = match event {
+                    ChatRpcEvent::Sequenced { seq, event } => (Some(seq), *event),
+                    other => (None, other),
+                };
+                let models_empty_before = self.sessions[index].state.models.is_empty();
+                let mut effects = match event {
                     ChatRpcEvent::Batch { records } => self.sessions[index].state.apply_batch(&records),
                     ChatRpcEvent::Stderr { line } => { self.sessions[index].state.on_stderr(&line); Vec::new() }
                     ChatRpcEvent::Bad { line, error } => { self.sessions[index].state.on_bad(&line, &error); Vec::new() }
                     ChatRpcEvent::Exit { code } => { self.sessions[index].state.on_exit(code); Vec::new() }
+                    ChatRpcEvent::Sequenced { .. } => Vec::new(),
                 };
+                if let Some(seq) = seq {
+                    self.sessions[index].last_applied_seq = self.sessions[index].last_applied_seq.max(seq);
+                }
+                if !self.sessions[index].state.busy && !self.sessions[index].state.compacting {
+                    effects.extend(self.sessions[index].state.take_deferred_handshake_requests());
+                }
                 let was_probe = std::mem::take(&mut self.sessions[index].state.last_rewind_files_probe);
                 let failed = std::mem::take(&mut self.sessions[index].state.last_rewind_files_failed);
                 if let Some(result) = self.sessions[index].state.last_rewind_files.take() {
@@ -710,10 +834,23 @@ impl ChatWorkspace {
                         else { self.pending_claude_rewind = Some(pending); }
                     }
                 }
+                if !self.smoke
+                    && models_empty_before
+                    && self.sessions[index].state.agent == AgentKind::Pi
+                    && !self.sessions[index].state.models.is_empty()
+                {
+                    super::workspace_actions::record_cached_agent_models(
+                        AgentKind::Pi,
+                        &self.sessions[index].state.models,
+                    );
+                }
                 self.enrich_pi_signin_if_needed(index);
                 self.sync_session(index, cx);
                 self.persist_ledger(index);
                 self.execute_effects(&tab_id, effects, cx);
+                if was_busy && !self.sessions[index].state.busy && self.sessions[index].hot_live {
+                    self.write_hot_checkpoint(index);
+                }
             }
             BackendMessage::SendFailed { tab_id, error } => if let Some(index) = self.session_index(&tab_id) {
                 self.sessions[index].state.on_send_failed(&error);
@@ -803,9 +940,23 @@ impl ChatWorkspace {
                 self.sessions[index].opening = false;
                 match result {
                     Ok(info) => {
+                        let remote = self.backend.is_remote();
+                        let host_epoch = self.backend.host_epoch();
+                        let instance_id = self.backend.session_instance_id(&tab_id);
                         let slot = &mut self.sessions[index];
                         slot.state.set_started();
                         slot.pid = Some(info.pid);
+                        if remote {
+                            slot.hot_live = true;
+                            slot.host_epoch = host_epoch;
+                            if instance_id.is_some() {
+                                slot.instance_id = instance_id;
+                            }
+                        } else {
+                            slot.hot_live = false;
+                            slot.instance_id = None;
+                            slot.host_epoch = 0;
+                        }
                         if let Some(thread) = info.thread_id.clone() {
                             slot.state.codex_thread_id = Some(thread.clone());
                             slot.state.conversation_id = Some(thread);
@@ -840,6 +991,7 @@ impl ChatWorkspace {
                     }
                 }
             }
+            BackendMessage::HotAttached { tab_id, result } => self.handle_hot_attached(&tab_id, result, cx),
             BackendMessage::Closed { tab_id, result } => if let Some(index) = self.session_index(&tab_id) {
                 self.sessions[index].opening = false;
                 if let Err(error) = result {
@@ -847,12 +999,12 @@ impl ChatWorkspace {
                     self.sync_session(index, cx);
                 }
             },
-            BackendMessage::Models { agent, models } => for index in 0..self.sessions.len() {
+            BackendMessage::Models { agent, models } => if !models.is_empty() { for index in 0..self.sessions.len() {
                 if self.sessions[index].state.agent.command() == agent {
                     self.sessions[index].state.set_models(models.clone());
                     self.sync_session(index, cx);
                 }
-            },
+            } },
             BackendMessage::AgentStatus { command, result } => for index in 0..self.sessions.len() {
                 if self.sessions[index].state.agent.command() == command {
                     self.sessions[index].state.agent_status = Some(result.clone());

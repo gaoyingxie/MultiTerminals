@@ -313,7 +313,7 @@ impl ChatSessionState {
                 return Vec::new();
             }
             match command {
-                "get_commands" | "get_available_thinking_levels" | "get_session_stats" | "get_state" | "clear_queue" => {}
+                "get_commands" | "get_available_models" | "get_available_thinking_levels" | "get_session_stats" | "get_state" | "clear_queue" => {}
                 "set_model" => self.add_system(format!("Switching model failed: {error}")),
                 "set_thinking_level" => self.add_system(format!("Switching thinking effort failed: {error}")),
                 "compact" => {
@@ -382,6 +382,28 @@ impl ChatSessionState {
                     .map(|l| l.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).collect())
                     .unwrap_or_default();
                 if !levels.is_empty() { self.thinking_levels = levels; }
+                Vec::new()
+            }
+            "get_available_models" => {
+                let models: Vec<ModelChoice> = data
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|raw| {
+                        mt_core::chat_process::parse_pi_models(raw)
+                            .into_iter()
+                            .map(|m| ModelChoice {
+                                provider: m.provider,
+                                id: m.id,
+                                name: m.name,
+                                context_window: m.context_window,
+                                effort_levels: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !models.is_empty() {
+                    self.set_models(models);
+                }
                 Vec::new()
             }
             "get_state" => {

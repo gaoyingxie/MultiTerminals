@@ -200,20 +200,20 @@ pub fn parse_ipc_message(raw: &str, expected_token: &str) -> ParsedIpc {
     else {
         return ParsedIpc::Rejected {
             id,
-            message: "缺少请求方法名".to_string(),
+            message: "Missing request method name".to_string(),
         };
     };
     if !ALLOWED_RPC_METHODS.iter().any(|allowed| *allowed == name) {
         return ParsedIpc::Rejected {
             id,
-            message: format!("不支持的评审请求：{name}"),
+            message: format!("Unsupported reviewer request: {name}"),
         };
     }
     let input = obj.remove("input").unwrap_or_else(|| json!({}));
     if !input.is_object() {
         return ParsedIpc::Rejected {
             id,
-            message: "请求参数格式无效".to_string(),
+            message: "Invalid request parameters".to_string(),
         };
     }
     ParsedIpc::Valid { id, name, input }

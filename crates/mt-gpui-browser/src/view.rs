@@ -15,8 +15,8 @@ use mt_host::lock::LockOrRecover;
 use crate::design_mode::PickedElement;
 use crate::host::clear_host_global;
 use crate::model::{
-    classify_browser_shortcut, should_sync_address_bar, BrowserShortcut, BrowserState,
-    BrowserTheme, ConsoleLevel, DEFAULT_TITLE,
+    classify_browser_shortcut, should_sync_address_bar, AttachRequest, AttachState, BrowserShortcut,
+    BrowserState, BrowserTheme, ConsoleLevel, DEFAULT_TITLE,
 };
 use crate::panels;
 use crate::policy;
@@ -64,6 +64,7 @@ pub struct BrowserView {
     _subscriptions: Vec<Subscription>,
     pub(crate) events: Arc<Mutex<Vec<BackendEvent>>>,
     pub(crate) webview: Option<Entity<WebView>>,
+    attach: AttachState,
     web_context: Option<wry::WebContext>,
     #[cfg(target_os = "windows")]
     pub(crate) win_hooks: Option<WindowsHooks>,
@@ -72,10 +73,33 @@ pub struct BrowserView {
 }
 
 fn wry_theme(theme: BrowserTheme) -> wry::Theme {
-    match theme {
-        BrowserTheme::Dark => wry::Theme::Dark,
-        BrowserTheme::Light => wry::Theme::Light,
-    }
+    if theme == BrowserTheme::Dark { wry::Theme::Dark } else { wry::Theme::Light }
+}
+fn webview_builder<'a>(web_context: &'a mut wry::WebContext, events: &Arc<Mutex<Vec<BackendEvent>>>, url: &str) -> wry::WebViewBuilder<'a> {
+    let (el, et, en, ei) = (events.clone(), events.clone(), events.clone(), events.clone());
+    wry::WebViewBuilder::new_with_web_context(web_context)
+        .with_devtools(true)
+        .with_navigation_handler(|t| policy::is_allowed_navigation_url(&t))
+        .with_new_window_req_handler(move |target, _| {
+            if policy::is_allowed_navigation_url(&target) { en.lock_or_recover().push(BackendEvent::NavigateInPlace(target)); }
+            wry::NewWindowResponse::Deny
+        })
+        .with_document_title_changed_handler(move |title| et.lock_or_recover().push(BackendEvent::TitleChanged(title)))
+        .with_on_page_load_handler(move |event, loaded| {
+            let msg = match event { wry::PageLoadEvent::Started => BackendEvent::PageStarted(loaded), wry::PageLoadEvent::Finished => BackendEvent::PageFinished(loaded) };
+            el.lock_or_recover().push(msg);
+        })
+        .with_ipc_handler(move |req: wry::http::Request<String>| ei.lock_or_recover().push(BackendEvent::IpcMessage(req.body().clone())))
+        .with_url(url)
+}
+#[cfg(target_os = "windows")]
+fn build_webview_win(profile_dir: &std::path::Path, raw: wry::raw_window_handle::RawWindowHandle, events: &Arc<Mutex<Vec<BackendEvent>>>, url: &str) -> Result<(wry::WebView, wry::WebContext), String> {
+    let mut web_context = wry::WebContext::new(Some(profile_dir.to_path_buf()));
+    let builder = webview_builder(&mut web_context, events, url);
+    // SAFETY: copied from the live GPUI window on this UI thread.
+    let parent = unsafe { wry::raw_window_handle::WindowHandle::borrow_raw(raw) };
+    let built = builder.build_as_child(&parent);
+    built.map(|webview| (webview, web_context)).map_err(|e| format!("WebView2 is unavailable or failed to initialize: {e}"))
 }
 
 impl BrowserView {
@@ -92,13 +116,8 @@ impl BrowserView {
             &address_input,
             window,
             |this: &mut BrowserView, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.state.set_address_input(input.read(cx).value().to_string());
-                }
-                InputEvent::PressEnter { .. } => {
-                    let raw = input.read(cx).value().to_string();
-                    this.navigate_input(window, cx, &raw);
-                }
+                InputEvent::Change => this.state.set_address_input(input.read(cx).value().to_string()),
+                InputEvent::PressEnter { .. } => { let raw = input.read(cx).value().to_string(); this.navigate_input(window, cx, &raw); }
                 _ => {}
             },
         );
@@ -109,6 +128,7 @@ impl BrowserView {
             _subscriptions: vec![sub],
             events: Arc::new(Mutex::new(Vec::new())),
             webview: None,
+            attach: AttachState::default(),
             web_context: None,
             #[cfg(target_os = "windows")]
             win_hooks: None,
@@ -255,69 +275,56 @@ impl BrowserView {
         }
     }
 
-    fn attach_webview(&mut self, window: &mut Window, cx: &mut Context<Self>, url: &str) {
-        self.release_webview();
-
+    fn attach_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.attach.begin() else { return; };
         let profile_dir = mt_host::paths::browser_profile_dir();
         if let Err(err) = std::fs::create_dir_all(&profile_dir) {
-            self.state.set_runtime_unavailable(format!(
-                "Failed to prepare isolated browser profile ({}): {err}",
-                profile_dir.display()
-            ));
-            cx.notify();
-            return;
+            return self.fail_attach(format!("Failed to prepare isolated browser profile ({}): {err}", profile_dir.display()), cx);
         }
-
-        let mut web_context = wry::WebContext::new(Some(profile_dir));
-        let events_load = self.events.clone();
-        let events_title = self.events.clone();
-        let events_new_win = self.events.clone();
-        let events_ipc = self.events.clone();
-
-        let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_devtools(true)
-            .with_navigation_handler(|target| policy::is_allowed_navigation_url(&target))
-            .with_new_window_req_handler(move |target, _| {
-                if policy::is_allowed_navigation_url(&target) {
-                    events_new_win.lock_or_recover().push(BackendEvent::NavigateInPlace(target));
-                }
-                wry::NewWindowResponse::Deny
-            })
-            .with_document_title_changed_handler(move |title| {
-                events_title.lock_or_recover().push(BackendEvent::TitleChanged(title));
-            })
-            .with_on_page_load_handler(move |event, loaded_url| {
-                let msg = match event {
-                    wry::PageLoadEvent::Started => BackendEvent::PageStarted(loaded_url),
-                    wry::PageLoadEvent::Finished => BackendEvent::PageFinished(loaded_url),
-                };
-                events_load.lock_or_recover().push(msg);
-            })
-            .with_ipc_handler(move |request: wry::http::Request<String>| {
-                events_ipc
-                    .lock_or_recover()
-                    .push(BackendEvent::IpcMessage(request.body().clone()));
-            })
-            .with_url(url);
-
-        match WebView::build(builder, window, cx) {
-            Ok(webview) => {
-                let _ = webview.set_theme(wry_theme(self.state.theme()));
-                #[cfg(target_os = "windows")]
-                {
-                    self.win_hooks = Some(WindowsHooks::attach(&webview, self.events.clone()));
-                }
-                self.webview = Some(cx.new(|_| webview));
-                self.web_context = Some(web_context);
-                self.state.clear_fallback();
-            }
-            Err(error) => {
-                self.webview = None;
-                self.web_context = None;
-                self.state.set_runtime_unavailable(format!(
-                    "WebView2 is unavailable or failed to initialize: {error}"
-                ));
-            }
+        let events = self.events.clone();
+        #[cfg(target_os = "windows")]
+        {
+            let parent = match wry::raw_window_handle::HasWindowHandle::window_handle(&*window) {
+                Ok(handle) => handle.as_raw(),
+                Err(err) => return self.fail_attach(format!("WebView2 is unavailable or failed to initialize: {err}"), cx),
+            };
+            let win_handle = window.window_handle();
+            let weak = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                // wry's wait_with_pump pumps thread messages during WebView2 creation. Building in this
+                // foreground poll before any cx.update keeps GPUI's AppCell unborrowed, so nested
+                // dispatch cannot double-borrow or deadlock GPUI state.
+                let built = build_webview_win(&profile_dir, parent, &events, &url);
+                let _ = cx.update(|cx| win_handle.update(cx, |_, window, cx| {
+                    let built = built.map(|(wv, ctx)| (WebView::new(wv, window, cx), Some(ctx)));
+                    if let Some(view) = weak.upgrade() { view.update(cx, |v, cx| v.finish_attach(cx, &url, built)); }
+                }));
+            }).detach();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut web_context = wry::WebContext::new(Some(profile_dir));
+            let built = WebView::build(webview_builder(&mut web_context, &events, &url), window, cx)
+                .map(|w| (w, Some(web_context)))
+                .map_err(|e| format!("WebView2 is unavailable or failed to initialize: {e}"));
+            self.finish_attach(cx, &url, built);
+        }
+    }
+    fn fail_attach(&mut self, error: String, cx: &mut Context<Self>) {
+        self.attach.abort(); self.webview = None; self.web_context = None;
+        self.state.set_runtime_unavailable(error); cx.notify();
+    }
+    fn finish_attach(&mut self, cx: &mut Context<Self>, initial_url: &str, built: Result<(WebView, Option<wry::WebContext>), String>) {
+        if !self.attach.is_attaching() { drop(built); return; }
+        let (webview, context) = match built { Ok(b) => b, Err(e) => return self.fail_attach(e, cx) };
+        let _ = webview.set_theme(wry_theme(self.state.theme()));
+        #[cfg(target_os = "windows")]
+        { self.win_hooks = Some(WindowsHooks::attach(&webview, self.events.clone())); }
+        self.webview = Some(cx.new(|_| webview));
+        self.web_context = context;
+        self.state.clear_fallback();
+        if let Some(latest) = self.attach.finish().filter(|u| u != initial_url) {
+            if let Some(wv) = &self.webview { wv.update(cx, |wv, _| wv.load_url(&latest)); }
         }
         cx.notify();
     }
@@ -330,25 +337,21 @@ impl BrowserView {
         }
         drop(self.webview.take());
         drop(self.web_context.take());
+        self.attach.abort();
         self.events.lock_or_recover().clear();
         self.pending_capture = None;
         self.state.disable_design_mode();
     }
 
     fn sync_address_bar(&self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
-        let focused = self.address_input.read(cx).focus_handle(cx).is_focused(window);
-        if !should_sync_address_bar(focused, force) { return; }
+        if !should_sync_address_bar(self.address_input.read(cx).focus_handle(cx).is_focused(window), force) { return; }
         let value = self.state.address_input().to_string();
         self.address_input.update(cx, |input, cx| input.set_value(value, window, cx));
     }
 
     fn update_window_title(&self, window: &mut Window) {
-        let title = self.state.title();
-        if title == DEFAULT_TITLE {
-            window.set_window_title(title);
-        } else {
-            window.set_window_title(&format!("{title} - Local Browser"));
-        }
+        let title = if self.state.title() == DEFAULT_TITLE { self.state.title().to_string() } else { format!("{} - Local Browser", self.state.title()) };
+        window.set_window_title(&title);
     }
 
     pub(crate) fn navigate_input(&mut self, window: &mut Window, cx: &mut Context<Self>, raw: &str) {
@@ -364,10 +367,10 @@ impl BrowserView {
         if let Some(webview) = &self.webview {
             let target = url.to_string();
             webview.update(cx, |wv, _| wv.load_url(&target));
-            cx.notify();
-        } else {
-            self.attach_webview(window, cx, url);
+        } else if self.attach.request(url) == AttachRequest::Schedule {
+            cx.defer_in(window, |this, window, cx| this.attach_webview(window, cx));
         }
+        cx.notify();
     }
 
     pub(crate) fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,49 +387,33 @@ impl BrowserView {
 
     pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(url) = self.state.current_url().map(ToString::to_string) else { return };
-        self.state.clear_fallback();
-        self.state.set_loading(true);
+        self.state.clear_fallback(); self.state.set_loading(true);
         self.load_or_attach(window, cx, &url);
     }
 
     pub(crate) fn toggle_console(&mut self, cx: &mut Context<Self>) {
-        self.state.toggle_console();
-        cx.notify();
+        self.state.toggle_console(); cx.notify();
     }
 
     pub(crate) fn clear_console(&mut self, cx: &mut Context<Self>) {
-        self.state.clear_console();
-        cx.notify();
+        self.state.clear_console(); cx.notify();
     }
 
     pub(crate) fn dismiss_url_error(&mut self, cx: &mut Context<Self>) {
-        self.state.clear_url_error();
-        cx.notify();
+        self.state.clear_url_error(); cx.notify();
     }
 
     pub(crate) fn copy_current_url(&self, cx: &mut Context<Self>) {
-        if let Some(url) = self.state.current_url() {
-            cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
-        }
+        if let Some(url) = self.state.current_url() { cx.write_to_clipboard(ClipboardItem::new_string(url.to_string())); }
     }
 
     pub(crate) fn open_in_system_browser(&self) {
-        if let Some(url) = self.state.current_url() {
-            if policy::is_allowed_navigation_url(url) {
-                let _ = open::that_detached(url);
-            }
-        }
+        if let Some(url) = self.state.current_url().filter(|u| policy::is_allowed_navigation_url(u)) { let _ = open::that_detached(url); }
     }
 
     pub(crate) fn set_theme(&mut self, theme: BrowserTheme, cx: &mut Context<Self>) {
-        if !self.state.set_theme(theme) {
-            return;
-        }
-        if let Some(webview) = &self.webview {
-            webview.update(cx, |wv, _| {
-                let _ = wv.set_theme(wry_theme(theme));
-            });
-        }
+        if !self.state.set_theme(theme) { return; }
+        if let Some(webview) = &self.webview { webview.update(cx, |wv, _| { let _ = wv.set_theme(wry_theme(theme)); }); }
         cx.notify();
     }
 

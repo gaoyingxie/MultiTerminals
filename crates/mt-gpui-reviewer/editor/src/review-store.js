@@ -4,8 +4,8 @@
 
 export const STATUS = Object.freeze({ pending: 'pending', sent: 'sent', resolved: 'resolved' })
 
-export const STATUS_LABEL = Object.freeze({ pending: '待发送', sent: '已发送', resolved: '已解决' })
-export const MODE_LABEL = Object.freeze({ element: '点击元素', area: '框选区域' })
+export const STATUS_LABEL = Object.freeze({ pending: 'Pending', sent: 'Sent', resolved: 'Resolved' })
+export const MODE_LABEL = Object.freeze({ element: 'Element', area: 'Area' })
 
 const MAX_TEXT = 8000
 

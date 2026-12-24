@@ -172,7 +172,7 @@ async function saveNow() {
       panel.refresh()
     }
   } catch (error) {
-    review.saveError = `评论保存失败：${error.message}`
+    review.saveError = `Failed to save comments: ${error.message}`
     panel.refresh()
   }
 }
@@ -263,9 +263,10 @@ async function loadTargets() {
 }
 
 function sentMessage(target, count) {
-  if (target.kind === 'chat') return `已发送 ${count} 条评论到对话：${target.title}`
-  if (target.kind === 'terminal') return `已发送 ${count} 条评论到终端：${target.title}`
-  return `已在新建对话中发送 ${count} 条评论：${target.title}`
+  const noun = count === 1 ? 'comment' : 'comments'
+  if (target.kind === 'chat') return `Sent ${count} ${noun} to chat: ${target.title}`
+  if (target.kind === 'terminal') return `Sent ${count} ${noun} to terminal: ${target.title}`
+  return `Sent ${count} ${noun} in a new chat: ${target.title}`
 }
 
 async function sendComments(comments) {
@@ -275,13 +276,13 @@ async function sendComments(comments) {
   review.sendMessage = ''
   const identity = review.identity
   if (!identity || (review.resolveState !== 'ready' && review.resolveState !== 'unmatched')) {
-    review.sendError = '尚未识别演示文稿，无法发送'
+    review.sendError = 'Presentation has not been identified yet; cannot send'
     panel.refresh()
     return
   }
   const target = review.targets.find((candidate) => candidate.targetKey === review.targetKey)
   if (!target) {
-    review.sendError = '请选择发送目标'
+    review.sendError = 'Choose a send target'
     panel.refresh()
     return
   }
@@ -311,13 +312,13 @@ async function sendComments(comments) {
     if (target.kind === 'terminal') payload.terminalId = target.id
     await request('sendReview', payload)
     // The round is out: drop any temporary anchor focus so the canvas shows only what is next,
-    // and land the panel on 「待发送」 for the next round.
+    // and land the panel on "Pending" for the next round.
     overlay.clearFocus()
     store.markSent(list.map((comment) => comment.id))
     review.filterStatus = 'pending'
     review.sendMessage = sentMessage(target, list.length)
   } catch (error) {
-    review.sendError = `发送失败：${error.message}`
+    review.sendError = `Send failed: ${error.message}`
   } finally {
     review.sending = false
     panel.refresh()

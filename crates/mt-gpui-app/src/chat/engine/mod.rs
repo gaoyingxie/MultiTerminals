@@ -24,6 +24,7 @@ use mt_gpui_chat::view::state::{ChatMessage, MessageStatus, Role};
 use mt_gpui_chat::view::subagent::{
     finish_subagent, is_subagent_tool, subagent_run_from_args, subagent_tokens,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod approval;
@@ -33,13 +34,15 @@ mod protocol;
 mod queue;
 mod responses;
 mod view_sync;
+mod hot_state;
 #[cfg(test)]
 mod engine_tests;
 
 pub use approval::{abort_line, MCP_STATUS_REQUEST_ID};
 pub use commands::{
-    compact_start_notice, fork_target_spec, load_conversation_history_messages, parse_own_command, resolve_fork_point,
-    strip_for_edit, DeliveryStatus, LoadedHistory, OwnCommand,
+    compact_start_notice, fork_target_spec, load_conversation_history_messages,
+    load_history_before_watermark, parse_own_command, resolve_fork_point, strip_for_edit,
+    DeliveryStatus, LoadedHistory, OwnCommand,
 };
 pub use helpers::extract_text;
 pub use view_sync::{
@@ -54,7 +57,7 @@ use helpers::{
 pub use super::session_rules::{fresh_spec, side_spec, side_tab_id, AgentKind};
 
 /// One message waiting in the local GPUI queue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub id: String,
     pub text: String,
@@ -62,7 +65,7 @@ pub struct QueueEntry {
 }
 
 /// One parsed interactive clarifying question (Claude `AskUserQuestion` or Codex `requestUserInput`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserQuestionItem {
     pub id: String,
     pub question: String,
@@ -72,7 +75,7 @@ pub struct UserQuestionItem {
 }
 
 /// Which backend request an approval prompt is answering.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ApprovalKind {
     /// Pi's `extension_ui_request` (select/confirm/input/editor).
     PiExtension { request_id: String, method: String },
@@ -106,7 +109,7 @@ pub enum ApprovalKind {
 }
 
 /// The active approval prompt plus the backend context needed to answer it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingApproval {
     pub kind: ApprovalKind,
     pub prompt: TuiPermissionPrompt,
@@ -142,16 +145,16 @@ pub struct PendingCodexTurn {
 }
 /// An optimistically echoed user prompt awaiting wire confirmation so normal sends
 /// are not duplicated while mid-turn steers render at the exact wire boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct EchoedUser {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EchoedUser {
     pub text: String,
     pub images: Vec<ChatImage>,
     pub queued: bool,
 }
 
 /// An in-flight Codex `turn/steer` request awaiting its wire `userMessage` item or RPC ack.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PendingCodexSteer {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingCodexSteer {
     pub req_id: u64,
     pub text: String,
     pub images: Vec<ChatImage>,
@@ -350,6 +353,8 @@ pub struct ChatSessionState {
     pub needs_pi_stats_refresh: bool,
     /// True once Pi answered `get_state` (readiness guard).
     pub pi_ready: bool,
+    /// True when a hot reattach deferred non-essential startup probes until the turn settles.
+    pub(super) handshake_deferred: bool,
     /// True while a manual or automatic context compaction is running.
     pub compacting: bool,
     /// True once the current compaction's outcome (summary or error) has been reported.
@@ -492,6 +497,7 @@ impl ChatSessionState {
             pending_history_replay: false,
             needs_pi_stats_refresh: false,
             pi_ready: false,
+            handshake_deferred: false,
             compacting: false,
             compact_reported: false,
             pi_manual_compacting: false,

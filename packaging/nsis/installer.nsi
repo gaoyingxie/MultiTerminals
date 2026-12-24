@@ -62,6 +62,7 @@ ManifestDPIAwareness PerMonitorV2
 !endif
 
 SetCompressor /SOLID "lzma"
+SetCompressorDictSize 64
 
 !include MUI2.nsh
 !include FileFunc.nsh
@@ -538,6 +539,7 @@ Section Uninstall
     RmDir /r "$APPDATA\${PRODUCTNAME}"
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    RmDir /r "$LOCALAPPDATA\${PRODUCTNAME}\agent-host"
   ${EndIf}
 
   ${If} $PassiveMode = 1

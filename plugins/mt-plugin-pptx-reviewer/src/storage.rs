@@ -48,7 +48,7 @@ pub fn storage_file_path(dir: &Path, file_key: &str) -> Result<PathBuf, String> 
 fn validate_file_key(file_key: &str) -> Result<&str, String> {
     let trimmed = file_key.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_FILE_KEY_BYTES {
-        return Err("缺少有效的评论文件键".to_string());
+        return Err("Invalid comment file key".to_string());
     }
     Ok(trimmed)
 }
@@ -71,7 +71,7 @@ pub fn load_comments_in(dir: &Path, file_key: &str) -> Result<StoredComments, St
                 updated_at: None,
             });
         }
-        Err(err) => return Err(format!("读取评论存储失败：{err}")),
+        Err(err) => return Err(format!("Failed to inspect comment storage: {err}")),
     };
 
     if meta.len() > MAX_LEDGER_BYTES as u64 {
@@ -88,7 +88,7 @@ pub fn load_comments_in(dir: &Path, file_key: &str) -> Result<StoredComments, St
         });
     }
 
-    let text = std::fs::read_to_string(&path).map_err(|err| format!("读取评论文件失败：{err}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("Failed to read comment file: {err}"))?;
     match serde_json::from_str::<StoredComments>(&text) {
         Ok(stored) => {
             let comments = clean_comment_values(&stored.comments, MAX_COMMENTS).unwrap_or_default();
@@ -134,12 +134,12 @@ pub fn save_comments_in(dir: &Path, file_key: &str, comments: &[Value]) -> Resul
         updated_at: Some(updated_at),
     };
     let serialized =
-        serde_json::to_vec(&record).map_err(|err| format!("序列化评论数据失败：{err}"))?;
+        serde_json::to_vec(&record).map_err(|err| format!("Failed to serialize comment data: {err}"))?;
     if serialized.len() > MAX_LEDGER_BYTES {
-        return Err("评论数据总大小超过 4 MiB 上限".to_string());
+        return Err("Comment data exceeds the 4 MiB limit".to_string());
     }
     let path = storage_file_path(dir, key)?;
-    atomic_write(&path, &serialized).map_err(|err| format!("保存评论失败：{err}"))?;
+    atomic_write(&path, &serialized).map_err(|err| format!("Failed to save comments: {err}"))?;
     Ok(count)
 }
 
@@ -184,7 +184,7 @@ mod tests {
             "id": "c1",
             "slideIndex": 0,
             "mode": "element",
-            "text": "调整字体大小",
+            "text": "Adjust font size",
             "status": "pending"
         })];
         let count = save_comments_in(&dir, "d:/repo::a.pptx", &comments).expect("save");
@@ -192,7 +192,7 @@ mod tests {
 
         let loaded = load_comments_in(&dir, "d:/repo::a.pptx").expect("load");
         assert_eq!(loaded.comments.len(), 1);
-        assert_eq!(loaded.comments[0]["text"], "调整字体大小");
+        assert_eq!(loaded.comments[0]["text"], "Adjust font size");
         assert!(loaded.updated_at.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);

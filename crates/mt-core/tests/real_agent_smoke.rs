@@ -563,6 +563,30 @@ fn run_agent(agent: &'static str, cwd: &Path, root: &Path) -> AgentOutcome {
                 exit_code = Some(code);
                 break;
             }
+            Ok(ChatRpcEvent::Sequenced { event, .. }) => {
+                match *event {
+                    ChatRpcEvent::Batch { records: batch } => {
+                        records += batch.len();
+                        for record in &batch {
+                            if excerpt.is_empty() {
+                                if let Some(text) = assistant_text(agent, record) {
+                                    if !text.trim().is_empty() {
+                                        excerpt = text.trim().chars().take(240).collect();
+                                    }
+                                    if text.contains(MARKER) {
+                                        marker_observed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ChatRpcEvent::Exit { code } => {
+                        exit_code = Some(code);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         }

@@ -113,9 +113,9 @@ pub(super) fn should_route_link_to_reviewer(
 /// Build the list of installed new-session chat targets (`claude`, `codex`, `pi`).
 pub(super) fn installed_new_agent_options(probed: Option<&[AgentEntry]>) -> Vec<NewAgentOption> {
     const CANDIDATES: [(&str, &str); 3] = [
-        ("claude", "Claude 对话"),
-        ("codex", "Codex 对话"),
-        ("pi", "Pi 对话"),
+        ("claude", "Claude Chat"),
+        ("codex", "Codex Chat"),
+        ("pi", "Pi Chat"),
     ];
     let mut out = Vec::new();
     for (cmd, title) in CANDIDATES {
@@ -182,12 +182,12 @@ pub(super) fn encode_terminal_review_payload(
 ) -> Result<String, String> {
     if !bracketed_paste && prompt.contains('\n') {
         return Err(
-            "当前终端未开启括号粘贴模式（可能是普通 Shell 而非 Agent TUI），请在终端启动 Agent 或改选对话目标"
+            "This terminal does not have bracketed paste mode enabled (it may be a plain shell rather than an agent TUI). Start an agent in the terminal or choose a chat target instead"
                 .to_string(),
         );
     }
     let bytes = encode_paste(prompt, bracketed_paste);
-    String::from_utf8(bytes).map_err(|err| format!("终端粘贴内容编码失败：{err}"))
+    String::from_utf8(bytes).map_err(|err| format!("Failed to encode terminal paste payload: {err}"))
 }
 
 fn path_belongs_to_project(cwd: &str, project_path: &str) -> bool {
@@ -405,7 +405,7 @@ impl AppView {
             .read(cx, |b| b.has_open_modal())
             .unwrap_or(false);
         let hide = should_hide_docked_reviewer(
-            self.settings_open && settings_as_overlay,
+            settings_as_overlay,
             self.menu_open,
             self.context_menu.is_some(),
             self.update_dialog_open,
@@ -491,7 +491,7 @@ impl AppView {
         if !self.settings.plugins.pptx_reviewer {
             let _ = req
                 .reply
-                .send(Err("Presentation Reviewer 插件已关闭".to_string()));
+                .send(Err("Presentation Reviewer plugin is disabled".to_string()));
             return;
         }
         match req.name.as_str() {
@@ -499,7 +499,7 @@ impl AppView {
                 let projects = project_infos_from(&self.workspace.state.projects);
                 let identity = resolve_document_identity(&req.open_path, &projects);
                 let res = serde_json::to_value(&identity)
-                    .map_err(|err| format!("序列化文件标识失败：{err}"));
+                    .map_err(|err| format!("Failed to serialize file identity: {err}"));
                 let _ = req.reply.send(res);
             }
             "loadComments" => {
@@ -509,13 +509,13 @@ impl AppView {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 else {
-                    let _ = req.reply.send(Err("缺少评论文件键".to_string()));
+                    let _ = req.reply.send(Err("Missing comment file key".to_string()));
                     return;
                 };
                 self.spawn_blocking_rpc(req.reply, move || {
                     let stored = load_comments(&file_key)?;
                     serde_json::to_value(&stored)
-                        .map_err(|err| format!("序列化评论列表失败：{err}"))
+                        .map_err(|err| format!("Failed to serialize comments: {err}"))
                 });
             }
             "saveComments" => {
@@ -525,7 +525,7 @@ impl AppView {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                 else {
-                    let _ = req.reply.send(Err("缺少评论文件键".to_string()));
+                    let _ = req.reply.send(Err("Missing comment file key".to_string()));
                     return;
                 };
                 let Some(comments) = req
@@ -534,7 +534,7 @@ impl AppView {
                     .and_then(Value::as_array)
                     .cloned()
                 else {
-                    let _ = req.reply.send(Err("评论数据格式无效".to_string()));
+                    let _ = req.reply.send(Err("Invalid comment data format".to_string()));
                     return;
                 };
                 self.spawn_blocking_rpc(req.reply, move || {
@@ -545,7 +545,7 @@ impl AppView {
             "listTargets" => {
                 let result = self.build_reviewer_targets(&req.open_path, cx);
                 let res = serde_json::to_value(&result)
-                    .map_err(|err| format!("序列化发送目标失败：{err}"));
+                    .map_err(|err| format!("Failed to serialize targets: {err}"));
                 let _ = req.reply.send(res);
             }
             "sendReview" => {
@@ -554,7 +554,7 @@ impl AppView {
             other => {
                 let _ = req
                     .reply
-                    .send(Err(format!("不支持的评审请求：{other}")));
+                    .send(Err(format!("Unsupported reviewer request: {other}")));
             }
         }
     }
@@ -578,7 +578,7 @@ impl AppView {
         F: FnOnce() -> Result<Value, String> + Send + 'static,
     {
         let Ok(handle) = self.bridge.handle() else {
-            let _ = reply.send(Err("后台执行器不可用".to_string()));
+            let _ = reply.send(Err("Background executor is unavailable".to_string()));
             return;
         };
         drop(handle.spawn_blocking(move || {
@@ -745,7 +745,7 @@ impl AppView {
         if self.reviewer_sending {
             let _ = req
                 .reply
-                .send(Err("上一轮评审正在发送中，请稍候".to_string()));
+                .send(Err("A review send is already in progress. Please wait.".to_string()));
             return;
         }
         let parsed: SendReviewInput = match serde_json::from_value(req.input.clone()) {
@@ -753,7 +753,7 @@ impl AppView {
             Err(err) => {
                 let _ = req
                     .reply
-                    .send(Err(format!("发送请求格式无效：{err}")));
+                    .send(Err(format!("Invalid send request format: {err}")));
                 return;
             }
         };
@@ -827,17 +827,17 @@ impl AppView {
     ) -> Result<Value, String> {
         if !self.hydrated_chat_ids.contains(session_id) {
             let Some(win) = window else {
-                return Err("主窗口尚未就绪，无法恢复目标对话".to_string());
+                return Err("Main window is not ready; cannot restore the target chat".to_string());
             };
             if !self.hydrate_chat_session(session_id, win, cx) {
-                return Err("目标对话已关闭或不可用，请刷新目标列表".to_string());
+                return Err("The target chat is closed or unavailable; refresh the target list".to_string());
             }
         }
         let sent = self
             .chat
             .update(cx, |c, cx| c.send_prompt_to_session(session_id, prompt, cx));
         if !sent {
-            return Err("目标对话未接受这条评审指令（会话可能已关闭）".to_string());
+            return Err("The target chat did not accept the review instruction (the session may be closed)".to_string());
         }
         if self.active_tab != MainTab::Chat {
             self.active_tab = MainTab::Chat;
@@ -860,19 +860,19 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let Some(tab) = self.terminals.get(terminal_id) else {
-            return Err("目标终端不存在或已关闭，请刷新目标列表".to_string());
+            return Err("The target terminal does not exist or is closed; refresh the target list".to_string());
         };
         if !tab.started || !matches!(tab.status, TerminalStatus::Running { .. }) {
-            return Err("目标终端当前未运行".to_string());
+            return Err("The target terminal is not running".to_string());
         }
         if !self.pty_client.is_connected() {
-            return Err("终端守护进程已断开，无法发送评审指令".to_string());
+            return Err("Terminal daemon is disconnected; cannot send the review instruction".to_string());
         }
         let bracketed = tab.view.read(cx).bracketed_paste();
         let encoded = encode_terminal_review_payload(prompt, bracketed)?;
         self.pty_client
             .try_write(terminal_id, &encoded)
-            .map_err(|err| format!("写入终端失败：{err}"))?;
+            .map_err(|err| format!("Failed to write to terminal: {err}"))?;
 
         let pty = Arc::clone(&self.pty_client);
         let tid = terminal_id.to_string();
@@ -904,14 +904,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         if AgentKind::from_command(agent_cmd).is_none() {
-            return Err(format!("不支持的新建会话类型：{agent_cmd}"));
+            return Err(format!("Unsupported new chat agent: {agent_cmd}"));
         }
         let installed = installed_new_agent_options(self.agents.as_deref());
         if !installed.iter().any(|opt| opt.id == agent_cmd) {
-            return Err(format!("本机未安装 {agent_cmd} CLI，无法新建该会话"));
+            return Err(format!("The {agent_cmd} CLI is not installed; cannot create this chat"));
         }
         let Some(win) = window else {
-            return Err("主窗口尚未就绪，无法新建会话".to_string());
+            return Err("Main window is not ready; cannot create a new chat".to_string());
         };
         let target_project = resolve_target_project(
             identity,
@@ -927,13 +927,13 @@ impl AppView {
             win,
             cx,
         ) else {
-            return Err("新建对话失败".to_string());
+            return Err("Failed to create a new chat".to_string());
         };
         let sent = self
             .chat
             .update(cx, |c, cx| c.send_prompt_to_session(&new_tab_id, prompt, cx));
         if !sent {
-            return Err("新建对话已创建但未能投递首条评审指令".to_string());
+            return Err("New chat was created but the initial review instruction could not be delivered".to_string());
         }
         Ok(json!({
             "sent": true,
@@ -1073,7 +1073,7 @@ mod tests {
                 "node": { "id": "4", "name": "Title 1", "type": "shape", "textPreview": "Pitch" },
                 "elements": [],
                 "rectNorm": { "x": 0.1, "y": 0.1, "w": 0.4, "h": 0.1 },
-                "text": "调整字体",
+                "text": "Adjust font",
                 "status": "pending"
             })],
         };
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(count, 1);
         assert!(prompt.contains("- File: `pitch.pptx`"));
         assert!(prompt.contains("- Path: `E:/external/pitch.pptx`"));
-        assert!(!prompt.contains("Path: 未知"));
+        assert!(!prompt.contains("Path: unknown"));
     }
 
     #[test]
@@ -1125,7 +1125,7 @@ mod tests {
             "slideIndex": 0,
             "mode": "element",
             "rectNorm": { "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.1 },
-            "text": "加粗标题",
+            "text": "Bold title",
             "status": "pending"
         })];
         save_comments_in(&review_store, &id_v1.file_key, &saved).expect("save v1");
@@ -1135,7 +1135,7 @@ mod tests {
         assert_eq!(id_v1.file_key, id_v2.file_key);
         let reloaded = load_comments_in(&review_store, &id_v2.file_key).expect("reload");
         assert_eq!(reloaded.comments.len(), 1);
-        assert_eq!(reloaded.comments[0]["text"], "加粗标题");
+        assert_eq!(reloaded.comments[0]["text"], "Bold title");
 
         let chats = vec![
             ChatTargetCandidate {
