@@ -134,7 +134,7 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn render_status_bars(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_status_bars(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let mut column = v_stack(4.).flex_none();
 
@@ -178,10 +178,8 @@ impl ChatView {
             );
         }
         let auto_jump = if self.state.jump_target().is_none() && !self.state.is_pinned_to_bottom() {
-            let questions = question_rail::collect_display_questions(self.state.timeline(), self.state.display_rows());
-            let model = question_rail::rail_model(&questions, self.timeline_height.get());
-            question_rail::active_mark(&model.marks, &self.visible_range, false)
-                .and_then(|active| question_rail::next_question(&model.marks, active))
+            let visible_range = self.visible_range.clone();
+            question_rail::next_question_after_reading(self.display_questions(), &visible_range)
         } else {
             None
         };

@@ -1,6 +1,6 @@
 //! Timeline row rendering: display rows, message items, TextView parts and tool output.
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
@@ -24,6 +24,7 @@ use super::selection_model::{
 };
 use super::visual::VisualDirective;
 use super::{links, markdown_view, paths, ChatView, ChatViewEvent, DisplayRow, MessageStatus, Role, TimelineItem};
+use super::turns;
 use crate::model::find::visible_row;
 use crate::model::timeline::{
     output_preview, tool_path, tool_summary, tool_view, ChatToolState, DiffLineKind,
@@ -48,6 +49,39 @@ fn parse_chat_code_block(
         _ => format!("```\n{text}\n```"),
     };
     Some(MarkdownNode::new("chat-code", ChatCodeData { lang, code: text.clone() }).text(text).markdown(markdown))
+}
+
+fn text_view_source_sig(
+    source: &str,
+    markdown: bool,
+    streaming: bool,
+    cwd: &str,
+    home: Option<&str>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (source, markdown, streaming, cwd, home).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn link_text_source(
+    source: &str,
+    markdown: bool,
+    streaming: bool,
+    cwd: &str,
+    home: Option<&str>,
+) -> Option<String> {
+    (markdown && !streaming)
+        .then(|| paths::linkify_markdown_paths(source, cwd, home))
+}
+
+fn text_view_needs_refresh(
+    cache: &mut HashMap<(usize, usize), u64>,
+    key: (usize, usize),
+    sig: u64,
+) -> bool {
+    if cache.get(&key).copied() == Some(sig) { return false; }
+    cache.insert(key, sig);
+    true
 }
 
 impl ChatView {
@@ -85,22 +119,17 @@ impl ChatView {
         let key = ElementId::Name(
             format!("chat-row-{}-{ix}-part-{part_ix}", self.session_generation).into(),
         );
-        let linked = (markdown && !item.is_streaming() && !self.cwd.is_empty())
-            .then(|| paths::linkify_markdown_paths(source, &self.cwd, self.home.as_deref()));
-        let source = linked.as_deref().unwrap_or(source);
+        let streaming = item.is_streaming();
+        let text_sig = text_view_source_sig(source, markdown, streaming, &self.cwd, self.home.as_deref());
         let mut created = false;
         let entity = window.use_keyed_state(key, cx, |_window, cx| {
             created = true;
-            TextViewState::markdown(source, cx)
+            let linked = link_text_source(source, markdown, streaming, &self.cwd, self.home.as_deref());
+            TextViewState::markdown(linked.as_deref().unwrap_or(source), cx)
         });
-        let mut hasher = DefaultHasher::new();
-        source.hash(&mut hasher);
-        let source_hash = hasher.finish();
-        if created {
-            self.row_text_sig.insert((ix, part_ix), source_hash);
-        } else if self.row_text_sig.get(&(ix, part_ix)).copied() != Some(source_hash) {
-            self.row_text_sig.insert((ix, part_ix), source_hash);
-            entity.update(cx, |state, cx| state.set_text(source, cx));
+        if text_view_needs_refresh(&mut self.row_text_sig, (ix, part_ix), text_sig) && !created {
+            let linked = link_text_source(source, markdown, streaming, &self.cwd, self.home.as_deref());
+            entity.update(cx, |state, cx| state.set_text(linked.as_deref().unwrap_or(source), cx));
         }
 
         let sig_hash = if highlight_ranges.is_empty() && highlight_plain.is_none() {
@@ -208,6 +237,32 @@ impl ChatView {
         (entity, div().w_full().min_w_0().child(view).into_any_element())
     }
 
+    fn display_row_is_user(&self, row: &DisplayRow) -> bool {
+        match row {
+            DisplayRow::Item { item_index } => self
+                .state
+                .timeline()
+                .get(*item_index)
+                .is_some_and(|item| item.role == Role::User),
+            _ => false,
+        }
+    }
+
+    fn turn_status_for_display_row(&self, ix: usize) -> Option<turns::TurnStatus> {
+        let rows = self.state.display_rows();
+        if ix + 1 < rows.len() && !self.display_row_is_user(&rows[ix + 1]) {
+            return None;
+        }
+        let user_index = rows[..=ix].iter().rev().find_map(|row| match row {
+            DisplayRow::Item { item_index } => {
+                let item = self.state.timeline().get(*item_index)?;
+                (item.role == Role::User).then(|| item.indices.first().copied()).flatten()
+            }
+            _ => None,
+        })?;
+        turns::turn_status_at(self.state.messages(), user_index, turns::now_ms(), self.state.is_busy())
+    }
+
     pub(super) fn render_display_row(
         &mut self,
         ix: usize,
@@ -227,6 +282,9 @@ impl ChatView {
             DisplayRow::SubagentRun { id, item_indices } => self.render_subagent_run(ix, &id, &item_indices, window, cx),
         };
         let mut column = div().w_full().min_w_0().mx_auto().child(inner);
+        if let Some(status) = self.turn_status_for_display_row(ix) {
+            column = column.child(self.render_turn_status(&status));
+        }
         if let Some(cap) = self.chat_width {
             column = column.max_w(px(cap));
         }
@@ -558,4 +616,25 @@ fn render_tool_output(theme: &GraphiteTheme, tool: &ChatToolState) -> Option<Any
     if raw.trim().is_empty() { return None; }
     let shown = output_preview(raw);
     (!shown.trim().is_empty()).then(|| mono_box(theme, shown))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_text_cache_skips_unchanged_inputs_and_refreshes_on_changes() {
+        let mut cache = HashMap::new();
+        let mut refresh = |source: &str, cwd: &str| {
+            let sig = text_view_source_sig(source, true, false, cwd, None);
+            if !text_view_needs_refresh(&mut cache, (0, 0), sig) { return false; }
+            link_text_source(source, true, false, cwd, None).is_some()
+        };
+
+        assert!(refresh("see src/main.rs", "/work"));
+        assert!(!refresh("see src/main.rs", "/work"));
+        assert!(refresh("see src/main.rs", "/other"));
+        assert!(refresh("see src/lib.rs", "/other"));
+    }
 }

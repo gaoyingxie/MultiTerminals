@@ -467,30 +467,47 @@ impl ChatState {
         }
     }
 
-    pub fn set_context_meter(&mut self, tokens: u64, window: u64, _percent: u64, _measured: bool) {
-        self.context_meter = Some(format!("{} / {}", compact_tokens(tokens), compact_tokens(window)));
+    pub fn set_context_meter(&mut self, tokens: u64, window: u64, _percent: u64, _measured: bool) -> bool {
+        let next = format!("{} / {}", compact_tokens(tokens), compact_tokens(window));
+        if self.context_meter.as_deref() == Some(next.as_str()) { return false; }
+        self.context_meter = Some(next);
+        true
     }
     pub fn context_meter(&self) -> Option<&str> { self.context_meter.as_deref() }
-    pub fn set_tps(&mut self, tps: Option<f64>) {
-        match tps {
-            Some(v) if v.is_finite() && v >= 0.0 => self.tps = Some(v),
-            Some(_) => {}
-            None => self.tps = None,
-        }
+    pub fn set_tps(&mut self, tps: Option<f64>) -> bool {
+        let next = match tps {
+            Some(v) if v.is_finite() && v >= 0.0 => Some(v),
+            Some(_) => return false,
+            None => None,
+        };
+        if self.tps == next { return false; }
+        self.tps = next;
+        true
     }
     pub fn tps(&self) -> Option<f64> { self.tps }
-    pub fn set_following_terminal(&mut self, on: bool) {
+    pub fn set_following_terminal(&mut self, on: bool) -> bool {
+        let next_closed = if on { false } else { self.connection_closed };
+        if self.following_terminal == on && self.connection_closed == next_closed { return false; }
         self.following_terminal = on;
-        if on { self.connection_closed = false; }
+        self.connection_closed = next_closed;
+        true
     }
     pub fn following_terminal(&self) -> bool { self.following_terminal }
-    pub fn set_connection_closed(&mut self, on: bool) { self.connection_closed = on; }
+    pub fn set_connection_closed(&mut self, on: bool) -> bool {
+        if self.connection_closed == on { return false; }
+        self.connection_closed = on;
+        true
+    }
     pub fn connection_closed(&self) -> bool { self.connection_closed }
     pub fn startup_card(&self) -> Option<&StartupCard> { self.startup.as_ref() }
     pub fn set_startup_card(&mut self, card: Option<StartupCard>) { self.startup = card; }
     pub fn startup_resources_open(&self) -> bool { self.startup_resources_open }
     pub fn toggle_startup_resources(&mut self) { self.startup_resources_open = !self.startup_resources_open; }
-    pub fn set_hint_bar(&mut self, hint: Option<ChatHintBar>) { self.hint_bar = hint; }
+    pub fn set_hint_bar(&mut self, hint: Option<ChatHintBar>) -> bool {
+        if self.hint_bar == hint { return false; }
+        self.hint_bar = hint;
+        true
+    }
     pub fn hint_bar(&self) -> Option<&ChatHintBar> { self.hint_bar.as_ref() }
     pub fn note_new_message(&mut self) { self.new_messages += 1; }
     pub fn new_messages(&self) -> usize { self.new_messages }
@@ -855,11 +872,11 @@ impl ChatState {
         match key { "enter" | "tab" => CompletionKeyOutcome::Accept, "escape" => { self.close_completion(); CompletionKeyOutcome::Closed } _ => CompletionKeyOutcome::Ignored }
     }
 
-    pub fn accept_completion(&mut self) -> Option<String> {
-        let (text, _) = self.completion.as_ref()?.accept(&self.composer)?;
+    pub fn accept_completion(&mut self) -> Option<(String, usize)> {
+        let (text, caret) = self.completion.as_ref()?.accept(&self.composer)?;
         self.composer = text.clone();
         self.completion = None;
-        Some(text)
+        Some((text, caret))
     }
 
     pub fn insert_skill_command(&mut self, command: &str) -> String {

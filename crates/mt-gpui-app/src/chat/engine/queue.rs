@@ -271,6 +271,7 @@ impl ChatSessionState {
         self.pending_codex_compact = false;
         self.approval = None;
         self.finish_streaming(MessageStatus::Complete);
+        self.finish_turn_clock();
         self.exited = Some(code);
         self.background_tasks.clear();
         self.pending_send_now = None;

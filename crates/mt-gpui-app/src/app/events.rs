@@ -1434,6 +1434,7 @@ impl AppView {
                             is_directory: meta.as_ref().is_ok_and(|m| m.is_dir()),
                             missing: meta.is_err(),
                             editors: self.file_openers.clone(),
+                            reviewer_enabled: self.settings.plugins.pptx_reviewer,
                         },
                         (*x as f32, *y as f32),
                         cx,
@@ -1482,6 +1483,7 @@ impl AppView {
             ChatWorkspaceEvent::OpenReview { tab_id, cwd } => {
                 self.open_workspace_review(tab_id.clone(), cwd.clone(), cx);
             }
+            ChatWorkspaceEvent::OpenPptxReviewer => self.pick_presentation_to_review(cx),
         }
         cx.notify();
     }
@@ -1678,11 +1680,16 @@ impl AppView {
         let command = session.as_ref().and_then(|s| s.command.clone());
         let (scrollback, link_openers) = (self.settings.scrollback as usize, self.file_openers.clone());
         self.background_agent_trackers.remove(session_id);
+        let reviewer_menu = mt_gpui_terminal::link_panel::ReviewerMenu {
+            enabled: self.settings.plugins.pptx_reviewer,
+            extensions: &mt_plugin_pptx_reviewer::SUPPORTED_EXTENSIONS,
+        };
         let view = cx.new(|cx| {
             let mut v = TerminalView::new(theme, cx);
             v.set_link_cwd(link_cwd.clone());
             v.set_link_openers(link_openers.clone());
             v.set_home_dir(Some(home));
+            v.set_reviewer_menu(reviewer_menu);
             v.set_font_size(px(font), cx);
             v.set_scrollback(scrollback, cx);
             v.set_command(command.clone(), cx);
@@ -1719,6 +1726,10 @@ impl AppView {
                     LinkTarget::File { path, line, column } => self.open_file_link_async(path, *line, *column, false),
                 },
                 LinkPanelAction::OpenWithDefault => self.open_link_target(target, true, cx),
+                LinkPanelAction::OpenInReviewer => match target {
+                    LinkTarget::File { path, line, column } => self.open_file_link_async(path, *line, *column, false),
+                    LinkTarget::Url { .. } => {}
+                },
                 LinkPanelAction::Submenu => {}
                 LinkPanelAction::OpenInEditor { opener_id, line, column } => {
                     if let LinkTarget::File { path, .. } = target {

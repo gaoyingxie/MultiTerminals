@@ -129,6 +129,35 @@ pub struct LinkOpenEditor {
     pub label: String,
 }
 
+/// Presentation Reviewer menu availability reported by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewerMenu {
+    /// Plugin is enabled in Settings → Plugins.
+    pub enabled: bool,
+    /// Lowercase extensions accepted by the plugin (`SUPPORTED_EXTENSIONS`).
+    pub extensions: &'static [&'static str],
+}
+
+impl Default for ReviewerMenu {
+    fn default() -> Self {
+        Self { enabled: false, extensions: &[] }
+    }
+}
+
+impl ReviewerMenu {
+    /// Whether the file at `path` should get the reviewer row.
+    pub fn allows(&self, path: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let Some(ext) = FsPath::new(path).extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        let ext = ext.to_ascii_lowercase();
+        self.extensions.iter().any(|allowed| allowed.eq_ignore_ascii_case(&ext))
+    }
+}
+
 /// One action row in the panel (mirrors `FileLinkRow`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkPanelRow {
@@ -147,6 +176,8 @@ pub enum LinkPanelAction {
     Open,
     /// Open with the OS default program (Shift+Ctrl+click).
     OpenWithDefault,
+    /// Open the file in the built-in Presentation Reviewer plugin.
+    OpenInReviewer,
     /// Row that only opens its second level; never emitted as a picked action.
     Submenu,
     /// Open the file in a named installed editor (`openFileWith` in 0.9.9).
@@ -429,7 +460,7 @@ pub fn missing_file_link_rows() -> Vec<LinkPanelRow> {
 /// Action rows for a file/directory target, matching `fileLinkRows` (without
 /// installed editors; see [`file_link_rows_for`]).
 pub fn file_link_rows(is_directory: bool) -> Vec<LinkPanelRow> {
-    file_link_rows_for(is_directory, false, &[], None, None)
+    file_link_rows_for(is_directory, false, &[], None, None, false)
 }
 
 /// Full old `fileLinkRows`: missing → Copy path only; directory → Open folder,
@@ -441,11 +472,20 @@ pub fn file_link_rows_for(
     editors: &[LinkOpenEditor],
     line: Option<i64>,
     column: Option<i64>,
+    reviewer_eligible: bool,
 ) -> Vec<LinkPanelRow> {
     if missing {
         return missing_file_link_rows();
     }
     let mut rows = Vec::new();
+    if !is_directory && reviewer_eligible {
+        rows.push(leaf_row(
+            "link:reviewer",
+            "Open in Presentation Reviewer",
+            Some(ctrl_hint()),
+            LinkPanelAction::OpenInReviewer,
+        ));
+    }
     if is_directory {
         rows.push(leaf_row(
             "link:folder",
@@ -527,7 +567,7 @@ pub fn url_link_rows() -> Vec<LinkPanelRow> {
 
 /// Build the panel content for a resolved target (no installed editors).
 pub fn content_for_target(target: &LinkTarget, limits: PreviewLimits) -> LinkPanelContent {
-    content_for_target_with(target, limits, &[])
+    content_for_target_with(target, limits, &[], ReviewerMenu::default())
 }
 
 /// Build the panel content for a resolved target with the installed editors
@@ -538,6 +578,7 @@ pub fn content_for_target_with(
     target: &LinkTarget,
     limits: PreviewLimits,
     editors: &[LinkOpenEditor],
+    reviewer: ReviewerMenu,
 ) -> LinkPanelContent {
     match target {
         LinkTarget::File {
@@ -548,12 +589,13 @@ pub fn content_for_target_with(
             let preview = read_file_preview(path, *line, *column, limits);
             let missing = preview.error == Some(PreviewError::Missing);
             let is_directory = !missing && preview.is_directory;
+            let reviewer_eligible = !missing && !is_directory && reviewer.allows(path);
             LinkPanelContent {
                 target: target.clone(),
                 header: file_link_label(path, *line, *column, is_windows_platform()),
                 preview: (!missing).then_some(preview),
                 url: None,
-                rows: file_link_rows_for(is_directory, missing, editors, *line, *column),
+                rows: file_link_rows_for(is_directory, missing, editors, *line, *column, reviewer_eligible),
             }
         }
         LinkTarget::Url { url } => {
@@ -724,6 +766,7 @@ pub struct LinkPanelState {
     grace_deadline_ms: Option<u64>,
     limits: PreviewLimits,
     openers: Vec<LinkOpenEditor>,
+    reviewer: ReviewerMenu,
 }
 
 
@@ -747,6 +790,14 @@ impl LinkPanelState {
 
     pub fn openers(&self) -> &[LinkOpenEditor] {
         &self.openers
+    }
+
+    pub fn set_reviewer_menu(&mut self, reviewer: ReviewerMenu) {
+        self.reviewer = reviewer;
+    }
+
+    pub fn reviewer_menu(&self) -> ReviewerMenu {
+        self.reviewer
     }
 
     pub fn is_visible(&self) -> bool {
@@ -895,7 +946,7 @@ impl LinkPanelState {
             }
         };
         if let Some((target, range, pointer)) = show {
-            let content = content_for_target_with(&target, self.limits, &self.openers);
+            let content = content_for_target_with(&target, self.limits, &self.openers, self.reviewer);
             self.phase = PanelPhase::Visible {
                 content: Box::new(content),
                 range,
@@ -1438,11 +1489,11 @@ mod tests {
             label: "VS Code".into(),
         }];
         // Missing wins over directory and editors.
-        let rows = file_link_rows_for(true, true, &editors, None, None);
+        let rows = file_link_rows_for(true, true, &editors, None, None, false);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].hint.as_deref(), Some("not on this machine"));
 
-        let dir = file_link_rows_for(true, false, &editors, None, None);
+        let dir = file_link_rows_for(true, false, &editors, None, None, false);
         let ids: Vec<&str> = dir.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["link:folder", "link:reveal", "link:copy"]);
         assert_eq!(dir[0].label, "Open folder");
@@ -1462,7 +1513,7 @@ mod tests {
                 label: "IntelliJ".into(),
             },
         ];
-        let rows = file_link_rows_for(false, false, &editors, Some(12), Some(4));
+        let rows = file_link_rows_for(false, false, &editors, Some(12), Some(4), false);
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -1501,9 +1552,32 @@ mod tests {
         assert!(rows[3].hint.is_none());
 
         // No installed editors: no submenu row, no bare "Open" row.
-        let plain = file_link_rows_for(false, false, &[], Some(1), None);
+        let plain = file_link_rows_for(false, false, &[], Some(1), None, false);
         let ids: Vec<&str> = plain.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["link:default", "link:reveal", "link:copy"]);
+    }
+
+    #[test]
+    fn presentation_reviewer_row_only_for_supported_existing_files() {
+        let rows = file_link_rows_for(false, false, &[], None, None, true);
+        assert_eq!(rows[0].id, "link:reviewer");
+        assert_eq!(rows[0].label, "Open in Presentation Reviewer");
+        assert_eq!(rows[0].action, LinkPanelAction::OpenInReviewer);
+        assert!(rows[0].hint.is_some());
+        assert_eq!(rows[1].id, "link:default");
+
+        let dir = file_link_rows_for(true, false, &[], None, None, true);
+        assert!(!dir.iter().any(|r| r.id == "link:reviewer"));
+        let missing = file_link_rows_for(false, true, &[], None, None, true);
+        assert!(!missing.iter().any(|r| r.id == "link:reviewer"));
+
+        let menu = ReviewerMenu { enabled: true, extensions: &["pptx", "ppsx"] };
+        assert!(menu.allows("C:/decks/Q4.PPTX"));
+        assert!(!menu.allows("C:/decks/legacy.ppt"));
+        assert!(!ReviewerMenu { enabled: false, extensions: &["pptx"] }.allows("C:/decks/Q4.pptx"));
+
+        let plain = file_link_rows_for(false, false, &[], None, None, false);
+        assert!(!plain.iter().any(|r| r.id == "link:reviewer"));
     }
 
     #[test]
@@ -1522,6 +1596,7 @@ mod tests {
             },
             limits,
             &editors,
+            ReviewerMenu::default(),
         );
         assert!(missing.header.contains(":3:2"));
         assert!(missing.preview.is_none(), "missing shows no error preview");
@@ -1542,6 +1617,7 @@ mod tests {
             },
             limits,
             &editors,
+            ReviewerMenu::default(),
         );
         let ids: Vec<&str> = dir_content.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["link:folder", "link:reveal", "link:copy"]);
@@ -1560,6 +1636,7 @@ mod tests {
             },
             limits,
             &editors,
+            ReviewerMenu::default(),
         );
         let ids: Vec<&str> = file_content.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(
@@ -1617,7 +1694,7 @@ mod tests {
                 label: "IntelliJ IDEA".into(),
             },
         ];
-        let rows = file_link_rows_for(false, false, &editors, None, None);
+        let rows = file_link_rows_for(false, false, &editors, None, None, false);
         let submenu = &rows[0].submenu;
         let (sw, sh) = submenu_size(submenu);
         assert!((190.0..=320.0).contains(&sw));
@@ -1681,6 +1758,7 @@ mod tests {
             },
             limits,
             &[],
+            ReviewerMenu::default(),
         );
         let (_, h) = panel_size(&missing);
         // 12 top + 18 header + 6 gap + 1 row * 24 + 8 bottom.

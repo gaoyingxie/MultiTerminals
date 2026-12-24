@@ -95,16 +95,18 @@ pub(super) enum ToolbarButton {
     Review,
     SideChat,
     Capabilities,
+    PptxReviewer,
     Continue,
 }
 
 /// The toolbar's buttons, in draw order.
-pub(super) const TOOLBAR_BUTTONS: [ToolbarButton; 6] = [
+pub(super) const TOOLBAR_BUTTONS: [ToolbarButton; 7] = [
     ToolbarButton::Find,
     ToolbarButton::History,
     ToolbarButton::Review,
     ToolbarButton::SideChat,
     ToolbarButton::Capabilities,
+    ToolbarButton::PptxReviewer,
     ToolbarButton::Continue,
 ];
 
@@ -116,6 +118,7 @@ impl ToolbarButton {
             ToolbarButton::Review => "chat-review".into(),
             ToolbarButton::SideChat => format!("chat-panel-{:?}", SidePanel::Side),
             ToolbarButton::Capabilities => "chat-capabilities".into(),
+            ToolbarButton::PptxReviewer => "chat-pptx-reviewer".into(),
             ToolbarButton::Continue => "chat-continue".into(),
         }
     }
@@ -127,6 +130,7 @@ impl ToolbarButton {
             ToolbarButton::Review => IconName::GitPullRequest,
             ToolbarButton::SideChat => IconName::PanelRight,
             ToolbarButton::Capabilities => IconName::Sparkles,
+            ToolbarButton::PptxReviewer => IconName::FileText,
             ToolbarButton::Continue => IconName::CornerUpRight,
         }
     }
@@ -138,6 +142,7 @@ impl ToolbarButton {
             ToolbarButton::Review => "Review git changes",
             ToolbarButton::SideChat => "Side chat",
             ToolbarButton::Capabilities => "MCP servers and skills",
+            ToolbarButton::PptxReviewer => "Review presentation (Ctrl+Shift+O)",
             ToolbarButton::Continue => "Continue in a new session…",
         }
     }
@@ -320,6 +325,9 @@ impl ChatWorkspace {
             if button == ToolbarButton::Review && is_bot {
                 continue;
             }
+            if button == ToolbarButton::PptxReviewer && !self.pptx_reviewer_enabled {
+                continue;
+            }
             let tip: SharedString = match button {
                 ToolbarButton::Capabilities if cap_warn => format!("{cap_summary} — some MCP servers need attention").into(),
                 ToolbarButton::Capabilities if !cap_summary.is_empty() => cap_summary.clone().into(),
@@ -344,6 +352,9 @@ impl ChatWorkspace {
                 }
                 ToolbarButton::SideChat => if this.panel != Some(SidePanel::Side) { this.open_side_panel(window, cx); } else { this.toggle_panel(SidePanel::Side, cx); },
                 ToolbarButton::Capabilities => this.toggle_capabilities(window, cx),
+                ToolbarButton::PptxReviewer => {
+                    cx.emit(ChatWorkspaceEvent::OpenPptxReviewer);
+                }
                 ToolbarButton::Continue => this.begin_continuation(cx),
             }));
         }

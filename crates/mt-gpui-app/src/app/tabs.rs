@@ -20,8 +20,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_kit::assets::IconName;
 use mt_gpui_theme::{
     tab_chip, tab_chip_action_button, tab_chip_close_button, tab_chip_icon, tab_chip_label,
-    tab_chip_new_button, tab_chip_status_dot, tab_chip_tag, tab_strip,
-    GraphiteTheme,
+    tab_chip_new_button, tab_chip_status_dot, tab_strip, GraphiteTheme,
 };
 
 use crate::context_menu::ContextTarget;
@@ -119,7 +118,6 @@ impl AppView {
         );
         let label = truncate_label(&resolved_title, 24);
         let icon_path = agent_kind.map_or_else(|| if is_chat { IconName::MessageSquare.path() } else { IconName::SquareTerminal.path() }, |agent| agent.icon());
-        let agent_tag = agent_kind.filter(|agent| !agent.title_mentions(&resolved_title)).map(|agent| agent.label());
         let cwd = tab
             .and_then(|tab| tab.cwd.clone())
             .filter(|cwd| !cwd.trim().is_empty())
@@ -210,7 +208,6 @@ impl AppView {
         .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
         .child(tab_chip_icon(theme, icon_path, selected, agent_kind.map(|agent| agent.icon_color(theme).to_hsla())))
         .child(tab_chip_label(label, selected))
-        .when_some(agent_tag, |chip, tag| chip.child(tab_chip_tag(theme, tag)))
         .when(agent_text.is_some(), |chip| {
             chip.child(
                 div()

@@ -78,11 +78,14 @@ pub struct ChatMessage {
     pub tool: Option<ChatToolState>,
     /// Which model wrote an assistant reply; absent until known.
     pub model: Option<ChatRowModel>,
+    /// Agent-reported duration of the turn opened by this user message.
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
 }
 
 impl ChatMessage {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self { id: None, role, text: text.into(), timestamp_ms: None, status: MessageStatus::Complete, images: Vec::new(), subagent: None, tool: None, model: None }
+        Self { id: None, role, text: text.into(), timestamp_ms: None, status: MessageStatus::Complete, images: Vec::new(), subagent: None, tool: None, model: None, duration_ms: None }
     }
     pub fn with_id(mut self, id: impl Into<String>) -> Self { self.id = Some(id.into()); self }
     pub fn with_images(mut self, images: Vec<ChatImage>) -> Self { self.images = images; self }
@@ -92,6 +95,7 @@ impl ChatMessage {
     pub fn with_subagent(mut self, subagent: SubagentRun) -> Self { self.subagent = Some(subagent); self }
     pub fn with_tool(mut self, tool: ChatToolState) -> Self { self.tool = Some(tool); self }
     pub fn with_model(mut self, model: ChatRowModel) -> Self { self.model = Some(model); self }
+    pub fn with_duration_ms(mut self, duration_ms: i64) -> Self { self.duration_ms = Some(duration_ms); self }
     pub fn has_subagent(&self) -> bool { self.subagent.is_some() }
     pub fn has_images(&self) -> bool { !self.images.is_empty() }
     pub fn timestamp_label(&self) -> Option<String> { self.timestamp_ms.map(format_timestamp) }
@@ -101,4 +105,28 @@ impl ChatMessage {
 pub fn format_timestamp(ms: i64) -> String {
     let minutes = ms.div_euclid(60_000).rem_euclid(24 * 60);
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_message_reads_old_checkpoint_json_without_duration() {
+        let legacy: ChatMessage = serde_json::from_value(serde_json::json!({
+            "id": null,
+            "role": "User",
+            "text": "hi",
+            "timestamp_ms": null,
+            "status": "Complete",
+            "images": [],
+            "subagent": null,
+            "tool": null,
+            "model": null
+        }))
+        .unwrap();
+        assert_eq!(legacy.duration_ms, None);
+        let round = serde_json::to_value(ChatMessage::new(Role::User, "hi").with_duration_ms(1_500)).unwrap();
+        assert_eq!(round["duration_ms"], 1_500);
+    }
 }

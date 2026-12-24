@@ -190,8 +190,11 @@ impl ChatWorkspace {
         let archived = self.sessions[index].state.archived;
         let composer_controls = composer_controls_for(&self.sessions[index].state);
         let startup_card = startup_card_for_session(&self.sessions[index].state);
+        let home = mt_core::paths::home_dir();
         self.sessions[index].view.update(cx, |view, cx| {
             view.set_commands(commands, live_commands);
+            view.set_cwd(file_cwd.as_str(), cx);
+            view.set_home(Some(home), cx);
             view.set_drafts(draft_tabs, draft_index, cx);
             view.set_read_only(archived, cx);
             if let Some(files) = cached_files {
@@ -892,11 +895,13 @@ impl ChatWorkspace {
             },
             BackendMessage::Journal { tab_id, read } => {
                 let Some(index) = self.session_index(&tab_id) else { return; };
+                let mut changed = false;
                 if let Ok(read) = read {
                     let follow_session = self.sessions[index].state.follow.session_id.clone();
                     let records = self.sessions[index].state.follow.apply(JournalRead {
                         lines: read.lines, next_offset: read.next_offset, reset: read.reset,
                     });
+                    changed = !records.is_empty();
                     for record in records {
                         if !mt_gpui_chat::model::journal::record_matches_session(&record, &follow_session) { continue; }
                         if record.get("type").and_then(|v| v.as_str()) == Some("snapshot") {
@@ -921,7 +926,7 @@ impl ChatWorkspace {
                         }
                     }
                 }
-                self.sync_session(index, cx);
+                if changed { self.sync_session(index, cx); }
             }
             BackendMessage::Transcript { tab_id, conversation_id, signature, content } => {
                 let Some(index) = self.session_index(&tab_id) else { return; };

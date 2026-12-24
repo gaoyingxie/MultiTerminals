@@ -296,6 +296,8 @@ pub struct ChatSessionState {
     pub speed_started_ms: Option<u64>,
     pub speed_first_ms: Option<u64>,
     pub speed_last_ms: Option<u64>,
+    /// Start of the live turn in progress (reuses the user row stamp); taken on settle.
+    pub live_turn_started_ms: Option<i64>,
     /// Last `/context` report lines.
     pub context_report: Vec<String>,
     /// pi's system-message sections and tool declarations for `/context`.
@@ -466,6 +468,7 @@ impl ChatSessionState {
             speed_started_ms: None,
             speed_first_ms: None,
             speed_last_ms: None,
+            live_turn_started_ms: None,
             context_report: Vec::new(),
             context_sections: Vec::new(),
             context_tools: Vec::new(),
@@ -542,7 +545,7 @@ impl ChatSessionState {
     pub fn is_running(&self) -> bool { self.started && self.exited.is_none() }
     pub fn tps(&self) -> Option<f64> { self.usage.as_ref().and_then(|u| u.tps).or(self.pending_tps) }
     pub(super) fn reset_conversation_state(&mut self) {
-        self.usage = None; self.pending_tps = None;
+        self.usage = None; self.pending_tps = None; self.live_turn_started_ms = None;
         self.messages.clear();
         self.task_dock = Default::default();
         self.compacting = false; self.compact_reported = false; self.pi_manual_compacting = false; self.codex_compaction_usage_updated = false;
@@ -550,13 +553,32 @@ impl ChatSessionState {
     }
 
     fn add_message(&mut self, role: Role, text: impl Into<String>, status: MessageStatus) {
-        self.messages.push(ChatMessage::new(role, text).with_status(status));
+        self.messages.push(ChatMessage::new(role, text).with_status(status).with_timestamp_ms(Self::now_ms_u64() as i64));
     }
 
     pub(crate) fn now_ms_u64() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
     }
     fn now_ms() -> f64 { Self::now_ms_u64() as f64 }
+
+    /// The agent's own clock for the newest turn; it wins over row timestamps.
+    fn note_turn_duration(&mut self, ms: f64) {
+        if !ms.is_finite() || ms <= 0.0 { return; }
+        if let Some(user) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) {
+            user.duration_ms = Some(ms.round() as i64);
+        }
+    }
+
+    /// Fallback when the agent reported no `turn_duration`: bound the turn from
+    /// the user row's start stamp to the moment the turn settled.
+    fn finish_turn_clock(&mut self) {
+        let Some(started) = self.live_turn_started_ms.take() else { return; };
+        let now = Self::now_ms_u64() as i64;
+        let Some(user) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) else { return; };
+        if user.duration_ms.is_some() { return; }
+        if user.timestamp_ms.is_none() { user.timestamp_ms = Some(started); }
+        user.duration_ms = Some(now.saturating_sub(started).max(0));
+    }
 
     fn speed_clock_open(&mut self) {
         self.speed_started_ms = Some(Self::now_ms_u64());
@@ -677,11 +699,12 @@ impl ChatSessionState {
     pub fn push_assistant_delta_with_id(&mut self, id: Option<&str>, delta: &str) {
         if delta.is_empty() { return; }
         let id = id.filter(|v| !v.is_empty());
+        let now = Self::now_ms_u64() as i64;
         let matches_last = self.messages.last().is_some_and(|m| {
             m.role == Role::Assistant && m.status == MessageStatus::Streaming && (id.is_none() || m.id.is_none() || m.id.as_deref() == id)
         });
         if !matches_last {
-            let mut row = ChatMessage::new(Role::Assistant, "").with_status(MessageStatus::Streaming);
+            let mut row = ChatMessage::new(Role::Assistant, "").with_status(MessageStatus::Streaming).with_timestamp_ms(now);
             row.model = self.stream_model.clone().or_else(|| self.current_row_model());
             if let Some(id) = id { row = row.with_id(id); }
             self.messages.push(row);
@@ -690,6 +713,7 @@ impl ChatSessionState {
             if last.id.is_none() { if let Some(id) = id { last.id = Some(id.into()); } }
             last.text.push_str(delta);
             last.status = MessageStatus::Streaming;
+            last.timestamp_ms = Some(now);
         }
         self.busy = true;
     }
@@ -708,11 +732,13 @@ impl ChatSessionState {
 
     pub fn push_reasoning_key(&mut self, key: &str, delta: &str) {
         if delta.is_empty() { return; }
+        let now = Self::now_ms_u64() as i64;
         if let Some(row) = self.messages.iter_mut().rev().find(|m| m.role == Role::Reasoning && m.id.as_deref() == Some(key)) {
             row.text.push_str(delta);
             row.status = MessageStatus::Streaming;
+            row.timestamp_ms = Some(now);
         } else {
-            self.messages.push(ChatMessage::new(Role::Reasoning, delta).with_id(key).with_status(MessageStatus::Streaming));
+            self.messages.push(ChatMessage::new(Role::Reasoning, delta).with_id(key).with_status(MessageStatus::Streaming).with_timestamp_ms(now));
         }
         self.busy = true;
     }
@@ -727,11 +753,13 @@ impl ChatSessionState {
 
     pub fn push_reasoning_block(&mut self, key: &str, text: &str) {
         if text.is_empty() { return; }
+        let now = Self::now_ms_u64() as i64;
         if let Some(row) = self.messages.iter_mut().find(|m| m.role == Role::Reasoning && m.id.as_deref() == Some(key)) {
             row.text = text.into();
             row.status = MessageStatus::Complete;
+            row.timestamp_ms = Some(now);
         } else {
-            self.messages.push(ChatMessage::new(Role::Reasoning, text).with_id(key).with_status(MessageStatus::Complete));
+            self.messages.push(ChatMessage::new(Role::Reasoning, text).with_id(key).with_status(MessageStatus::Complete).with_timestamp_ms(now));
         }
     }
 
@@ -778,6 +806,7 @@ impl ChatSessionState {
 
     pub fn start_tool(&mut self, id: Option<&str>, name: &str, args: Option<&Value>) -> usize {
         let tool_name = if name.trim().is_empty() { "tool" } else { name };
+        let now = Self::now_ms_u64() as i64;
         let id = id.filter(|v| !v.trim().is_empty()).map(str::to_string).unwrap_or_else(|| {
             self.next_tool_id += 1;
             format!("tool:{}", self.next_tool_id)
@@ -791,12 +820,13 @@ impl ChatSessionState {
                 t.running = true;
             }
             msg.status = MessageStatus::Streaming;
+            msg.timestamp_ms = Some(now);
             if msg.subagent.is_none() { msg.subagent = subagent_run_from_args(tool_name, args); }
             return index;
         }
         let mut tool = ChatToolState::new(id, tool_name);
         tool.args = args.cloned();
-        let mut row = ChatMessage::new(Role::Tool, legacy_tool_line(tool_name, args)).with_status(MessageStatus::Streaming).with_tool(tool);
+        let mut row = ChatMessage::new(Role::Tool, legacy_tool_line(tool_name, args)).with_status(MessageStatus::Streaming).with_tool(tool).with_timestamp_ms(now);
         if let Some(run) = subagent_run_from_args(tool_name, args) { row = row.with_subagent(run); }
         self.messages.push(row);
         self.messages.len() - 1
@@ -834,6 +864,7 @@ impl ChatSessionState {
             if details.is_some() { t.details = details; }
             if !images.is_empty() { t.images = images; }
         }
+        msg.timestamp_ms = Some(Self::now_ms_u64() as i64);
         msg.status = if is_error { MessageStatus::Error } else { MessageStatus::Complete };
         msg.text = if output.is_empty() { format!("Tool: {tool_name}") } else { format!("Tool: {tool_name} → {}", truncate(&output, 400)) };
         if msg.subagent.is_none() && is_subagent_tool(&tool_name) {
@@ -854,7 +885,11 @@ impl ChatSessionState {
     pub(super) fn push_user_message(&mut self, text: &str, images: &[ChatImage]) {
         self.task_dock.note_user_prompt();
         self.hint_bar = None;
-        self.messages.push(ChatMessage::new(Role::User, text).with_images(images.to_vec()).with_status(MessageStatus::Complete));
+        let now = Self::now_ms_u64() as i64;
+        let row = ChatMessage::new(Role::User, text).with_images(images.to_vec()).with_status(MessageStatus::Complete);
+        let row = if row.timestamp_ms.is_some() { row } else { row.with_timestamp_ms(now) };
+        self.live_turn_started_ms = Some(row.timestamp_ms.unwrap_or(now));
+        self.messages.push(row);
         if self.title_auto.is_none() {
             if !mt_gpui_chat::model::find::visible_row("user", text).text.trim().is_empty() { self.seed_title_from(text); }
             else if !images.is_empty() && self.title == "New chat" { self.title = "Image chat".into(); }
@@ -887,6 +922,7 @@ impl ChatSessionState {
             self.finish_streaming(MessageStatus::Complete);
             self.finish_reasoning(MessageStatus::Complete);
             self.settle_running();
+            self.finish_turn_clock();
             if was_busy || self.started { self.status = "Idle".into(); }
         }
     }

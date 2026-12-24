@@ -271,6 +271,10 @@ impl ChatSessionState {
                 "idle" => if !self.compacting { self.busy = false; },
                 _ => {}
             },
+            "turn_duration" => {
+                let ms = record.get("duration_ms").or_else(|| record.get("durationMs")).and_then(Value::as_f64);
+                if let Some(ms) = ms { self.note_turn_duration(ms); }
+            }
             _ => {}
         }
     }

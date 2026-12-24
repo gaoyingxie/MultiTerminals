@@ -678,6 +678,8 @@ pub enum ChatWorkspaceEvent {
     OpenBotThread { bot_id: String, thread_id: String },
     /// Open the shared code review surface for the active project chat session.
     OpenReview { tab_id: String, cwd: String },
+    /// Open the Presentation Reviewer file picker from the chat toolbar.
+    OpenPptxReviewer,
 }
 
 /// The terminal-side handoff payload for a regular chat session switched back
@@ -988,6 +990,7 @@ pub struct ChatWorkspace {
     base_theme: GraphiteTheme,
     zoom: f32,
     chat_width: Option<f32>,
+    pptx_reviewer_enabled: bool,
     sessions: Vec<SessionSlot>,
     active: usize,
     selected_agent: AgentKind,
@@ -1277,6 +1280,7 @@ impl ChatWorkspace {
             base_theme: GraphiteTheme::dark(),
             zoom: 1.0,
             chat_width: None,
+            pptx_reviewer_enabled: false,
             sessions: Vec::new(),
             active: 0,
             selected_agent: AgentKind::Pi,
@@ -1409,6 +1413,15 @@ impl ChatWorkspace {
         cx.notify();
     }
 
+    /// Show or hide the Presentation Reviewer shortcut in the chat toolbar.
+    pub fn set_pptx_reviewer_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.pptx_reviewer_enabled == enabled {
+            return;
+        }
+        self.pptx_reviewer_enabled = enabled;
+        cx.notify();
+    }
+
     pub fn chat_width(&self) -> Option<f32> {
         self.chat_width
     }
@@ -1422,9 +1435,15 @@ impl ChatWorkspace {
     ) {
         self.selected_cwd = cwd.clone();
         self.selected_project_name = project_name;
+        let home = mt_core::paths::home_dir();
         if let Some(slot) = self.sessions.get_mut(self.active) {
             if !slot.state.started && !slot.state.side {
                 slot.state.cwd = cwd;
+                let cwd = slot.state.cwd.clone();
+                slot.view.update(cx, |view, cx| {
+                    view.set_cwd(cwd, cx);
+                    view.set_home(Some(home), cx);
+                });
             }
         }
         cx.notify();

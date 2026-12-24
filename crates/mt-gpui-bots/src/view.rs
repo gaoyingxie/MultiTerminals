@@ -423,7 +423,7 @@ impl BotsView {
     }
     pub fn take_pending_wakes(&mut self, session_id: &str, cx: &mut Context<Self>) -> Vec<BotWakeEvent> {
         let wakes = self.state.take_pending_wakes(session_id);
-        cx.notify();
+        if !wakes.is_empty() { cx.notify(); }
         wakes
     }
     pub fn pending_wakes_count(&self, session_id: &str) -> usize { self.state.pending_wakes_for(session_id) }

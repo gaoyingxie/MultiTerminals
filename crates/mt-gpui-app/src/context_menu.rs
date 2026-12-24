@@ -65,6 +65,7 @@ pub enum ContextTarget {
         is_directory: bool,
         missing: bool,
         editors: Vec<LinkOpenEditor>,
+        reviewer_enabled: bool,
     },
 }
 
@@ -267,16 +268,23 @@ pub fn items_for(target: &ContextTarget) -> Vec<MenuItem> {
             new_terminal_items(shells, agents)
         }
         ContextTarget::ChatFileLink {
+            path,
             line,
             column,
             is_directory,
             missing,
             editors,
-            ..
-        } => file_link_rows_for(*is_directory, *missing, editors, *line, *column)
-            .iter()
-            .map(link_row_item)
-            .collect(),
+            reviewer_enabled,
+        } => {
+            let reviewer = *reviewer_enabled
+                && !*missing
+                && !*is_directory
+                && mt_plugin_pptx_reviewer::is_supported_extension(std::path::Path::new(path));
+            file_link_rows_for(*is_directory, *missing, editors, *line, *column, reviewer)
+                .iter()
+                .map(link_row_item)
+                .collect()
+        }
     }
 }
 
@@ -402,6 +410,13 @@ pub fn action_for(target: &ContextTarget, id: &str) -> Option<ContextAction> {
                         column: *column,
                         opener_id: None,
                         force_default: true,
+                    }),
+                    "link:reviewer" => Some(ContextAction::ChatFileOpen {
+                        path: path.clone(),
+                        line: *line,
+                        column: *column,
+                        opener_id: None,
+                        force_default: false,
                     }),
                     "link:reveal" => Some(ContextAction::ChatFileReveal(path.clone())),
                     "link:copy" => Some(ContextAction::ChatFileCopyPath(path.clone())),
@@ -719,6 +734,7 @@ mod tests {
             is_directory: false,
             missing: true,
             editors: Vec::new(),
+            reviewer_enabled: false,
         };
         let items = items_for(&missing);
         assert_eq!(items.len(), 1);
@@ -744,6 +760,7 @@ mod tests {
             is_directory: false,
             missing: false,
             editors,
+            reviewer_enabled: false,
         };
         let items = items_for(&file);
         let open = items.iter().find(|item| item.id == "link:editor").expect("editor submenu");
@@ -780,6 +797,7 @@ mod tests {
             is_directory: true,
             missing: false,
             editors: Vec::new(),
+            reviewer_enabled: false,
         };
         assert_eq!(
             action_for(&directory, "link:folder"),
@@ -792,5 +810,38 @@ mod tests {
             })
         );
         assert!(!items_for(&directory).iter().any(|item| item.id == "link:editor"));
+
+        let deck = ContextTarget::ChatFileLink {
+            path: "C:/a/deck.pptx".into(),
+            line: None,
+            column: None,
+            is_directory: false,
+            missing: false,
+            editors: Vec::new(),
+            reviewer_enabled: true,
+        };
+        let deck_items = items_for(&deck);
+        assert_eq!(deck_items[0].id, "link:reviewer");
+        assert_eq!(deck_items[0].label, "Open in Presentation Reviewer");
+        assert_eq!(
+            action_for(&deck, "link:reviewer"),
+            Some(ContextAction::ChatFileOpen {
+                path: "C:/a/deck.pptx".into(),
+                line: None,
+                column: None,
+                opener_id: None,
+                force_default: false,
+            })
+        );
+        let disabled = ContextTarget::ChatFileLink {
+            path: "C:/a/deck.pptx".into(), line: None, column: None, is_directory: false,
+            missing: false, editors: Vec::new(), reviewer_enabled: false,
+        };
+        assert!(!items_for(&disabled).iter().any(|item| item.id == "link:reviewer"));
+        let legacy = ContextTarget::ChatFileLink {
+            path: "C:/a/legacy.ppt".into(), line: None, column: None, is_directory: false,
+            missing: false, editors: Vec::new(), reviewer_enabled: true,
+        };
+        assert!(!items_for(&legacy).iter().any(|item| item.id == "link:reviewer"));
     }
 }

@@ -13,7 +13,7 @@ static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Rewrite resolved file paths and bare URLs into Markdown links.
 pub fn linkify_markdown_paths(source: &str, cwd: &str, home: Option<&str>) -> String {
-    if cwd.trim().is_empty() || source.is_empty() { return source.to_string(); }
+    if source.is_empty() { return source.to_string(); }
     let mut out = String::with_capacity(source.len() + 64);
     let mut fence: Option<(char, usize)> = None;
     for line in source.split_inclusive('\n') {
@@ -154,20 +154,17 @@ fn linkify_plain_segment(segment: &str, cwd: &str, home: Option<&str>) -> String
         replacements.push((found.start(), end, format!("[{}](<{url}>)", escape_markdown_label(url))));
     }
 
-    if !cwd.trim().is_empty() {
-        for link in resolve_file_links(segment, cwd, home) {
-            if !(link.display_text.contains('/') || link.display_text.contains('\\')) { continue; }
-            let (start, end) = (utf16_to_byte(segment, link.start_index), utf16_to_byte(segment, link.end_index));
-            if start >= end || end > segment.len() || url_ranges.iter().any(|&(s, e)| start < e && end > s) {
-                continue;
-            }
-            let display = &segment[start..end];
-            if display.contains(['\n', '\r', '<', '>']) { continue; }
-            let dest = encode_path_link(&link.absolute_path, link.line, link.column);
-            replacements.push((start, end, format!("[{}]({dest})", escape_markdown_label(display))));
+    for link in resolve_file_links(segment, cwd, home) {
+        if !(link.display_text.contains('/') || link.display_text.contains('\\')) { continue; }
+        let (start, end) = (utf16_to_byte(segment, link.start_index), utf16_to_byte(segment, link.end_index));
+        if start >= end || end > segment.len() || url_ranges.iter().any(|&(s, e)| start < e && end > s) {
+            continue;
         }
+        let display = &segment[start..end];
+        if display.contains(['\n', '\r', '<', '>']) { continue; }
+        let dest = encode_path_link(&link.absolute_path, link.line, link.column);
+        replacements.push((start, end, format!("[{}]({dest})", escape_markdown_label(display))));
     }
-
     if replacements.is_empty() { return segment.to_string(); }
     replacements.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
     let (mut out, mut cursor) = (String::with_capacity(segment.len() + 32), 0usize);
@@ -260,5 +257,86 @@ mod tests {
         let out = linkify_markdown_paths("See https://example.com/a_b?q=1.", "C:/work", None);
         assert!(out.contains("[https://example.com/a\\_b?q=1](<https://example.com/a_b?q=1>)"));
         assert!(out.ends_with('.'));
+    }
+
+    #[test]
+    fn links_quoted_chinese_paths() {
+        let out = linkify_markdown_paths(r#"打开 "src/中文文件.ts:7" 完成"#, "G:/repo", Some("C:/Users/me"));
+        assert!(out.contains("[src/中文文件.ts:7](mtpath:"), "{out}");
+        assert_eq!(
+            parse_link_target(&href_after(&out), "", None),
+            Some(LinkTarget::File {
+                path: "G:/repo/src/中文文件.ts".to_string(),
+                line: Some(7),
+                column: None,
+            })
+        );
+        assert!(out.starts_with("打开 \""));
+        assert!(out.ends_with("\" 完成"));
+    }
+
+    #[test]
+    fn links_inline_code_chinese_paths() {
+        let out = linkify_markdown_paths("Edit `src/中文文件.ts` today", "G:/repo", None);
+        assert!(out.contains("[`src/中文文件.ts`](mtpath:"), "{out}");
+        assert_eq!(
+            parse_link_target(&href_after(&out), "", None),
+            Some(LinkTarget::File {
+                path: "G:/repo/src/中文文件.ts".to_string(),
+                line: None,
+                column: None,
+            })
+        );
+    }
+
+    #[test]
+    fn links_dotfile_preserves_windows_backslashes() {
+        let out = linkify_markdown_paths(
+            r"See C:\Users\gaoyingxie\.claude.json now",
+            "",
+            Some(r"C:\Users\gaoyingxie"),
+        );
+        assert!(out.contains(r"[C:\\Users\\gaoyingxie\\.claude.json](mtpath:"), "{out}");
+        assert_eq!(
+            parse_link_target(&href_after(&out), "", None),
+            Some(LinkTarget::File {
+                path: "C:/Users/gaoyingxie/.claude.json".to_string(),
+                line: None,
+                column: None,
+            })
+        );
+    }
+
+    #[test]
+    fn empty_cwd_still_links_absolute_and_home_paths() {
+        let plain = linkify_markdown_paths(r"See C:\work\src\main.rs now", "", Some(r"C:\Users\me"));
+        assert!(plain.contains(r"[C:\\work\\src\\main.rs](mtpath:"), "{plain}");
+        assert_eq!(
+            parse_link_target(&href_after(&plain), "", None),
+            Some(LinkTarget::File {
+                path: "C:/work/src/main.rs".to_string(),
+                line: None,
+                column: None,
+            })
+        );
+
+        let code = linkify_markdown_paths(r"Edit `C:\work\src\main.rs` now", "", None);
+        assert!(code.contains(r"[`C:\work\src\main.rs`](mtpath:"), "{code}");
+
+        let home = linkify_markdown_paths("Open ~/notes.md today", "", Some(r"C:\Users\me"));
+        assert!(home.contains(r"[\~/notes.md](mtpath:"), "{home}");
+        assert_eq!(
+            parse_link_target(&href_after(&home), "", None),
+            Some(LinkTarget::File {
+                path: "C:/Users/me/notes.md".to_string(),
+                line: None,
+                column: None,
+            })
+        );
+
+        assert_eq!(
+            linkify_markdown_paths("Edit src/relative.ts today", "", None),
+            "Edit src/relative.ts today"
+        );
     }
 }

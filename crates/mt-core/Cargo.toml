@@ -1,6 +1,6 @@
 [package]
 name = "mt-core"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 publish = false
 description = "UI-agnostic backend core extracted from the Tauri shell for the GPUI migration"

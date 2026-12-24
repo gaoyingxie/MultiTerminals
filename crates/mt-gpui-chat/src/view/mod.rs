@@ -27,12 +27,14 @@ mod startup_card;
 mod subagent_sheet;
 mod thinking;
 mod timeline_row;
+mod turns;
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
@@ -128,6 +130,8 @@ pub struct ChatView {
     pub(super) composer_controls: ComposerControls,
     queue_panel: Option<QueuePanelFactory>,
     queue_panel_sig: u64,
+    status_clock_running: bool,
+    status_clock_task: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -249,6 +253,8 @@ impl ChatView {
             composer_controls: ComposerControls::default(),
             queue_panel: None,
             queue_panel_sig: 0,
+            status_clock_running: false,
+            status_clock_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -274,8 +280,17 @@ impl ChatView {
     pub fn code_wrap(&self) -> bool { self.state.code_wrap() }
     pub fn show_visual_source(&self) -> bool { self.state.show_visual_source() }
 
-    pub fn set_cwd(&mut self, cwd: impl Into<String>, cx: &mut Context<Self>) { self.cwd = cwd.into(); cx.notify(); }
-    pub fn set_home(&mut self, home: Option<String>, cx: &mut Context<Self>) { self.home = home; cx.notify(); }
+    pub fn set_cwd(&mut self, cwd: impl Into<String>, cx: &mut Context<Self>) {
+        let cwd = cwd.into();
+        if self.cwd == cwd { return; }
+        self.cwd = cwd;
+        cx.notify();
+    }
+    pub fn set_home(&mut self, home: Option<String>, cx: &mut Context<Self>) {
+        if self.home == home { return; }
+        self.home = home;
+        cx.notify();
+    }
     pub fn set_persona(&mut self, persona: Option<ChatPersona>, cx: &mut Context<Self>) { self.persona = persona; cx.notify(); }
     pub fn set_attachment_picker(&mut self, picker: Option<AttachmentPicker>) { self.attachment_picker = picker; }
     pub fn set_background_tasks(&mut self, tasks: Vec<ChatBackgroundTask>, cx: &mut Context<Self>) { self.state.set_background_tasks(tasks); cx.notify(); }
@@ -285,18 +300,25 @@ impl ChatView {
     pub fn set_theme(&mut self, theme: GraphiteTheme, cx: &mut Context<Self>) { self.theme = theme; cx.notify(); }
     pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) { self.state.toggle_code_wrap(); cx.notify(); }
     pub fn toggle_visual_source(&mut self, cx: &mut Context<Self>) { self.state.toggle_visual_source(); cx.notify(); }
-    pub fn set_read_only(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_read_only(on); cx.notify(); }
+    pub fn set_read_only(&mut self, on: bool, cx: &mut Context<Self>) { if self.state.is_read_only() != on { self.state.set_read_only(on); cx.notify(); } }
     pub fn set_approval(&mut self, prompt: Option<TuiPermissionPrompt>, cx: &mut Context<Self>) { self.state.set_approval(prompt); cx.notify(); }
     pub fn clear_approval(&mut self, cx: &mut Context<Self>) { self.state.set_approval(None); cx.notify(); }
     pub fn set_commands(&mut self, commands: Vec<ChatCommand>, live: bool) { self.commands = commands; self.live_commands = live; }
     pub fn set_file_index(&mut self, files: Vec<String>) { self.file_index = files; }
-    pub fn set_reply_target(&mut self, reference: Option<ChatReplyRef>, cx: &mut Context<Self>) { self.state.set_reply_target(reference); cx.notify(); }
-    pub fn set_tps(&mut self, tps: Option<f64>, cx: &mut Context<Self>) { self.state.set_tps(tps); cx.notify(); }
-    pub fn set_following_terminal(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_following_terminal(on); cx.notify(); }
-    pub fn set_connection_closed(&mut self, on: bool, cx: &mut Context<Self>) { self.state.set_connection_closed(on); cx.notify(); }
-    pub fn set_notice(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) { self.state.set_notice(notice); cx.notify(); }
-    pub fn set_hint_bar(&mut self, hint: Option<ChatHintBar>, cx: &mut Context<Self>) { self.state.set_hint_bar(hint); cx.notify(); }
-    pub fn set_jump_target(&mut self, index: Option<usize>, cx: &mut Context<Self>) { self.state.set_jump_target(index); cx.notify(); }
+    pub fn set_reply_target(&mut self, reference: Option<ChatReplyRef>, cx: &mut Context<Self>) {
+        if self.state.reply_target() != reference.as_ref() { self.state.set_reply_target(reference); cx.notify(); }
+    }
+    pub fn set_tps(&mut self, tps: Option<f64>, cx: &mut Context<Self>) { if self.state.set_tps(tps) { cx.notify(); } }
+    pub fn set_following_terminal(&mut self, on: bool, cx: &mut Context<Self>) { if self.state.set_following_terminal(on) { cx.notify(); } }
+    pub fn set_connection_closed(&mut self, on: bool, cx: &mut Context<Self>) { if self.state.set_connection_closed(on) { cx.notify(); } }
+    pub fn set_notice(&mut self, notice: impl Into<String>, cx: &mut Context<Self>) {
+        let notice = notice.into();
+        if self.state.notice() != Some(notice.as_str()) { self.state.set_notice(notice); cx.notify(); }
+    }
+    pub fn set_hint_bar(&mut self, hint: Option<ChatHintBar>, cx: &mut Context<Self>) { if self.state.set_hint_bar(hint) { cx.notify(); } }
+    pub fn set_jump_target(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        if self.state.jump_target() != index { self.state.set_jump_target(index); cx.notify(); }
+    }
     pub fn set_read_only_messages(&mut self, messages: Vec<ChatMessage>, cx: &mut Context<Self>) { self.set_messages(messages, cx); }
     pub fn set_selection_quote(&mut self, text: Option<String>, cx: &mut Context<Self>) { self.state.set_selection_quote(text); cx.notify(); }
 
@@ -308,8 +330,9 @@ impl ChatView {
         measured: bool,
         cx: &mut Context<Self>,
     ) {
-        self.state.set_context_meter(tokens, window, percent, measured);
-        cx.notify();
+        if self.state.set_context_meter(tokens, window, percent, measured) {
+            cx.notify();
+        }
     }
 
     pub fn set_queue_panel(&mut self, sig: u64, panel: Option<QueuePanelFactory>, cx: &mut Context<Self>) {
@@ -332,8 +355,48 @@ impl ChatView {
         self.loading_history = false;
         self.queue_panel = None;
         self.queue_panel_sig = 0;
+        self.stop_status_clock();
         self.timeline_scroll.reset_session();
         cx.notify();
+    }
+
+    fn has_working_turn(&self) -> bool {
+        turns::has_working_turn(self.state.messages(), turns::now_ms(), self.state.is_busy())
+    }
+
+    fn stop_status_clock(&mut self) {
+        self.status_clock_running = false;
+        drop(self.status_clock_task.take());
+    }
+
+    /// A working turn owns one shared 1-second clock; it stops the moment the
+    /// turn settles or the view goes idle.
+    fn sync_status_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.has_working_turn() {
+            self.stop_status_clock();
+            return;
+        }
+        if self.status_clock_running { return; }
+        self.status_clock_running = true;
+        let weak = cx.entity().downgrade();
+        let task = cx.spawn(async move |_this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep = weak
+                    .update(cx, |view, cx| {
+                        if !view.status_clock_running { return false; }
+                        if !view.has_working_turn() {
+                            view.status_clock_running = false;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep { break; }
+            }
+        });
+        self.status_clock_task = Some(task);
     }
 
     fn clear_row_caches(&mut self) {
@@ -482,6 +545,7 @@ impl ChatView {
         self.state.set_selection_quote(None);
         let outcome = self.timeline_scroll.sync_replace(&self.state);
         self.apply_scroll_outcome(outcome);
+        self.sync_status_clock(cx);
         cx.notify();
     }
 
@@ -503,6 +567,7 @@ impl ChatView {
         self.row_text_sig.retain(|&(ix, _), _| ix < preserved);
         let outcome = self.timeline_scroll.sync_patch(&self.state, prefix_len);
         self.apply_scroll_outcome(outcome);
+        self.sync_status_clock(cx);
         cx.notify();
     }
 
@@ -517,12 +582,14 @@ impl ChatView {
         self.state.push_text(delta);
         let outcome = self.timeline_scroll.sync_streaming(&self.state);
         self.apply_scroll_outcome(outcome);
+        if !self.status_clock_running { self.sync_status_clock(cx); }
         cx.notify();
     }
 
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.state.set_busy(busy);
         self.sync_timeline_list();
+        self.sync_status_clock(cx);
         cx.notify();
     }
 
@@ -748,8 +815,8 @@ impl ChatView {
     }
 
     fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.state.accept_completion() {
-            self.composer_input.update(cx, |i, cx| i.set_value(&text, window, cx));
+        if let Some((text, caret)) = self.state.accept_completion() {
+            self.composer_input.update(cx, |i, cx| { i.set_value(&text, window, cx); i.set_selected_range(caret..caret, cx); });
             cx.notify();
         }
     }
@@ -872,12 +939,15 @@ impl Render for ChatView {
                     canvas(
                         move |bounds, window, cx| {
                             let h = f32::from(bounds.size.height);
-                            if (height_store.get() - h).abs() > 0.5 {
+                            let prev = height_store.get();
+                            if (prev - h).abs() > 0.5 {
                                 height_store.set(h);
-                                let weak = weak_height.clone();
-                                window.defer(cx, move |_, cx| {
-                                    if let Some(e) = weak.upgrade() { e.update(cx, |_, cx| cx.notify()); }
-                                });
+                                if question_rail::rail_fit(prev) != question_rail::rail_fit(h) {
+                                    let weak = weak_height.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        if let Some(e) = weak.upgrade() { e.update(cx, |_, cx| cx.notify()); }
+                                    });
+                                }
                             }
                         },
                         |_, _, _, _| {},

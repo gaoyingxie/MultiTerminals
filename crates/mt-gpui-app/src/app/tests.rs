@@ -480,8 +480,9 @@ fn sidebar_working_spinner_shows_only_for_busy_without_attention_or_done() {
     assert!(!shows_working_spinner(true, false, true));
     assert!(!shows_working_spinner(false, true, true));
     let sidebar = include_str!("sidebar.rs");
-    assert!(sidebar.contains("shows_working_spinner(has_attention, has_done, is_busy)"));
-    assert!(sidebar.contains("Spinner::new()"));
+    assert!(sidebar.contains("!is_dead && shows_working_spinner(has_attention, has_done, is_busy)"));
+    assert!(sidebar.contains("StatusDot::tone(theme, Tone::Accent)"));
+    assert!(!sidebar.contains("Spinner::new()"));
 }
 
 fn blank_chat_record(n: usize, cwd: &str) -> PersistedChatSession {
@@ -839,7 +840,7 @@ fn agent_sessions_use_distinct_brand_icons_in_graphite() {
     assert!(sidebar.contains("if active { theme.fg_dim.to_hsla() } else { theme.fg_faint.to_hsla() }"));
     assert!(tabs.contains("agent.icon_color(theme)"));
     assert!(tabs.contains("tab_chip_icon(theme, icon_path, selected, agent_kind.map(|agent| agent.icon_color(theme).to_hsla()))"));
-    assert!(tabs.contains("tab_chip_tag"));
+    assert!(!tabs.contains("tab_chip_tag"));
     assert!(render.contains("agent.icon_color(theme)"));
     assert!(render.contains("tab_chip_icon(theme, icon_path, is_active, agent_kind.map(|agent| agent.icon_color(theme).to_hsla()))"));
     assert!(render.contains("svg_icon(IconName::SquareTerminal.path(), 12., theme.fg_dim.to_hsla())"));

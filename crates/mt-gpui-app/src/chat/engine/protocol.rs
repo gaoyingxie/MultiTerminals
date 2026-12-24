@@ -111,6 +111,12 @@ impl ChatSessionState {
             return Vec::new();
         }
 
+        if kind == "turn_duration" {
+            let ms = record.get("durationMs").or_else(|| record.get("duration_ms")).and_then(Value::as_f64);
+            if let Some(ms) = ms { self.note_turn_duration(ms); }
+            return Vec::new();
+        }
+
         // Pre-hooks for record headers that agent_wire folds or omits.
         match (self.agent, kind) {
             (AgentKind::Pi, "message_start") => {
@@ -629,6 +635,9 @@ impl ChatSessionState {
             AgentKind::Claude => Some(self.finish_claude_result(record, stop_reason)),
             AgentKind::Codex => {
                 let status = str_at(record, "/params/turn/status");
+                if let Some(ms) = record.pointer("/params/turn/durationMs").and_then(Value::as_f64) {
+                    self.note_turn_duration(ms);
+                }
                 self.current_codex_turn_id = None;
                 self.codex_interrupt_requested = false;
                 let was_busy = self.busy;
@@ -990,6 +999,9 @@ impl ChatSessionState {
         let was_compacting = self.compacting;
         let compact_reported = std::mem::take(&mut self.compact_reported);
         let is_compact_cmd = record.get("local_command").and_then(Value::as_str) == Some("compact");
+        if let Some(ms) = record.get("duration_ms").or_else(|| record.get("durationMs")).and_then(Value::as_f64) {
+            self.note_turn_duration(ms);
+        }
         self.note_busy(false);
         if failed {
             let msg = non_empty(record.get("result"))
@@ -1183,7 +1195,7 @@ impl ChatSessionState {
                     row.id = Some(id.to_string());
                 }
             } else {
-                let mut row = ChatMessage::new(Role::Assistant, text).with_status(MessageStatus::Complete);
+                let mut row = ChatMessage::new(Role::Assistant, text).with_status(MessageStatus::Complete).with_timestamp_ms(Self::now_ms_u64() as i64);
                 row.model = model;
                 if !id.is_empty() {
                     row = row.with_id(id);

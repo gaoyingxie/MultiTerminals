@@ -193,7 +193,6 @@ impl RenderOnce for CountBadge {
         };
         div()
             .flex_none()
-            .px(px(4.))
             .rounded(px(self.theme.metrics.radius))
             .font_family(MONO_FONT_FAMILY)
             .text_size(px(self.theme.type_scale.micro))

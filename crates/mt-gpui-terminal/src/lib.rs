@@ -34,6 +34,7 @@ pub use link_panel::{
     file_link_label, missing_file_link_rows, panel_row_index, panel_rows_top, panel_size,
     place_panel, place_submenu, preview_url, read_file_preview, submenu_size, url_link_rows,
     FilePreview, LinkOpenEditor, LinkPanelAction, LinkPanelContent, LinkPanelRow, LinkPanelState,
+    ReviewerMenu,
     PanelPoint, PreviewError, PreviewLimits, PreviewLine, LINK_PANEL_DWELL_MS,
     LINK_PANEL_GRACE_MS, MISSING_FILE_HINT, PANEL_EDGE, PANEL_OFFSET, PANEL_ROW_H, SUBMENU_OVERLAP,
     SUBMENU_PAD,

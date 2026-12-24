@@ -147,17 +147,16 @@ impl SectionHead {
 
 impl RenderOnce for SectionHead {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let mut title_row = h_stack(4.).items_baseline().min_w_0()
+            .child(EllipsisLine::new(self.title, self.theme.type_scale.base_md, self.theme.fg.to_hsla()).weight(FontWeight::MEDIUM));
+        if let Some(count) = self.count {
+            title_row = title_row.child(CountBadge::new(self.theme, count));
+        }
         let mut left = h_stack(8.).min_w_0();
         if let Some(icon) = self.icon {
             left = left.child(icon.text_color(self.theme.fg_dim.to_hsla()));
         }
-        left = left.child(
-            EllipsisLine::new(self.title, self.theme.type_scale.base_md, self.theme.fg.to_hsla())
-                .weight(FontWeight::MEDIUM),
-        );
-        if let Some(count) = self.count {
-            left = left.child(CountBadge::new(self.theme, count));
-        }
+        left = left.child(title_row);
         let mut row = h_stack(8.).w_full().justify_between().child(left);
         if let Some(right) = self.right {
             row = row.child(div().flex_none().child(right));

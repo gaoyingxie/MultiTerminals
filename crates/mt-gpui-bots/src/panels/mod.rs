@@ -22,7 +22,7 @@ use mt_gpui_ui::{
 use mt_plugin_bots::types::{BotAccentColor, BotAutomationProgressPhase};
 
 use crate::actions::BotsAction;
-use crate::chrome::{btn, icon_px};
+use crate::chrome::{btn, icon_btn, icon_px};
 use crate::events::BotsViewEvent;
 use crate::model::format_relative_time;
 use crate::state::{BotWorkspaceTab, ProfileSection};
@@ -95,7 +95,9 @@ impl BotsView {
         }
         if let Some(notice) = self.state.notice.clone() {
             any = true;
-            column = column.child(Callout::new(theme, Tone::Accent, notice));
+            let dismiss = icon_btn(theme, "bots-notice-dismiss", IconName::X, "Dismiss")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.state.notice = None; cx.notify(); }));
+            column = column.child(Callout::new(theme, Tone::Accent, notice).action(dismiss));
         }
         for limit in self.state.snapshot.usage_limits.clone() {
             any = true;

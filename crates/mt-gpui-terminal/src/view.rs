@@ -188,6 +188,7 @@ pub struct TerminalView {
     link_panel: LinkPanelState,
     /// Installed file-opening editors reported by the host.
     link_openers: Vec<LinkOpenEditor>,
+    reviewer_menu: link_panel::ReviewerMenu,
     panel_hover_row: Option<usize>,
     /// Main-panel row whose submenu flyout is open, if any.
     panel_submenu_row: Option<usize>,
@@ -257,6 +258,7 @@ impl TerminalView {
             composition: CompositionState::default(),
             link_panel: LinkPanelState::new(),
             link_openers: Vec::new(),
+            reviewer_menu: link_panel::ReviewerMenu::default(),
             panel_hover_row: None,
             panel_submenu_row: None,
             panel_submenu_hover: None,
@@ -315,6 +317,16 @@ impl TerminalView {
         }
         self.link_openers = openers;
         self.link_panel.set_openers(self.link_openers.clone());
+        self.link_panel.dismiss();
+        self.reset_panel_state();
+        self.hovered_link = None;
+    }
+
+    /// Configure the Presentation Reviewer row shown in the hover panel.
+    pub fn set_reviewer_menu(&mut self, reviewer: link_panel::ReviewerMenu) {
+        if self.reviewer_menu == reviewer { return; }
+        self.reviewer_menu = reviewer;
+        self.link_panel.set_reviewer_menu(reviewer);
         self.link_panel.dismiss();
         self.reset_panel_state();
         self.hovered_link = None;
@@ -540,7 +552,8 @@ impl TerminalView {
             LinkPanelAction::Submenu
             | LinkPanelAction::OpenInEditor { .. }
             | LinkPanelAction::OpenWithDefault
-            | LinkPanelAction::Reveal => {}
+            | LinkPanelAction::Reveal
+            | LinkPanelAction::OpenInReviewer => {}
         }
         cx.emit(TerminalPanelEvent::Action {
             target: target.clone(),

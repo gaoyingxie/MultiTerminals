@@ -385,16 +385,6 @@ impl AppView {
 
         let right_chrome = h_stack(4.)
             .flex_none()
-            .when(self.settings.plugins.pptx_reviewer, |el| {
-                el.child(stop_drag(div()).child(icon_button(
-                    theme,
-                    SharedString::from("open-pptx-reviewer"),
-                    IconName::FileText,
-                    "Review presentation (Ctrl+Shift+O)",
-                    cx,
-                    |this, cx| this.pick_presentation_to_review(cx),
-                )))
-            })
             .when(!sidebar_visible, |el| {
                 el.child(stop_drag(div()).child(icon_button(
                     theme,

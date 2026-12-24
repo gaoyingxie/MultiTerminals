@@ -416,8 +416,11 @@ impl ChatWorkspace {
         self.seed_models_for_state(&mut state);
         let composer_controls = composer_controls_for(&state);
         let (meter, measured) = state.context_meter();
+        let (cwd, home) = (state.cwd.clone(), mt_core::paths::home_dir());
         view.update(cx, |view, cx| {
             view.set_theme(theme, cx);
+            view.set_cwd(cwd, cx);
+            view.set_home(Some(home), cx);
             view.set_subagent_stop_enabled(agent == AgentKind::Pi, cx);
             view.set_attachment_picker(Some(attachment_file_picker()));
             if let Some(p) = persona {
@@ -1524,8 +1527,14 @@ impl ChatWorkspace {
             state.side_parent = Some(parent_tab_id);
         }
         let view = self.sessions[index].view.clone();
+        let (cwd, home) = (
+            self.sessions[index].state.cwd.clone(),
+            mt_core::paths::home_dir(),
+        );
         view.update(cx, |view, cx| {
             view.set_subagent_stop_enabled(parent_agent == AgentKind::Pi, cx);
+            view.set_cwd(cwd, cx);
+            view.set_home(Some(home), cx);
         });
         self.ensure_models(index, cx);
         // Keep the main conversation selected in the tab bar; the side chat

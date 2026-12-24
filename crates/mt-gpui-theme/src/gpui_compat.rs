@@ -103,6 +103,7 @@ pub fn titlebar_window_options(spec: TitlebarWindowSpec) -> WindowOptions {
     options.show = spec.show;
     options.window_bounds = spec.bounds;
     options.window_min_size = spec.min_size;
+    options.inactive_frame_interval = Some(std::time::Duration::from_millis(100));
     options
 }
 
@@ -421,6 +422,7 @@ mod tests {
         assert!(!opts.show);
         assert_eq!(opts.window_bounds, Some(bounds));
         assert_eq!(opts.window_min_size, Some(min_size));
+        assert_eq!(opts.inactive_frame_interval, Some(std::time::Duration::from_millis(100)));
         let titlebar = opts
             .titlebar
             .as_ref()

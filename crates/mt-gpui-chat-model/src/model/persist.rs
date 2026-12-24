@@ -270,6 +270,14 @@ pub fn records_to_messages(records: &[JournalRecord]) -> Vec<ChatMessage> {
                 let text = match r.str_field("text") { "" => r.str_field("summary"), s => s };
                 if !text.is_empty() { messages.push(ChatMessage::new(Role::System, text)); }
             }
+            "turn_duration" => {
+                let ms = r.num_field("durationMs").or_else(|| r.num_field("duration_ms")).unwrap_or(0.0);
+                if ms.is_finite() && ms > 0.0 {
+                    if let Some(user) = messages.iter_mut().rev().find(|m| m.role == Role::User) {
+                        user.duration_ms = Some(ms.round() as i64);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -569,6 +577,36 @@ mod tests {
         assert_eq!(rows[1].text, "public answer");
         assert_eq!(rows[2].role, Role::Tool);
         assert_eq!(rows[2].tool.as_ref().unwrap().argument_summary(), "a.rs");
+    }
+
+    #[test]
+    fn replay_attaches_turn_duration_to_latest_user_row() {
+        let lines = [
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":1000,"item":{"type":"UserMessage","content":[{"type":"text","text":"first"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:01.000Z","type":"event_msg","payload":{"type":"item_completed","completed_at_ms":2000,"item":{"type":"AgentMessage","content":[{"type":"text","text":"one"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:05.000Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":4000}}),
+            json!({"timestamp":"2026-11-25T01:00:06.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-11-25T01:00:06.000Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":6000,"item":{"type":"UserMessage","content":[{"type":"text","text":"second"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:07.000Z","type":"event_msg","payload":{"type":"item_completed","completed_at_ms":7000,"item":{"type":"AgentMessage","content":[{"type":"text","text":"two"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:09.500Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":2500}}),
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let rows = replay_messages("codex", &lines);
+        let users: Vec<&ChatMessage> = rows.iter().filter(|m| m.role == Role::User).collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].duration_ms, Some(4000));
+        assert_eq!(users[1].duration_ms, Some(2500));
+        assert!(rows.iter().filter(|m| m.role != Role::User).all(|m| m.duration_ms.is_none()));
+
+        let ignored = records_to_messages(&[
+            JournalRecord::new("message").with("message", json!({"role": "user", "content": "q"})),
+            JournalRecord::new("turn_duration").with("durationMs", 0),
+        ]);
+        assert!(ignored[0].duration_ms.is_none());
     }
 
 }

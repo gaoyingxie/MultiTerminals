@@ -6,7 +6,7 @@ use gpui::{
     div, px, AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, IntoElement,
     MouseButton, MouseDownEvent, SharedString,
 };
-use gpui_component::{spinner::Spinner, Icon, Sizable};
+use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
 use mt_gpui_shell::notifications::NotifyKind;
 use mt_gpui_theme::gpui_compat::{colored_icon, svg_icon, tooltip_builder};
@@ -100,9 +100,9 @@ impl AppView {
         let chat_slots = self.chat.read(cx).project_chat_slots();
         let active_chat = self.chat.read(cx).active_tab_id();
         let registry = self.session_registry(&chat_slots, active_chat.as_deref(), self.active_tab == MainTab::Chat);
-        let mut list = v_stack(1.).id("sidebar-list").flex_none().min_h_0().px(px(8.)).py(px(4.));
-        for group in &self.groups {
-            list = list.child(self.render_workspace_band(group, theme, cx));
+        let mut list = v_stack(1.).id("sidebar-list").flex_none().min_h_0().px(px(8.)).pb(px(4.));
+        for (index, group) in self.groups.iter().enumerate() {
+            list = list.child(self.render_workspace_band(group, index == 0, theme, cx));
             if group.workspace.collapsed {
                 continue;
             }
@@ -130,7 +130,7 @@ impl AppView {
             }));
 
 
-        let header = div().flex_none().h(px(32.)).px(px(12.)).child(
+        let header = h_stack(0.).flex_none().h(px(32.)).px(px(12.)).child(
             SectionHead::new(*theme, "Projects")
                 .count(self.workspace.state.projects.len())
                 .right(
@@ -194,7 +194,7 @@ impl AppView {
             .child(resizer)
     }
 
-    fn render_workspace_band(&self, group: &SidebarGroup, theme: &GraphiteTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace_band(&self, group: &SidebarGroup, is_first: bool, theme: &GraphiteTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = group.workspace.clone();
         let (ws_toggle, ws_toggle_name, ws_add, ws_drop, ws_drop_proj, ws_move, ws_ctx) = (
             ws.id.clone(), ws.id.clone(), ws.id.clone(), ws.id.clone(), ws.id.clone(), ws.id.clone(), ws.id.clone(),
@@ -206,7 +206,7 @@ impl AppView {
         h_stack(4.)
             .id(gpui::ElementId::Name(SharedString::from(format!("workspace-{}", ws.id))))
             .group(ws_group)
-            .mt(px(8.)).h(px(24.)).pl(px(8.)).pr(px(4.)).rounded(px(theme.metrics.radius))
+            .when(!is_first, |el| el.mt(px(8.))).h(px(24.)).pl(px(8.)).pr(px(4.)).rounded(px(theme.metrics.radius))
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .on_drag(drag, |d: &WorkspaceDrag, _, _, cx| cx.new(|_| DragPreviewView { label: SharedString::from(d.label.clone()) }))
             .on_drag_move::<WorkspaceDrag>(cx.listener(move |this, e: &DragMoveEvent<WorkspaceDrag>, _, cx| {
@@ -428,8 +428,8 @@ impl AppView {
         let has_attention = unread_kind == Some(NotifyKind::NeedsInput) || agent_snap.is_some_and(|a| a.attention);
         let has_done = !has_attention && (unread_kind == Some(NotifyKind::Done) || agent_snap.is_some_and(|a| a.done));
         let is_busy = agent_snap.is_some_and(|a| a.busy) || self.chat.read(cx).tab_busy(&entry.id);
-        let show_spinner = shows_working_spinner(has_attention, has_done, is_busy);
         let is_dead = !is_chat && term.is_some_and(|t| matches!(t.status, TerminalStatus::Exited { .. } | TerminalStatus::Failed(_) | TerminalStatus::DryRun(_)));
+        let show_spinner = !is_dead && shows_working_spinner(has_attention, has_done, is_busy);
         let mark = if has_attention {
             Some((IconName::CircleAlert, theme.warn.to_hsla()))
         } else if has_done {
@@ -454,7 +454,7 @@ impl AppView {
             })
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .tooltip(tooltip_builder(format!("{} — {} — {}", entry.title, entry.cwd, status_text)))
-            .when(show_spinner, |el| el.child(div().flex_none().child(Spinner::new().icon(IconName::LoaderCircle).with_size(px(12.)).ease(gpui::linear).color(icon_color))))
+            .when(show_spinner, |el| el.child(div().flex_none().child(StatusDot::tone(theme, Tone::Accent).size(6.0))))
             .child(svg_icon(icon_path, 12., icon_color))
             .child(
                 div()

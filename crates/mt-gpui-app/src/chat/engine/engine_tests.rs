@@ -2172,3 +2172,54 @@ fn codex_compaction_marks_stale_usage_estimated_until_token_usage_refreshes() {
     assert_eq!(x.usage.as_ref().map(|u| u.context as u64), Some(9_000));
     assert_eq!(x.usage.as_ref().and_then(|u| u.estimated), Some(false));
 }
+
+#[test]
+fn live_turns_stamp_user_time_and_attach_turn_duration() {
+    let mut pi = pi_session();
+    pi.echo_user("question");
+    assert!(pi.messages[0].timestamp_ms.is_some_and(|ts| ts > 0));
+    pi.apply_record(&json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "hi" }
+    }));
+    assert!(pi.messages.last().and_then(|m| m.timestamp_ms).is_some());
+    pi.apply_record(&json!({ "type": "agent_settled", "aborted": false }));
+    assert!(pi.messages[0].duration_ms.is_some());
+
+    let mut claude = ChatSessionState::new("claude-dur", AgentKind::Claude, "C:/w");
+    claude.set_started();
+    claude.echo_user("question");
+    claude.apply_record(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "duration_ms": 4200
+    }));
+    assert_eq!(claude.messages[0].duration_ms, Some(4200));
+
+    let mut timed = ChatSessionState::new("claude-timed", AgentKind::Claude, "C:/w");
+    timed.set_started();
+    timed.echo_user("question");
+    timed.apply_record(&json!({
+        "type": "system",
+        "subtype": "turn_duration",
+        "duration_ms": 1500
+    }));
+    assert_eq!(timed.messages[0].duration_ms, Some(1500));
+
+    let mut codex = ChatSessionState::new("codex-dur", AgentKind::Codex, "C:/w");
+    codex.set_started();
+    codex.codex_thread_id = Some("thread-1".into());
+    codex.echo_user("question");
+    codex.apply_record(&json!({
+        "method": "turn/completed",
+        "params": { "threadId": "thread-1", "turn": { "id": "t1", "status": "completed", "durationMs": 2500 } }
+    }));
+    assert_eq!(codex.messages[0].duration_ms, Some(2500));
+
+    let mut raw = ChatSessionState::new("raw-dur", AgentKind::Pi, "C:/w");
+    raw.set_started();
+    raw.echo_user("question");
+    raw.apply_record(&json!({ "type": "turn_duration", "durationMs": 3000 }));
+    assert_eq!(raw.messages[0].duration_ms, Some(3000));
+}

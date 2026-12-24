@@ -700,16 +700,18 @@ fn view_completion_accepts_slash_and_file_tokens() {
     let update = state.refresh_completion("/co", 3, Some(&files), Some(&commands), true);
     assert!(matches!(update, crate::model::session::CompletionUpdate::Show(_)));
     assert!(state.completion().is_some());
-    let accepted = state.accept_completion().unwrap();
+    let (accepted, caret) = state.accept_completion().unwrap();
     assert_eq!(accepted, "/compact ");
+    assert_eq!(caret, accepted.len());
     assert!(state.completion().is_none());
 
     state.set_composer_text("see @src");
     let update = state.refresh_completion("see @src", 8, Some(&files), Some(&commands), true);
     assert!(matches!(update, crate::model::session::CompletionUpdate::Show(_)));
     state.move_completion(1);
-    let accepted = state.accept_completion().unwrap();
+    let (accepted, caret) = state.accept_completion().unwrap();
     assert_eq!(accepted, "see @src/main.rs ");
+    assert_eq!(caret, accepted.len());
 
     state.set_composer_text("see @src");
     let update = state.refresh_completion("see @src", 8, None, Some(&commands), true);
@@ -1048,7 +1050,7 @@ fn view_completion_keyboard_navigation_and_actions() {
     assert_eq!(state.completion().map(|s| s.index), Some(0));
 
     assert!(matches!(state.handle_completion_key("tab"), CompletionKeyOutcome::Accept));
-    state.accept_completion();
+    let _ = state.accept_completion();
     assert_eq!(state.composer(), "/alpha ");
     assert!(state.completion().is_none());
 
@@ -1056,7 +1058,7 @@ fn view_completion_keyboard_navigation_and_actions() {
     state.refresh_completion("/ga", 3, None, Some(&commands), true);
     assert_eq!(state.completion().map(|s| s.index), Some(0));
     assert!(matches!(state.handle_completion_key("enter"), CompletionKeyOutcome::Accept));
-    state.accept_completion();
+    let _ = state.accept_completion();
     assert_eq!(state.composer(), "/gamma ");
     assert!(state.completion().is_none());
 

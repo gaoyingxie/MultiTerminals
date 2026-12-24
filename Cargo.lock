@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "mt-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -4838,7 +4838,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpui-app"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "arboard",
  "flume",
@@ -4979,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "mt-gpui-shell"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "mt-core",
  "mt-gpui-theme",
@@ -5119,7 +5119,7 @@ dependencies = [
 
 [[package]]
 name = "multiterminals"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "mt-gpui-app",
 ]

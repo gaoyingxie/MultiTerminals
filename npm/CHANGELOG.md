@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.8
+
+（2026-12-24）Turn status clock, chat path links, Presentation Reviewer entry, Bots/tabs/sidebar polish, and UI performance fixes.
+
+- **Chat turn status clock**：each turn now shows `Working for …`, `Worked for …`, `Interrupted after …`, or `Failed after …`; agent-reported durations across Claude, Pi, and Codex win over transcript timestamps and survive history replay.
+- **Chat & Terminal path linkification**：relative paths resolve against the session `cwd`, `~/` resolves against the home directory, absolute Windows paths linkify even with an empty `cwd`, and quoted or inline-code paths (including Chinese filenames) are clickable; `.pptx` links gain `Open in Presentation Reviewer` when the plugin is enabled.
+- **Presentation Reviewer entry and toolbar ordering**：the titlebar button moved into the Chat toolbar as a compact icon action (shortcut `Ctrl+Shift+O` unchanged), while `.pptx` links still offer the reviewer in their context menu.
+- **Sidebar, tabs, and Bots polish**：tightened Projects header spacing and count-badge alignment, removed the redundant agent text tag on tabs that already carry the agent icon, and added a dismiss button to the Bots status banner.
+- **Chat input and UI performance**：accepting a completion with `Tab`/`Enter` now restores the caret position; replaced the 60fps sidebar spinner with a lightweight accent status dot and cached hot render paths so idle windows stop redrawing.
+
 ## 1.0.7
 
 （2026-12-24）Built-in Presentation Reviewer, background agent-host chat keepalive, unified Settings gear menu, and chat/browser fixes.

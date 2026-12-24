@@ -1044,6 +1044,7 @@ impl AppView {
             chat.set_chat_width(settings.chat_width.map(|w| w as f32), cx);
             let zoom = mt_gpui_shell::shell_settings::chat_zoom_scale(settings.font_size);
             chat.set_font_zoom(zoom, cx);
+            chat.set_pptx_reviewer_enabled(settings.plugins.pptx_reviewer, cx);
         });
         if e2e_flag("MT_GPUI_E2E_CHAT_DEMO") {
             let open_sheet = e2e_flag("MT_GPUI_E2E_CHAT_SHEET");

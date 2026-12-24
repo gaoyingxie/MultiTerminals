@@ -902,6 +902,7 @@ fn toolbar_keeps_session_actions_plus_history() {
             ToolbarButton::Review,
             ToolbarButton::SideChat,
             ToolbarButton::Capabilities,
+            ToolbarButton::PptxReviewer,
             ToolbarButton::Continue,
         ]
     );
@@ -948,6 +949,14 @@ fn toolbar_keeps_session_actions_plus_history() {
         "MCP servers and skills"
     );
     assert_eq!(ToolbarButton::Capabilities.panel(), None);
+    // The presentation reviewer button is gated by the plugin setting.
+    assert_eq!(ToolbarButton::PptxReviewer.id(), "chat-pptx-reviewer");
+    assert_eq!(ToolbarButton::PptxReviewer.icon(), IconName::FileText);
+    assert_eq!(
+        ToolbarButton::PptxReviewer.tooltip(),
+        "Review presentation (Ctrl+Shift+O)"
+    );
+    assert_eq!(ToolbarButton::PptxReviewer.panel(), None);
     assert_eq!(ToolbarButton::Continue.id(), "chat-continue");
     assert_eq!(ToolbarButton::Continue.icon(), IconName::CornerUpRight);
     assert_eq!(ToolbarButton::Continue.tooltip(), "Continue in a new session…");

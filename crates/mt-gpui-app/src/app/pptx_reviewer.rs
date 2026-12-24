@@ -251,6 +251,13 @@ impl AppView {
     pub(super) fn toggle_pptx_reviewer(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.settings.plugins.pptx_reviewer;
         self.update_settings(cx, |s| s.plugins.pptx_reviewer = enabled);
+        let reviewer_menu = mt_gpui_terminal::link_panel::ReviewerMenu {
+            enabled,
+            extensions: &mt_plugin_pptx_reviewer::SUPPORTED_EXTENSIONS,
+        };
+        for tab in self.terminals.values() {
+            tab.view.clone().update(cx, |v, _| v.set_reviewer_menu(reviewer_menu));
+        }
         if !enabled {
             self.close_all_pptx_reviewers(cx);
             self.status = "Presentation Reviewer disabled".to_string();

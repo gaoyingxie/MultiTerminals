@@ -85,6 +85,7 @@ impl AppView {
         self.apply_font_size(cx);
         self.apply_chat_width(cx);
         self.apply_scrollback(cx);
+        self.apply_pptx_reviewer_enabled(cx);
         self.sync_plugin_host_width(cx);
     }
 
@@ -169,6 +170,11 @@ impl AppView {
     fn apply_chat_width(&mut self, cx: &mut Context<Self>) {
         let width = self.settings.chat_width.map(|w| w as f32);
         self.chat.update(cx, |c, cx| c.set_chat_width(width, cx));
+    }
+
+    fn apply_pptx_reviewer_enabled(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.settings.plugins.pptx_reviewer;
+        self.chat.update(cx, |c, cx| c.set_pptx_reviewer_enabled(enabled, cx));
     }
 
     fn apply_scrollback(&mut self, cx: &mut Context<Self>) {
@@ -1075,9 +1081,9 @@ impl AppView {
                     self.status = "Opening workflow launch".to_string();
                 }
             }
-            ContextAction::ChatFileOpen { path, line, column, opener_id, .. } => match opener_id {
+            ContextAction::ChatFileOpen { path, line, column, opener_id, force_default } => match opener_id {
                 Some(opener_id) => self.open_file_with_opener_async(&opener_id, &path, line, column),
-                None => self.open_file_link_async(&path, line, column, true),
+                None => self.open_file_link_async(&path, line, column, force_default),
             },
             ContextAction::ChatFileReveal(path) => self.reveal_path_async(&path),
             ContextAction::ChatFileCopyPath(path) => {

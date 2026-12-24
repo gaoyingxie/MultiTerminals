@@ -65,9 +65,13 @@ fn take_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
 
-pub fn rail_model(questions: &[QuestionRow], height_px: f32) -> RailModel {
+pub fn rail_fit(height_px: f32) -> usize {
     let height = if height_px.is_finite() && height_px > 0.0 { height_px } else { RAIL_DEFAULT_HEIGHT_PX };
-    let fit = (((height + 2.0) / RAIL_MARK_STEP_PX).floor() as isize).max(1) as usize;
+    (((height + 2.0) / RAIL_MARK_STEP_PX).floor() as isize).max(1) as usize
+}
+
+pub fn rail_model(questions: &[QuestionRow], height_px: f32) -> RailModel {
+    let fit = rail_fit(height_px);
     let joined = questions.iter().map(|q| q.row_index.to_string()).collect::<Vec<_>>().join("|");
     let signature = format!("{fit}|{joined}");
     if questions.len() < RAIL_MIN_QUESTIONS {
@@ -87,19 +91,32 @@ pub fn rail_model(questions: &[QuestionRow], height_px: f32) -> RailModel {
     RailModel { visible: true, fit, step, marks, signature }
 }
 
-pub fn active_mark(marks: &[RailMark], visible_range: &Range<usize>, pinned: bool) -> Option<usize> {
-    let first = marks.first()?;
-    if pinned { return marks.last().map(|m| m.row_index); }
-    let reading = if visible_range.is_empty() {
+fn reading_row(visible_range: &Range<usize>) -> usize {
+    if visible_range.is_empty() {
         visible_range.start
     } else {
         visible_range.start + (visible_range.end - 1 - visible_range.start) / 2
-    };
+    }
+}
+
+pub fn active_mark(marks: &[RailMark], visible_range: &Range<usize>, pinned: bool) -> Option<usize> {
+    let first = marks.first()?;
+    if pinned { return marks.last().map(|m| m.row_index); }
+    let reading = reading_row(visible_range);
     Some(marks.iter().take_while(|m| m.row_index <= reading).last().unwrap_or(first).row_index)
 }
 
 pub fn next_question(marks: &[RailMark], active_row: usize) -> Option<usize> {
     marks.iter().find(|m| m.row_index > active_row).map(|m| m.row_index)
+}
+
+/// Height-independent next-question target for the status bar's
+/// "Jump to this question" button, computed directly from cached question rows.
+pub fn next_question_after_reading(questions: &[QuestionRow], visible_range: &Range<usize>) -> Option<usize> {
+    if questions.len() < RAIL_MIN_QUESTIONS { return None; }
+    let reading = reading_row(visible_range);
+    let active = questions.iter().take_while(|q| q.row_index <= reading).last().unwrap_or(&questions[0]);
+    questions.iter().find(|q| q.row_index > active.row_index).map(|q| q.row_index)
 }
 
 #[cfg(test)]
@@ -191,6 +208,16 @@ mod tests {
         ];
         assert_eq!(next_question(&marks, 0), Some(10));
         assert_eq!(next_question(&marks, 10), None);
+    }
+
+    #[test]
+    fn next_question_after_reading_is_height_independent() {
+        let rows = collect_questions(&timeline(&["one", "two", "three", "four"]));
+        let short = collect_questions(&timeline(&["one", "two", "three"]));
+        assert_eq!(next_question_after_reading(&short, &(0..2)), None);
+        assert_eq!(next_question_after_reading(&rows, &(0..2)), Some(2));
+        assert_eq!(next_question_after_reading(&rows, &(2..4)), Some(4));
+        assert_eq!(next_question_after_reading(&rows, &(6..10)), None);
     }
 
     #[test]
