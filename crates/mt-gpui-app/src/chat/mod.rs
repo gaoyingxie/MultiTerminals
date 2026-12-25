@@ -673,6 +673,7 @@ struct SessionSlot {
     /// True when this slot is attached to a live remote agent-host session.
     hot_live: bool,
     last_persisted_ledger: Option<serde_json::Value>,
+    last_synced_title: (String, Option<bool>),
 }
 
 /// Events the chat workspace surfaces to the shell for OS actions.
@@ -1849,10 +1850,9 @@ impl ChatWorkspace {
             dismissed_cap: &mut self.dismissed_cap,
         });
         let resume_closed = self.resume_picker.take().is_some();
-        let preview_closed = self
-            .sessions
-            .get(self.active)
-            .is_some_and(|slot| slot.view.update(cx, |view, cx| view.close_image_preview(cx)));
+        let preview_closed = self.sessions.iter().fold(false, |done, slot| {
+            slot.view.update(cx, |view, cx| view.close_image_preview(cx)) || done
+        });
         closed || resume_closed || preview_closed
     }
 

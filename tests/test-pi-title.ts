@@ -393,6 +393,47 @@ function naming(
   })
 }
 
+{
+  const pi = recordingPi()
+  let receivedOptions: { maxTokens?: number; temperature?: number } | undefined
+  let completeCalled = false
+  const ctx: PiTitleContext = {
+    ui: { setTitle: () => {} },
+    sessionManager: {
+      getSessionId: () => SESSION_ID,
+      getSessionName: () => undefined,
+      getEntries: () => [user('测试一下，你好')],
+    },
+    model: { provider: 'codemaker', id: 'kimi-k3.2-flash' },
+    modelRegistry: {
+      streamSimple: (_model, _context, options) => {
+        receivedOptions = options
+        return {
+          result: async () => ({
+            content: [
+              { type: 'thinking', thinking: 'User greeted in Chinese; pick a short noun phrase.' },
+              { type: 'text', text: '会话测试' },
+            ],
+          }),
+        }
+      },
+      complete: async () => {
+        completeCalled = true
+        return { content: [{ type: 'text', text: 'wrong path' }] }
+      },
+    },
+  }
+  pi.fire('session_start', ctx)
+  pi.fire('message_end', ctx, { message: { role: 'user', content: '测试一下，你好' } })
+  await flush()
+  check('naming prefers streamSimple, omits temperature, budgets thinking tokens, and extracts Chinese text after thinking', () => {
+    assert.equal(completeCalled, false)
+    assert.equal(receivedOptions?.temperature, undefined)
+    assert.ok((receivedOptions?.maxTokens ?? 0) >= 1024, `expected maxTokens >= 1024, got ${receivedOptions?.maxTokens}`)
+    assert.deepEqual(pi.names(), ['会话测试'])
+  })
+}
+
 
 // ------------------------------------------------------------ replaced sessions
 console.log('\n[replacement] a resumed session must not outlive its context')

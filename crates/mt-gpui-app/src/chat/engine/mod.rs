@@ -939,9 +939,9 @@ impl ChatSessionState {
             self.live_turn_started_ms = Some(row.timestamp_ms.unwrap_or(now));
         }
         self.messages.push(row);
-        if self.title_auto.is_none() {
+        if self.is_unnamed_title() {
             if !mt_gpui_chat::model::find::visible_row("user", text).text.trim().is_empty() { self.seed_title_from(text); }
-            else if !images.is_empty() && self.title == "New chat" { self.title = "Image chat".into(); }
+            else if !images.is_empty() { self.title = "Image chat".into(); self.title_auto = Some(true); }
         }
     }
 

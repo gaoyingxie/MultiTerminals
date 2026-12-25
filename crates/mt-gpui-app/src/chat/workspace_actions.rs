@@ -1140,10 +1140,7 @@ impl ChatWorkspace {
             .and_then(|picker| picker.sessions.iter().find(|s| s.id == session_id))
             .map(|session| session.title.clone());
         let fixed_main = self.sessions[index].bot_is_main;
-        let title_changed = !fixed_main
-            && self.sessions[index]
-                .state
-                .apply_resume_title(picked_title.as_deref());
+        if !fixed_main { self.sessions[index].state.apply_resume_title(picked_title.as_deref()); }
         let agent = self.sessions[index].state.agent;
         if agent == AgentKind::Pi && self.sessions[index].state.is_live() {
             let effects = self.sessions[index]
@@ -1170,15 +1167,6 @@ impl ChatWorkspace {
             };
             self.sync_session(index, cx);
             self.spawn_restart(tab_id, spec);
-        }
-        if title_changed {
-            if self.sessions[index].state.bot_id.is_some() {
-                if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
-                    cx.emit(event);
-                }
-            } else {
-                cx.emit(ChatWorkspaceEvent::SessionsChanged);
-            }
         }
         self.resume_picker = None;
         cx.notify();

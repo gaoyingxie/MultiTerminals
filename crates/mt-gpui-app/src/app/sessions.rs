@@ -200,15 +200,15 @@ impl AppView {
         let placeholder = self.chat_placeholder_id.take();
         let created_id = if let Some(agent_cmd) = command.filter(|c| AgentKind::from_command(c).is_some()) {
             let id = mt_core::state::mint_id("s");
-            let title = title_base
-                .filter(|t| !t.trim().is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| AgentKind::from_command(agent_cmd).map_or_else(|| "Chat".to_string(), |a| a.label().to_string()));
+            let default_label = AgentKind::from_command(agent_cmd).map_or("Chat", AgentKind::label);
+            let explicit_title = title_base.map(str::trim).filter(|t| {
+                !t.is_empty() && !t.eq_ignore_ascii_case(default_label) && !t.eq_ignore_ascii_case("Chat")
+            });
             let record = PersistedChatSession {
                 id: id.clone(),
                 agent: agent_cmd.to_string(),
-                title,
-                title_auto: Some(true),
+                title: explicit_title.unwrap_or(default_label).to_string(),
+                title_auto: explicit_title.is_some().then_some(true),
                 cwd,
                 conversation_id: None,
                 surface: Some("chat".to_string()),

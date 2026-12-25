@@ -140,9 +140,17 @@ export interface PiTitleContext {
   }
   /** The session's model, as pi's context exposes it (a live getter). */
   model?: unknown
-  /** The provider registry; `complete` runs one request with the session's own auth. */
+  /** The provider registry; `streamSimple` (or `complete`) runs one request with the session's own auth. */
   modelRegistry?: {
-    complete(
+    streamSimple?(
+      model: unknown,
+      context: {
+        systemPrompt?: string
+        messages: { role: 'user'; content: string; timestamp: number }[]
+      },
+      options?: { maxTokens?: number; temperature?: number }
+    ): { result(): Promise<{ content?: unknown }> }
+    complete?(
       model: unknown,
       context: {
         systemPrompt?: string
@@ -460,19 +468,24 @@ export default function multiTerminalsTitle(pi: PiExtensionApi): void {
     const registry = ctx.modelRegistry
     const setName = pi.setSessionName
     if (model === undefined || registry === undefined || typeof setName !== 'function') return
+    const request = {
+      systemPrompt: NAME_PROMPT,
+      messages: [{ role: 'user' as const, content: text.slice(0, 4_000), timestamp: Date.now() }]
+    }
+    // 1024 tokens and no explicit temperature: reasoning models can spend
+    // several hundred tokens thinking before emitting the title, and strict
+    // providers (e.g. Kimi / thinking gateways) reject `temperature: 0`.
+    const options = { maxTokens: 1024 }
+    const answerPromise =
+      typeof registry.streamSimple === 'function'
+        ? Promise.resolve().then(() => registry.streamSimple!(model, request, options).result())
+        : typeof registry.complete === 'function'
+          ? Promise.resolve().then(() => registry.complete!(model, request, options))
+          : null
+    if (answerPromise === null) return
     nameAttempted = true
     const sessionId = ctx.sessionManager.getSessionId()
-    void registry
-      .complete(
-        model,
-        {
-          systemPrompt: NAME_PROMPT,
-          messages: [{ role: 'user', content: text.slice(0, 4_000), timestamp: Date.now() }]
-        },
-        // 256, not 64: a thinking model may spend part of the budget before the
-        // title, and a cut-off answer is worse than a slightly larger request.
-        { maxTokens: 256, temperature: 0 }
-      )
+    void answerPromise
       .then((answer) => {
         try {
           const name = cleanSessionName(textOf(answer.content))

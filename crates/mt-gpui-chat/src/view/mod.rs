@@ -870,9 +870,8 @@ impl ChatView {
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-        if self.image_preview.is_some() && key == "escape" {
-            cx.stop_propagation();
-            self.close_image_preview(cx);
+        if self.image_preview.is_some() {
+            if key == "escape" { cx.stop_propagation(); self.close_image_preview(cx); }
             return;
         }
         if ctrl && key.eq_ignore_ascii_case("f") {
@@ -1033,7 +1032,7 @@ impl Render for ChatView {
             .children(task_dock)
             .child(composer);
         if let Some(sheet) = sheet { root = root.child(sheet); }
-        if let Some(preview) = image_preview::render_for_view(self, theme, cx) { root = root.child(preview); }
+        if let Some(preview) = image_preview::render_for_view(self, window.viewport_size(), theme, cx) { root = root.child(preview); }
         root
     }
 }

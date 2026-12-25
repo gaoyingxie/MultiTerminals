@@ -422,6 +422,7 @@ impl ChatSessionState {
                 }
                 if let Some(l) = non_empty(data.get("thinkingLevel")) { self.thinking_level = Some(l.into()); }
                 if let Some(id) = non_empty(data.get("sessionId")) { self.conversation_id = Some(id.into()); }
+                if let Some(name) = non_empty(data.get("sessionName")) { self.apply_agent_title(name); }
                 self.pi_ready = true;
                 if data.get("isStreaming").and_then(Value::as_bool) == Some(true) { self.busy = true; }
                 Vec::new()

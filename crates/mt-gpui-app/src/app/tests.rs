@@ -1201,3 +1201,76 @@ fn typing_hot_path_invariants_avoid_redundant_redraws_and_disk_io() {
         "ordinary PTY data chunks must not unconditionally redraw top-level AppView"
     );
 }
+
+
+#[test]
+fn pi_chat_title_updates_propagate_to_tab_strip_sidebar_and_persistence() {
+    use crate::chat::engine::ChatSessionState;
+    use crate::chat::AgentKind;
+    use serde_json::json;
+    use super::session_registry::{resolved_session_title, SessionRegistry};
+    use super::sessions::chat_record_from_session;
+
+    let project = mt_core::types::ProjectRecord {
+        id: "p_mah".into(),
+        name: "MahjongAI".into(),
+        path: "G:\\Projects\\MahjongAI".into(),
+        collapsed: false,
+        workspace_id: None,
+    };
+    let mut state = ChatSessionState::new("s_pi_1", AgentKind::Pi, project.path.clone());
+    state.apply_persisted(&PersistedChatSession {
+        id: "s_pi_1".into(),
+        agent: "pi".into(),
+        title: "Pi".into(),
+        title_auto: None,
+        cwd: project.path.clone(),
+        surface: Some("chat".into()),
+        ..Default::default()
+    });
+    state.echo_user("测试一下，你好");
+    state.apply_record(&json!({"type": "session_info_changed", "name": "会话测试"}));
+    let record = state.to_persisted();
+    assert_eq!(record.title, "会话测试");
+    assert_eq!(record.title_auto, Some(true));
+
+    let mut placeholder: Option<String> = None;
+    let mut hydrated = std::collections::HashSet::from(["s_pi_1".to_string()]);
+    let sessions = merge_chat_sessions(
+        &[project.clone()],
+        &[],
+        vec![record.clone()],
+        &project.id,
+        &mut placeholder,
+        &mut hydrated,
+        |_| false,
+    );
+    let chat_slots = vec![(state.tab_id.clone(), state.header_title())];
+    let registry = SessionRegistry {
+        sessions: &sessions,
+        chat_slots: &chat_slots,
+        selected_project: Some(&project.id),
+        active_chat: Some("s_pi_1"),
+        active_session: None,
+        chat_placeholder_id: None,
+        layout: None,
+        chat_surface_visible: true,
+    };
+    // Both top tab strip and left sidebar project the updated Pi title.
+    let tabs = registry.titlebar_entries();
+    let sidebar = registry.sidebar_entries(&project.id);
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(sidebar.len(), 1);
+    assert_eq!(resolved_session_title(&tabs[0].title, true, None, None), "会话测试");
+    assert_eq!(resolved_session_title(&sidebar[0].title, true, None, None), "会话测试");
+    // Persisted shell session round-trips back with the updated title intact.
+    let roundtrip = chat_record_from_session(&sessions[0]).expect("chat record");
+    assert_eq!(roundtrip.title, "会话测试");
+    assert_eq!(roundtrip.title_auto, Some(true));
+
+    // Guard: sync_session must emit SessionsChanged when a chat title changes.
+    let ws_events = include_str!("../chat/workspace_events.rs");
+    assert!(ws_events.contains("ChatWorkspaceEvent::SessionsChanged"));
+    let app_sessions = include_str!("sessions.rs");
+    assert!(app_sessions.contains("title_auto: explicit_title.is_some().then_some(true)"));
+}

@@ -63,6 +63,9 @@ impl ChatWorkspace {
         let title = slot.state.header_title();
         let agent_label = slot.state.agent.label();
         let is_bot = slot.state.bot_id.is_some();
+        let is_persisted = super::workspace_sessions::chat_slot_is_persisted(&slot.state, slot.worker_id.as_deref(), slot.workflow_step);
+        let title_changed = (slot.state.title.as_str(), slot.state.title_auto) != (slot.last_synced_title.0.as_str(), slot.last_synced_title.1);
+        if title_changed { slot.last_synced_title = (slot.state.title.clone(), slot.state.title_auto); }
         let (bot_activity, next_activity) = bot_activity_transition(
             slot.state.bot_id.as_deref(),
             &slot.state.tab_id,
@@ -92,27 +95,21 @@ impl ChatWorkspace {
             if let Some(busy) = diff.busy_changed {
                 slot.snapshot.busy = busy;
             }
-            let next_approval = if diff.approval_changed {
+            let next_approval = diff.approval_changed.then(|| {
                 let prompt = slot.state.approval.as_ref().map(|a| a.prompt.clone());
                 slot.snapshot.approval = prompt.clone();
-                Some(prompt)
-            } else {
-                None
-            };
-            let next_bg = if diff.background_tasks_changed {
+                prompt
+            });
+            let next_bg = diff.background_tasks_changed.then(|| {
                 let tasks = slot.state.background_tasks.clone();
                 slot.snapshot.background_tasks = tasks.clone();
-                Some(tasks)
-            } else {
-                None
-            };
-            let next_dock = if diff.task_dock_changed {
+                tasks
+            });
+            let next_dock = diff.task_dock_changed.then(|| {
                 let dock = slot.state.task_dock.current();
                 slot.snapshot.task_dock = dock.clone();
-                Some(dock)
-            } else {
-                None
-            };
+                dock
+            });
             slot.view.update(cx, |view, cx| {
                 apply_diff_to_chat_view(
                     view,
@@ -124,6 +121,11 @@ impl ChatWorkspace {
                     cx,
                 );
             });
+        }
+        if title_changed && is_bot {
+            if let Some(event) = Self::bot_binding_event(&self.sessions[index]) { cx.emit(event); }
+        } else if title_changed && is_persisted {
+            cx.emit(ChatWorkspaceEvent::SessionsChanged);
         }
         if let Some(event) = bot_activity {
             self.bot_thread_activities.push(event);

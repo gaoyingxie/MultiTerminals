@@ -892,6 +892,109 @@ fn resume_title_keeps_fixed_bot_main_thread_locked() {
     assert_eq!(bot_chat.to_persisted().title, "新历史会话");
 }
 
+#[test]
+fn pi_chat_auto_title_seeds_from_first_prompt_and_refines_from_agent_events() {
+    // Fresh `+` -> Pi chat starts with agent label "Pi" and unnamed title_auto = None.
+    let mut state = resume_state(AgentKind::Pi);
+    state.apply_persisted(&PersistedChatSession {
+        id: "s_pi_fresh".into(),
+        agent: "pi".into(),
+        title: "Pi".into(),
+        title_auto: None,
+        cwd: "G:/Projects/MahjongAI".into(),
+        surface: Some("chat".into()),
+        ..Default::default()
+    });
+    // Leading slash commands do not produce a bogus title.
+    state.echo_user("/compact");
+    assert_eq!(state.title, "Pi");
+    assert_eq!(state.title_auto, None);
+
+    // First real prompt immediately seeds a fallback title.
+    state.echo_user("测试一下，你好");
+    assert_eq!(state.title, "测试一下，你好");
+    assert_eq!(state.header_title(), "测试一下，你好");
+    assert_eq!(state.title_auto, Some(true));
+
+    // A later turn prompt must not overwrite the seeded auto title.
+    state.echo_user("诶，pi的标题没有更新");
+    assert_eq!(state.title, "测试一下，你好");
+
+    // Pi's `session_info_changed` refines the auto title and persists cleanly.
+    state.apply_record(&json!({"type": "session_info_changed", "name": "会话测试"}));
+    assert_eq!(state.title, "会话测试");
+    assert_eq!(state.header_title(), "会话测试");
+    assert_eq!(state.title_auto, Some(true));
+    let persisted = state.to_persisted();
+    assert_eq!(persisted.title, "会话测试");
+    assert_eq!(persisted.title_auto, Some(true));
+
+    // Pi's `get_state` response also adopts `sessionName` for auto-titled sessions.
+    let _ = state.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": { "sessionId": "pi-conv-1", "sessionName": "麻将 AI 对话测试" }
+    }));
+    assert_eq!(state.title, "麻将 AI 对话测试");
+    assert_eq!(state.title_auto, Some(true));
+
+    // Legacy v1.0.9 Pi chats persisted with `title: "Pi", title_auto: Some(true)` heal on next prompt.
+    let mut legacy = resume_state(AgentKind::Pi);
+    legacy.apply_persisted(&PersistedChatSession {
+        id: "s_pi_legacy".into(),
+        agent: "pi".into(),
+        title: "Pi".into(),
+        title_auto: Some(true),
+        cwd: "G:/Projects/MahjongAI".into(),
+        surface: Some("chat".into()),
+        ..Default::default()
+    });
+    legacy.echo_user("排查渲染管线卡顿");
+    assert_eq!(legacy.title, "排查渲染管线卡顿");
+    assert_eq!(legacy.title_auto, Some(true));
+}
+
+#[test]
+fn pi_chat_title_respects_manual_rename_and_bot_main_lock() {
+    // Hand-renamed Pi chat is never overwritten by prompts, session_info_changed, or get_state.
+    let mut manual = resume_state(AgentKind::Pi);
+    manual.rename("自定义标题");
+    assert_eq!(manual.title_auto, Some(false));
+    manual.echo_user("测试一下，你好");
+    manual.apply_record(&json!({"type": "session_info_changed", "name": "自动标题"}));
+    let _ = manual.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": { "sessionId": "pi-conv-2", "sessionName": "状态标题" }
+    }));
+    assert_eq!(manual.title, "自定义标题");
+    assert_eq!(manual.title_auto, Some(false));
+
+    // Even if the user explicitly renamed a Pi session to "Pi", title_auto == Some(false) keeps it locked.
+    manual.rename("Pi");
+    manual.echo_user("不要覆盖手动名字");
+    assert_eq!(manual.title, "Pi");
+    assert_eq!(manual.title_auto, Some(false));
+
+    // Bot Main coordinator thread stays "Main" across prompts, session_info_changed, and get_state.
+    let mut main = resume_state(AgentKind::Pi);
+    main.bot_id = Some("bot_alpha".into());
+    main.title = "Main".into();
+    main.title_auto = Some(false);
+    main.echo_user("今天安排什么任务");
+    main.apply_record(&json!({"type": "session_info_changed", "name": "任务安排"}));
+    let _ = main.apply_pi_response(&json!({
+        "type": "response",
+        "command": "get_state",
+        "success": true,
+        "data": { "sessionId": "pi-main-1", "sessionName": "状态改名" }
+    }));
+    assert_eq!(main.title, "Main");
+    assert_eq!(main.title_auto, Some(false));
+}
+
 
 #[test]
 fn toolbar_keeps_session_actions_plus_history() {

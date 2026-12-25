@@ -10,6 +10,13 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.10
+
+（2026-12-25）Pi auto-title generation & sync fixes, and full-viewport image preview lightbox.
+
+- **Pi Auto-Title Generation & Sync**：修复 `extensions/pi-title.ts` 传递 `temperature: 0`（thinking/kimi 模型 HTTP 400）与 `maxTokens: 256`（thinking 耗尽预算返回空标题），改为 `streamSimple` 优先、省略 `temperature` 并提升预算至 `1024`；修复新建默认标签会话误置 `title_auto: Some(true)` 锁死自动命名，并兼容自愈存量未命名 `Pi` 会话（不覆盖手动改名与 Bot Main）；补齐 `sync_session` 标题变更广播与 Pi `get_state` 采纳 `sessionName`，顶部 Tab / 顶栏 / 左侧栏三处同步更新。
+- **Full-Viewport Image Preview Lightbox**：将聊天图片点击预览升级为全窗口顶层 `floating_overlay` Lightbox（覆盖左右侧栏，不再被中间窄聊天列裁切）；按窗口视口扣除边距与顶部关闭按钮预留区并读取图片头尺寸（含 EXIF 方向）做等比 `Contain` 适配（超宽/超高图 0 裁切、小图不放大失真）；预览打开期间拦截按键仅响应 `Esc`，并修复非 active session 下 `Esc` 优先关闭预览。
+
 ## 1.0.9
 
 （2026-12-25）Chat UX & telemetry polish, typing hot-path performance, harness context diet & prompt-cache protection, and Bots/automation reliability fixes.

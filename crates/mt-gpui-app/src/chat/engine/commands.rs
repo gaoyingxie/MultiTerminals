@@ -468,8 +468,12 @@ impl ChatSessionState {
 
     // --------------------------------------------------- titles / drafts / recall
 
+    pub(super) fn is_unnamed_title(&self) -> bool {
+        self.title_auto.is_none() || (self.title_auto == Some(true)
+            && (self.title.eq_ignore_ascii_case(self.agent.label()) || self.title.eq_ignore_ascii_case("New chat")))
+    }
     pub fn seed_title_from(&mut self, text: &str) {
-        if self.title_auto.is_some() { return; }
+        if !self.is_unnamed_title() { return; }
         let title = auto_title(&visible_row("user", text).text);
         if !title.is_empty() { self.title = title; self.title_auto = Some(true); }
     }

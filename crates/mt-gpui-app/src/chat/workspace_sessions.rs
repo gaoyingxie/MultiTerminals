@@ -431,6 +431,7 @@ impl ChatWorkspace {
         });
         let subscription = Self::subscribe_slot_view(&view, state.tab_id.clone(), cx);
         let snapshot = state.snapshot();
+        let last_synced_title = (state.title.clone(), state.title_auto);
         self.sessions.push(SessionSlot {
             state,
             bot_is_main: false,
@@ -456,6 +457,7 @@ impl ChatWorkspace {
             instance_id: None,
             hot_live: false,
             last_persisted_ledger: None,
+            last_synced_title,
         });
         self.sessions.len() - 1
     }
@@ -1174,6 +1176,7 @@ impl ChatWorkspace {
             if let Some(slot) = self.sessions.get_mut(0) {
                 slot.state = state;
                 slot.snapshot = slot.state.snapshot();
+                slot.last_synced_title = (slot.state.title.clone(), slot.state.title_auto);
                 slot.pending_prompt = None;
                 slot.pending_images.clear();
                 slot.login_notified = false;
@@ -1914,6 +1917,7 @@ impl ChatWorkspace {
                 .view
                 .update(cx, |view, cx| view.set_composer_draft(&draft, window, cx));
         }
+        self.sessions[index].last_synced_title = (self.sessions[index].state.title.clone(), self.sessions[index].state.title_auto);
         self.sync_session(index, cx);
         if let Some(plan) = hot_plan {
             self.spawn_hot_attach(index, plan.attach_after_seq, cx);
