@@ -92,7 +92,6 @@ impl BotsService {
         self: &Arc<Self>, trigger_id: &str, outcome: triggers::EvalProbeOutcome,
         run_trigger: BotAutomationTrigger, now: u64,
     ) -> Result<BotTriggerEvaluateResult, String> {
-        let bot_cmd = self.bot_cmd();
         let (transition, pending_dispatch, pending_suggestion, run_id) = {
             let mut inner = self.inner.lock_or_recover();
             let idx = inner.triggers.iter().position(|t| t.id == trigger_id)
@@ -109,7 +108,7 @@ impl BotsService {
                 match transition.updated_trigger.action {
                     BotTriggerAction::RunAutomation => {
                         if let Some((rid, pd)) = scheduler::enqueue_trigger_run_locked(&mut inner, scheduler::TriggerRunDispatch {
-                            bot: &bot, bots_snapshot: &bots_snapshot, bot_cmd: &bot_cmd,
+                            bot: &bot,
                             trigger: &transition.updated_trigger, prompt, run_trigger, now,
                         }) {
                             run_id = Some(rid);

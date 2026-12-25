@@ -2,24 +2,9 @@
  * MultiTerminals chat guidance prompt extension (`pi-visuals.ts`).
  *
  * Loaded by `chat_process.rs` with `-e <path>` (never modifying the user's
- * pi configuration). This is the one channel that reaches *every* pi chat, so it
- * carries the app's two pieces of standing guidance:
- *
- * - With `MT_CHAT_VISUALS_DIR` in its environment, concise instructions for
- *   authoring and embedding interactive single-file HTML visuals.
- * - Unless the chat belongs to a Bot (`MT_BOT_ID`, whose preamble already says
- *   it), the `## Asking the Owner` rule: a choice goes into the
- *   `ask_user_question` cards instead of a prose `Q1 = (a) …` list. The owner
- *   asked for that on 2026-12-09 after reading exactly such a list in a chat.
- *
- * Both ride one `before_agent_start` hook. Claude and Codex get the same words
- * through `chat_visuals::agent_system_prompt` / `agent_guidance`.
- *
- * # Failure policy
- *
- * Never throw out of an extension hook: a missing event field or an older pi
- * build without `before_agent_start` simply skips injection without affecting
- * the chat session.
+ * pi configuration). With `MT_CHAT_VISUALS_DIR` in the environment it adds
+ * concise inline-visual instructions; plain chats also get the clickable
+ * `## Asking the Owner` rule. Bot chats skip Asking (their preamble covers it).
  */
 
 export function buildVisualsGuidance(dir: string): string | null {
@@ -28,11 +13,9 @@ export function buildVisualsGuidance(dir: string): string | null {
 
   return [
     '## Inline HTML Visuals',
-    `- Save complete single-file \`.html\` (<= 512 KB) directly in \`MT_CHAT_VISUALS_DIR\` (\`${trimmedDir}\`; PowerShell \`$env:MT_CHAT_VISUALS_DIR\`). Use a new filename each time (letters, digits, \`.\`, \`_\`, \`-\`, ending in \`.html\`, e.g. \`latency-by-region-7c1e.html\`).`,
-    '- Inline styles, scripts, and data. Prefer lightweight inline SVG/CSS; libraries/fonts only from `cdn.jsdelivr.net`, `unpkg.com`, `cdnjs.cloudflare.com`, `esm.sh`, `fonts.googleapis.com`, `fonts.gstatic.com`. No `fetch`/XHR/WS, no `<audio>`/`<video>`.',
-    '- Never size to `100vh`; the frame auto-fits content height.',
-    '- Use host theme tokens (`--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--primary`, `--primary-foreground`, `--accent`, `--accent-foreground`, `--border`, `--radius`, `--font-sans`, `--font-mono`, `--chart-1`..`--chart-5`) with browser-readable fallbacks; never redefine on `:root`.',
-    '- Embed on its own line outside code blocks: `::visual{file="latency-by-region-7c1e.html" title="Latency by region"}` (bare `file`, optional `title`, max 8/reply).',
+    `Save fresh single-file .html (<=512KB) in MT_CHAT_VISUALS_DIR (\`${trimmedDir}\`); inline CSS/JS/data, approved CDNs, no fetch/XHR/WS/media, no 100vh.`,
+    'Use host CSS vars (--background/--foreground/--card/--muted/--primary/--border/--font-sans/--font-mono/--chart-1..5) with fallbacks; never redefine :root.',
+    'Embed: ::visual{file="report.html" title="Report"} (max 8/reply).',
   ].join('\n')
 }
 
@@ -48,17 +31,14 @@ export function buildAskingGuidance(
 
   return [
     '## Asking the Owner',
-    '- A decision only the owner can make: call the `ask_user_question` tool when your tool list has it. It renders clickable option cards, so the owner answers with one click instead of retyping your text.',
-    '- One question per entry, concrete option labels, the option you recommend first; put the whole set in a single call.',
-    '- Never write option lists as chat text (`a) … b) …`, `Option 1/2/3`, `Q1 = (b)`) when the tool can carry them — prose choices make the owner type the answer back.',
+    '- Owner decision: call `ask_user_question` (clickable option cards, concrete labels, recommended first, whole set in a single call).',
+    '- Never write option lists as chat text (`a) … b) …`, `Option 1/2/3`, `Q1 = (b)`) when the tool can carry them.',
   ].join('\n')
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export default function (pi: any): void {
   try {
-    // `MT_CHAT_VISUALS_DIR` is the app's marker for "this is one of our chats", so
-    // both sections ride the same gate and a chat without it stays untouched.
     const visuals = buildVisualsGuidance(process.env.MT_CHAT_VISUALS_DIR ?? '')
     if (!visuals || typeof pi?.on !== 'function') return
     const guidance = [visuals, buildAskingGuidance()]

@@ -46,3 +46,5 @@ pub mod workspace;
 /// Re-exported so the thin root binary can reach `mt_core::agent_host::run_from_args`
 /// without adding a second root dependency.
 pub use mt_core;
+/// Re-exported for the root binary's `--agent-host` branch to register the browser bridge proxy.
+pub use mt_gpui_browser::host_proxy::install_browser_host_proxy;

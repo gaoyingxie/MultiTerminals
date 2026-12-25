@@ -2,19 +2,20 @@
 //! or a standalone top-level window with native toolbar above WebView2.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     div, px, AnyElement, ClickEvent, Context, Entity, FontWeight, IntoElement, MouseButton, Render,
-    Window,
+    Subscription, Window,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::Sizable;
 use gpui_webview::WebView;
 use mt_gpui_theme::gpui_compat::title_bar_chrome;
 use mt_gpui_theme::{GraphiteTheme, DARK, LIGHT, MONO_FONT_FAMILY};
+use mt_host::lock::LockOrRecover;
 use serde_json::json;
 
 use crate::host::{
@@ -23,18 +24,19 @@ use crate::host::{
 };
 use crate::model::{
     document_changed_script, document_error_script, generate_token, parse_ipc_message,
-    resolve_script, HostRpcRequest, OpenDecision, ParsedIpc, ReviewerMode, ReviewerState,
-    ReviewerTheme,
+    resolve_script, HostRpcRequest, OpenDecision, ParsedIpc, RetiredTokenRegistry, ReviewerMode,
+    ReviewerState, ReviewerTheme,
 };
 use crate::protocol::{
     handle_protocol_request, is_allowed_reviewer_url, SharedProtocolState, REVIEWER_PROTOCOL_SCHEME,
 };
-use crate::watcher::{read_validated_document, stat_file, FileStamp};
+use crate::watcher::{read_validated_document, stat_file, FileStamp, ReloadStampTracker};
 
 const WATCH_POLL_MS: u64 = 500;
 const WRITE_SETTLE_MS: u64 = 280;
 const RETRY_DELAY_MS: u64 = 200;
 const MAX_READ_RETRIES: usize = 2;
+const TEARDOWN_SAVE_GRACE_MS: u64 = 450;
 
 /// Content view of the Presentation Reviewer (docked panel or standalone window).
 pub struct ReviewerView {
@@ -46,6 +48,10 @@ pub struct ReviewerView {
     ipc_tx: flume::Sender<String>,
     webview_error: Option<String>,
     watch_gen: u64,
+    reload_tracker: Arc<Mutex<ReloadStampTracker>>,
+    retired_tokens: RetiredTokenRegistry,
+    release_gen: u64,
+    _visibility_subscription: Option<Subscription>,
 }
 
 impl ReviewerView {
@@ -85,10 +91,14 @@ impl ReviewerView {
             state,
             protocol,
             webview: None,
-            webview_visible: true,
+            webview_visible: mode != ReviewerMode::Standalone || window.is_visible(),
             ipc_tx,
             webview_error: None,
             watch_gen: 0,
+            reload_tracker: Arc::new(Mutex::new(ReloadStampTracker::default())),
+            retired_tokens: RetiredTokenRegistry::default(),
+            release_gen: 0,
+            _visibility_subscription: None,
         };
 
         if mode == ReviewerMode::Standalone {
@@ -103,6 +113,9 @@ impl ReviewerView {
                 }
                 true
             });
+            view._visibility_subscription = Some(cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+                this.set_webview_visible(visibility.is_visible(), cx);
+            }));
             view.update_window_title(window);
         }
 
@@ -149,26 +162,51 @@ impl ReviewerView {
         }
     }
 
-    /// Flush any pending 350 ms debounced comment save inside the editor frame.
+    /// Flush any pending 350 ms debounced comment save inside the editor frame and
+    /// synchronously persist its localStorage draft before any teardown.
     pub fn flush_editor_saves(&self, cx: &mut Context<Self>) {
         let Some(webview) = &self.webview else {
             return;
         };
         webview.update(cx, |wv, _| {
-            let _ = wv
-                .raw()
-                .evaluate_script("window.__mtReviewerFlushSave && window.__mtReviewerFlushSave();");
+            let _ = wv.raw().evaluate_script(
+                "try { window.__mtReviewerFlushSave && window.__mtReviewerFlushSave(); } catch (_) {}\n\
+                 try { window.__mtReviewerPersistDraftSync && window.__mtReviewerPersistDraftSync(); } catch (_) {}",
+            );
         });
     }
 
-    /// Flush pending saves and drop the WebView + stop file polling (for clean teardown).
+    /// Flush pending saves, give in-flight IPC a brief grace window, then drop WebView2.
+    ///
+    /// Comment edits are also written synchronously to `localStorage` on every mutation,
+    /// so even an immediate entity drop (e.g. `close_docked_reviewer`) never loses data.
     pub fn flush_and_release(&mut self, cx: &mut Context<Self>) {
         self.flush_editor_saves(cx);
-        self.release_webview();
+        self.release_gen = self.release_gen.wrapping_add(1);
+        let gen = self.release_gen;
+        if self.webview.is_none() {
+            self.release_webview();
+            return;
+        }
+        // Stop file-watcher reloads while teardown is pending, without killing IPC.
+        self.watch_gen = self.watch_gen.wrapping_add(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TEARDOWN_SAVE_GRACE_MS))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if view.release_gen == gen {
+                    view.release_webview();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn release_webview(&mut self) {
+        self.release_gen = self.release_gen.wrapping_add(1);
         self.watch_gen = self.watch_gen.wrapping_add(1);
+        self.retired_tokens.clear();
         drop(self.webview.take());
     }
 
@@ -187,6 +225,18 @@ impl ReviewerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.would_replace(&path) {
+            // Strict order: flush page A BEFORE `plan_open` swaps `state.token` and
+            // `state.path`. Also register A's token as retired so late/pagehide
+            // `saveComments` IPCs from A still land in A's own `fileKey` ledger.
+            self.flush_editor_saves(cx);
+            self.retired_tokens.retire(
+                &self.state.token,
+                self.state.path.clone(),
+                Instant::now(),
+            );
+            self.release_gen = self.release_gen.wrapping_add(1);
+        }
         let decision = self.state.plan_open(&path, theme, generate_token);
         self.update_window_title(window);
         match decision {
@@ -201,7 +251,6 @@ impl ReviewerView {
                 cx.notify();
             }
             OpenDecision::Replace { .. } => {
-                self.flush_editor_saves(cx);
                 self.load_initial_document(window, cx);
                 if self.mode == ReviewerMode::Standalone {
                     window.activate_window();
@@ -257,6 +306,7 @@ impl ReviewerView {
                             view.state.reload_error = None;
                             view.state.file_len = stamp.len;
                             view.state.modified = stamp.modified;
+                            view.reload_tracker.lock_or_recover().record_applied(stamp);
                             view.protocol.update_document(token, theme, view.state.version, bytes);
                             if let Some(webview) = &view.webview {
                                 webview.update(cx, |wv, _| wv.load_url(&url));
@@ -281,11 +331,13 @@ impl ReviewerView {
     pub fn manual_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.webview.is_none() || self.state.load_error.is_some() || self.webview_error.is_some()
         {
+            self.reload_tracker.lock_or_recover().begin_manual_reload();
             self.webview_error = None;
             self.state.load_error = None;
             self.load_initial_document(window, cx);
             return;
         }
+        let seq = self.reload_tracker.lock_or_recover().begin_manual_reload();
         let gen = self.watch_gen;
         let path = self.state.path.clone();
         cx.spawn(async move |this, cx| {
@@ -299,8 +351,20 @@ impl ReviewerView {
                     return;
                 }
                 match read_result {
-                    Ok((bytes, stamp)) => view.apply_reloaded_bytes(bytes, stamp, cx),
-                    Err(err) => view.apply_reload_error(err, cx),
+                    Ok((bytes, stamp)) => {
+                        let should_apply = view
+                            .reload_tracker
+                            .lock_or_recover()
+                            .complete_manual_reload(seq, stamp);
+                        if should_apply {
+                            view.apply_reloaded_bytes(bytes, stamp, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if view.reload_tracker.lock_or_recover().manual_seq() == seq {
+                            view.apply_reload_error(err, cx);
+                        }
+                    }
                 }
             });
         })
@@ -347,11 +411,11 @@ impl ReviewerView {
         &self,
         gen: u64,
         path: PathBuf,
-        initial: FileStamp,
+        _initial: FileStamp,
         cx: &mut Context<Self>,
     ) {
+        let tracker = self.reload_tracker.clone();
         cx.spawn(async move |this, cx| {
-            let mut last_stamp = initial;
             let mut missing_reported = false;
 
             loop {
@@ -374,7 +438,10 @@ impl ReviewerView {
 
                 let observed = match stat {
                     Ok(stamp) => {
-                        if stamp == last_stamp && !missing_reported {
+                        let needs_reload = tracker
+                            .lock_or_recover()
+                            .needs_watch_reload(stamp, missing_reported);
+                        if !needs_reload {
                             continue;
                         }
                         missing_reported = false;
@@ -392,6 +459,7 @@ impl ReviewerView {
                         continue;
                     }
                 };
+                let seq_before = tracker.lock_or_recover().manual_seq();
 
                 let mut settled = observed;
                 for _ in 0..3 {
@@ -430,13 +498,19 @@ impl ReviewerView {
                         if view.watch_gen != gen {
                             return false;
                         }
+                        // If a manual reload started while this poll was settling/reading,
+                        // let it win instead of applying a potentially older read.
+                        let seq_unchanged =
+                            tracker.lock_or_recover().manual_seq() == seq_before;
+                        if !seq_unchanged {
+                            return true;
+                        }
                         match attempt_result {
                             Ok((bytes, stamp)) => {
-                                last_stamp = stamp;
+                                tracker.lock_or_recover().record_applied(stamp);
                                 view.apply_reloaded_bytes(bytes, stamp, cx);
                             }
                             Err(err) => {
-                                last_stamp = settled;
                                 view.apply_reload_error(err, cx);
                             }
                         }
@@ -482,52 +556,78 @@ impl ReviewerView {
 
     fn handle_ipc_raw(&mut self, raw: &str, cx: &mut Context<Self>) {
         match parse_ipc_message(raw, &self.state.token) {
-            ParsedIpc::DropSilent => {}
+            ParsedIpc::DropSilent => {
+                // Grace path for page A's in-flight `saveComments` arriving after the
+                // view switched to file B (token already rotated). Only writes A's ledger.
+                if let Some((id, old_path, input)) =
+                    self.retired_tokens
+                        .parse_save_from_retired(raw, Instant::now())
+                {
+                    self.dispatch_rpc(
+                        id,
+                        "saveComments".to_string(),
+                        input,
+                        old_path,
+                        cx,
+                    );
+                }
+            }
             ParsedIpc::Rejected { id, message } => {
                 self.send_ipc_reply(&id, false, &json!({ "message": message }), cx);
             }
             ParsedIpc::Valid { id, name, input } => {
-                let (reply_tx, reply_rx) = flume::bounded(1);
-                let req = HostRpcRequest {
-                    id: id.clone(),
-                    name,
-                    input,
-                    open_path: self.state.path.clone(),
-                    reply: reply_tx,
-                };
-                if !dispatch_host_request(req, cx) {
-                    self.send_ipc_reply(
-                        &id,
-                        false,
-                        &json!({ "message": "Presentation Reviewer host handler is not ready" }),
-                        cx,
-                    );
-                    return;
-                }
-                let expected_token = self.state.token.clone();
-                cx.spawn(async move |this, cx| {
-                    let result = reply_rx.recv_async().await;
-                    let _ = this.update(cx, |view, cx| {
-                        if view.state.token != expected_token {
-                            return;
-                        }
-                        match result {
-                            Ok(Ok(val)) => view.send_ipc_reply(&id, true, &val, cx),
-                            Ok(Err(err)) => {
-                                view.send_ipc_reply(&id, false, &json!({ "message": err }), cx)
-                            }
-                            Err(_) => view.send_ipc_reply(
-                                &id,
-                                false,
-                                &json!({ "message": "Host request was cancelled before completion" }),
-                                cx,
-                            ),
-                        }
-                    });
-                })
-                .detach();
+                let open_path = self.state.path.clone();
+                self.dispatch_rpc(id, name, input, open_path, cx);
             }
         }
+    }
+
+    fn dispatch_rpc(
+        &mut self,
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        open_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        let req = HostRpcRequest {
+            id: id.clone(),
+            name,
+            input,
+            open_path,
+            reply: reply_tx,
+        };
+        if !dispatch_host_request(req, cx) {
+            self.send_ipc_reply(
+                &id,
+                false,
+                &json!({ "message": "Presentation Reviewer host handler is not ready" }),
+                cx,
+            );
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let result = reply_rx.recv_async().await;
+            let _ = this.update(cx, |view, cx| {
+                // Always settle the originating request id. `saveComments` replies must
+                // reach page A even when `state.token` already moved on to file B; after
+                // navigation `__mtReviewerResolve` safely ignores unknown request ids.
+                match result {
+                    Ok(Ok(val)) => view.send_ipc_reply(&id, true, &val, cx),
+                    Ok(Err(err)) => {
+                        view.send_ipc_reply(&id, false, &json!({ "message": err }), cx)
+                    }
+                    Err(_) => view.send_ipc_reply(
+                        &id,
+                        false,
+                        &json!({ "message": "Host request was cancelled before completion" }),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
     }
 
     fn send_ipc_reply(
@@ -548,10 +648,17 @@ impl ReviewerView {
 
     fn close_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_editor_saves(cx);
-        self.release_webview();
         match self.mode {
-            ReviewerMode::Standalone => window.remove_window(),
-            ReviewerMode::Docked => dispatch_close_docked(cx),
+            ReviewerMode::Standalone => {
+                self.release_webview();
+                window.remove_window();
+            }
+            ReviewerMode::Docked => {
+                // Docked entity is torn down by `AppView::close_docked_reviewer`; also
+                // schedule our own graceful release in case the view stays referenced.
+                self.flush_and_release(cx);
+                dispatch_close_docked(cx);
+            }
         }
     }
 

@@ -130,6 +130,17 @@ fn pending_approval_tracks_pi_extension_and_codex_jsonrpc() {
     assert!(log.pending_approval().0.is_some());
     log.append_wire(json!({"method": "serverRequest/resolved", "params": {"requestId": 9}}));
     assert_eq!(log.pending_approval(), (None, None));
+
+    log.append_wire(json!({
+        "type": "extension_ui_request",
+        "id": "status-1",
+        "method": "setStatus",
+        "statusKey": "pi-sync",
+        "statusText": "需要同步"
+    }));
+    assert_eq!(log.pending_approval(), (None, None));
+    log.append_wire(json!({"type": "extension_ui_request", "id": "notify-1", "method": "notify", "message": "hi"}));
+    assert_eq!(log.pending_approval(), (None, None));
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -102,7 +102,6 @@ fn collect_member_statuses(bots: &[BotRecord]) -> Vec<GroupMemberStatus> {
 }
 
 fn build_group_turn_prompt(
-    preamble: &str,
     bot: &BotRecord,
     group: &BotGroup,
     delta: &GroupDeltaContext,
@@ -110,10 +109,6 @@ fn build_group_turn_prompt(
     turn: &BotGroupTurn,
 ) -> String {
     let mut out = String::new();
-    if !preamble.trim().is_empty() {
-        out.push_str(preamble.trim_end());
-        out.push_str("\n\n");
-    }
     let artifacts_dir = Path::new(&group.home_path).join("artifacts");
     let _ = writeln!(out, "## Bot Group Context");
     let _ = writeln!(out, "- Group: {} (`{}`)", group.name, group.id);
@@ -497,8 +492,7 @@ impl GroupsService {
         };
 
         self.bots.emit_changed("group_turn_running");
-        let preamble = self.bots.preamble_for_bot(&bot.id, false).unwrap_or_default();
-        let prompt = build_group_turn_prompt(&preamble, &bot, &group, &delta, &member_names, &turn);
+        let prompt = build_group_turn_prompt(&bot, &group, &delta, &member_names, &turn);
         match self.bots.execute_group_bot_turn(
             bot.clone(),
             &group.id,

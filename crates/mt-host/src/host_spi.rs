@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -344,6 +344,133 @@ fn chat_hook_slot() -> &'static Mutex<Option<Arc<dyn ChatSessionHook>>> {
 fn http_ext_slot() -> &'static Mutex<Vec<Arc<dyn HttpExtension>>> {
     static SLOT: OnceLock<Mutex<Vec<Arc<dyn HttpExtension>>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Server-side (never client-asserted) browser trust record for one session id.
+///
+/// Populated by `chat_process` launch/spawn and orchestration worker spec
+/// construction, never from HTTP request headers. Used by the browser HTTP
+/// bridge and the `--agent-host` bridge proxy to decide whether a session belongs
+/// to a Bot or inherited a Bot's browser restriction (e.g. a spawned worker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserSessionIdentity {
+    pub session_id: String,
+    pub bot_id: Option<String>,
+    pub is_bot_worker: bool,
+}
+
+impl BrowserSessionIdentity {
+    /// True when this session is owned by a Bot or inherited a Bot's restriction.
+    pub fn is_bot_restricted(&self) -> bool {
+        self.bot_id.is_some() || self.is_bot_worker
+    }
+}
+
+const MAX_TRACKED_SESSION_IDENTITIES: usize = 16_384;
+
+fn session_identity_slot() -> &'static Mutex<HashMap<String, BrowserSessionIdentity>> {
+    static SLOT: OnceLock<Mutex<HashMap<String, BrowserSessionIdentity>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn trim_session_key(session_id: &str) -> Option<String> {
+    let key = session_id.trim();
+    (!key.is_empty() && key.len() <= 256).then(|| key.to_string())
+}
+
+/// Record that `session_id` belongs to a Bot session. Once marked as a Bot
+/// session (or Bot worker), later non-bot registrations never downgrade it.
+pub fn record_bot_session_identity(session_id: &str, bot_id: Option<&str>) {
+    let Some(key) = trim_session_key(session_id) else { return };
+    let bot = bot_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let mut map = session_identity_slot().lock_or_recover();
+    let entry = map.entry(key.clone()).or_insert_with(|| BrowserSessionIdentity {
+        session_id: key,
+        bot_id: None,
+        is_bot_worker: true,
+    });
+    if entry.bot_id.is_none() {
+        entry.bot_id = bot;
+    }
+    // A Bot-owned session id is restricted even if bot_id itself is absent.
+    entry.is_bot_worker = true;
+}
+
+/// Record that `session_id` is a worker spawned by a Bot (or inherited session).
+pub fn record_bot_worker_identity(session_id: &str, bot_id: Option<&str>) {
+    let Some(key) = trim_session_key(session_id) else { return };
+    let bot = bot_id.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string);
+    let mut map = session_identity_slot().lock_or_recover();
+    let entry = map.entry(key.clone()).or_insert_with(|| BrowserSessionIdentity {
+        session_id: key,
+        bot_id: bot.clone(),
+        is_bot_worker: true,
+    });
+    entry.is_bot_worker = true;
+    if entry.bot_id.is_none() {
+        entry.bot_id = bot;
+    }
+}
+
+/// Record a server-verified non-Bot session. Never downgrades an existing Bot record.
+pub fn record_non_bot_session_identity(session_id: &str) {
+    let Some(key) = trim_session_key(session_id) else { return };
+    let mut map = session_identity_slot().lock_or_recover();
+    if map.contains_key(&key) {
+        return;
+    }
+    if map.len() >= MAX_TRACKED_SESSION_IDENTITIES {
+        if let Some(victim) = map.iter().find(|(_, v)| !v.is_bot_restricted()).map(|(k, _)| k.clone()) {
+            map.remove(&victim);
+        } else {
+            return;
+        }
+    }
+    map.insert(key.clone(), BrowserSessionIdentity {
+        session_id: key,
+        bot_id: None,
+        is_bot_worker: false,
+    });
+}
+
+/// Look up the server-side browser identity recorded for `session_id`.
+pub fn session_bot_identity(session_id: &str) -> Option<BrowserSessionIdentity> {
+    let key = trim_session_key(session_id)?;
+    session_identity_slot().lock_or_recover().get(&key).cloned()
+}
+
+static BROWSER_OPEN: AtomicBool = AtomicBool::new(false);
+pub fn set_browser_open(open: bool) { BROWSER_OPEN.store(open, Ordering::SeqCst); } pub fn browser_open() -> bool { BROWSER_OPEN.load(Ordering::SeqCst) }
+
+/// True when `session_id` belongs to a Bot, a Bot worker, or is recorded by the
+/// Bots plugin's own session-ownership registry.
+pub fn is_bot_or_inherited_session(session_id: &str) -> bool {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return false;
+    }
+    if session_bot_identity(sid).is_some_and(|id| id.is_bot_restricted()) {
+        return true;
+    }
+    resolve_owner_for_session(sid).is_some()
+}
+
+/// Resolve the Bot id to report for a Bot-owned session, when known.
+pub fn resolve_session_bot_id(session_id: &str) -> Option<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    if let Some(id) = session_bot_identity(sid) {
+        if id.is_bot_restricted() {
+            if let Some(bot) = id.bot_id {
+                return Some(bot);
+            }
+            return resolve_owner_for_session(sid).or_else(|| Some("bot-worker".to_string()));
+        }
+        return None;
+    }
+    resolve_owner_for_session(sid)
 }
 
 fn orch_item_hook_slot() -> &'static Mutex<Option<Arc<dyn OrchItemHook>>> {
@@ -783,5 +910,34 @@ mod tests {
         assert!(check_http_policy(None, "GET", "/v1/host-spi-test-a/ping").is_ok());
         assert!(check_http_policy(None, "POST", "/v1/host-spi-test-denied").is_err());
         assert!(check_http_policy(None, "POST", "/v1/host-spi-test-denied-b").is_err());
+    }
+
+    #[test]
+    fn browser_session_identities_distinguish_bot_workers_and_never_downgrade() {
+        record_bot_session_identity("sess-bot-main", Some("bot_alpha"));
+        record_bot_worker_identity("sess-bot-worker-1", Some("bot_alpha"));
+        record_bot_worker_identity("sess-bot-worker-2", Some("bot_alpha"));
+        record_bot_session_identity("sess-bot-grandchild", Some("bot_alpha"));
+        record_non_bot_session_identity("sess-human-1");
+        record_non_bot_session_identity("sess-worker-human");
+
+        let bot = session_bot_identity("sess-bot-main");
+        assert!(bot.as_ref().is_some_and(|b| b.is_bot_restricted()));
+        assert_eq!(bot.and_then(|b| b.bot_id).as_deref(), Some("bot_alpha"));
+        assert!(is_bot_or_inherited_session("sess-bot-worker-1"));
+        assert!(is_bot_or_inherited_session("sess-bot-worker-2"));
+        assert_eq!(resolve_session_bot_id("sess-bot-worker-1").as_deref(), Some("bot_alpha"));
+
+        // Late non-bot registration must never clear a Bot restriction.
+        record_non_bot_session_identity("sess-bot-worker-1");
+        assert!(is_bot_or_inherited_session("sess-bot-worker-1"));
+
+        // Non-bot sessions and unknown sessions are not flagged as Bot-owned.
+        assert!(!is_bot_or_inherited_session("sess-human-1"));
+        assert!(session_bot_identity("sess-human-1").is_some());
+        assert!(!is_bot_or_inherited_session("sess-human-1"));
+        assert!(session_bot_identity("sess-never-registered-xyz").is_none());
+        assert_eq!(resolve_session_bot_id("sess-human-1"), None);
+        assert!(!is_bot_or_inherited_session(""));
     }
 }

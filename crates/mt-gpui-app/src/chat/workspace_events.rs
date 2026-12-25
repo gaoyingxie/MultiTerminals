@@ -231,11 +231,12 @@ impl ChatWorkspace {
             }
         }
         let (meter, measured) = self.sessions[index].state.context_meter();
+        let cache_hit_rate = self.sessions[index].state.cache_hit_rate();
         let closed = self.sessions[index].state.exited.is_some();
         let following = self.sessions[index].state.following_terminal();
         let hint_bar = self.sessions[index].state.hint_bar.clone();
         self.sessions[index].view.update(cx, |view, cx| {
-            view.set_context_meter(meter.tokens, meter.window, meter.percent, measured, cx);
+            view.set_context_meter(meter.tokens, meter.window, meter.percent, measured, cache_hit_rate, cx);
             view.set_tps(self.sessions[index].state.tps(), cx);
             view.set_connection_closed(closed, cx);
             view.set_following_terminal(following, cx);
@@ -264,17 +265,14 @@ impl ChatWorkspace {
         self.sync_queue_panel(index, cx);
     }
 
-    pub(super) fn persist_ledger(&self, index: usize) {
-        let Some(slot) = self.sessions.get(index) else {
-            return;
-        };
+    pub(super) fn persist_ledger(&mut self, index: usize) {
+        let Some(slot) = self.sessions.get_mut(index) else { return; };
+        let value = slot.state.delivery_ledger_json().unwrap_or(serde_json::Value::Null);
+        if slot.last_persisted_ledger.as_ref() == Some(&value) { return; }
         let tab_id = slot.state.tab_id.clone();
-        let value = slot
-            .state
-            .delivery_ledger_json()
-            .unwrap_or(serde_json::Value::Null);
-        if let Err(error) = mt_core::chat_delivery::write(&tab_id, &value) {
-            mt_core::log::log("chat", "delivery ledger write failed", Some(&error));
+        match mt_core::chat_delivery::write(&tab_id, &value) {
+            Ok(()) => slot.last_persisted_ledger = Some(value),
+            Err(error) => mt_core::log::log("chat", "delivery ledger write failed", Some(&error)),
         }
     }
 
@@ -670,14 +668,30 @@ impl ChatWorkspace {
                         thread_id: slot.state.codex_thread_id.clone(),
                     };
                     effects.extend(slot.state.startup_handshake_requests(&process));
+                    if info.running {
+                        if let Some(instructions) = slot.pending_compact.take() {
+                            effects.extend(slot.state.begin_compact_after_open(instructions.as_deref()));
+                        }
+                        let pending = slot.pending_prompt.take();
+                        let pending_images = std::mem::take(&mut slot.pending_images);
+                        if let Some(text) = pending {
+                            effects.extend(slot.state.begin_prompt_with_images(&text, &pending_images));
+                        }
+                    }
                 }
                 self.sync_session(index, cx);
+                if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
+                    cx.emit(event);
+                }
                 self.execute_effects(tab_id, effects, cx);
             }
             Err(error) => {
+                let protect_live_remote = self.backend.is_remote()
+                    && (self.sessions[index].state.bot_id.is_some()
+                        || self.sessions[index].worker_id.is_some());
                 mt_core::log::log(
                     "agent-host",
-                    "hot attach failed; falling back to local chat",
+                    "hot attach failed; leaving any live host worker running",
                     Some(&error),
                 );
                 {
@@ -689,6 +703,18 @@ impl ChatWorkspace {
                     slot.last_applied_seq = 0;
                 }
                 self.cleanup_hot_checkpoint(tab_id);
+                if protect_live_remote {
+                    // A bot/worker session may still be alive in the host under
+                    // a different launch spec; cold `open` would kill and replace
+                    // it. Surface the error and let the user retry attach instead.
+                    let message =
+                        "Could not attach to the background chat (the running session was left untouched). Reopen the thread to retry.";
+                    self.sessions[index].state.add_system(message);
+                    self.sessions[index].pending_prompt = None;
+                    self.sync_session(index, cx);
+                    cx.notify();
+                    return;
+                }
                 let spec = self.cold_open_spec(index);
                 self.sessions[index]
                     .state
@@ -918,6 +944,7 @@ impl ChatWorkspace {
                             }).collect();
                             let mut rows = mt_gpui_chat::model::persist::records_to_messages(&journal);
                             self.sessions[index].state.fill_row_models(&mut rows);
+                            super::engine::preserve_turn_metadata(&mut rows, &self.sessions[index].state.messages);
                             self.sessions[index].state.messages = rows;
                             self.sessions[index].state.task_dock = Default::default();
                             if let Some(usage) = last_usage { self.sessions[index].state.observe_usage(&usage); }
@@ -983,6 +1010,14 @@ impl ChatWorkspace {
                             self.probe_startup_updates(index);
                         }
                         self.sync_session(index, cx);
+                        if info.reused {
+                            // Attach to a running process returns its real
+                            // session/thread binding; persist it so the bot
+                            // thread record never keeps a stale/fake UUID.
+                            if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
+                                cx.emit(event);
+                            }
+                        }
                         self.execute_effects(&tab_id, effects, cx);
                     }
                     Err(error) => {

@@ -81,11 +81,15 @@ pub struct ChatMessage {
     /// Agent-reported duration of the turn opened by this user message.
     #[serde(default)]
     pub duration_ms: Option<i64>,
+    /// True for a mid-turn steer user message: it belongs to the turn opened by
+    /// the preceding non-steer user row and never starts a turn of its own.
+    #[serde(default)]
+    pub steer: bool,
 }
 
 impl ChatMessage {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self { id: None, role, text: text.into(), timestamp_ms: None, status: MessageStatus::Complete, images: Vec::new(), subagent: None, tool: None, model: None, duration_ms: None }
+        Self { id: None, role, text: text.into(), timestamp_ms: None, status: MessageStatus::Complete, images: Vec::new(), subagent: None, tool: None, model: None, duration_ms: None, steer: false }
     }
     pub fn with_id(mut self, id: impl Into<String>) -> Self { self.id = Some(id.into()); self }
     pub fn with_images(mut self, images: Vec<ChatImage>) -> Self { self.images = images; self }
@@ -96,6 +100,8 @@ impl ChatMessage {
     pub fn with_tool(mut self, tool: ChatToolState) -> Self { self.tool = Some(tool); self }
     pub fn with_model(mut self, model: ChatRowModel) -> Self { self.model = Some(model); self }
     pub fn with_duration_ms(mut self, duration_ms: i64) -> Self { self.duration_ms = Some(duration_ms); self }
+    pub fn with_steer(mut self, steer: bool) -> Self { self.steer = steer; self }
+    pub fn is_steer(&self) -> bool { self.role == Role::User && self.steer }
     pub fn has_subagent(&self) -> bool { self.subagent.is_some() }
     pub fn has_images(&self) -> bool { !self.images.is_empty() }
     pub fn timestamp_label(&self) -> Option<String> { self.timestamp_ms.map(format_timestamp) }
@@ -126,7 +132,19 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.duration_ms, None);
+        assert!(!legacy.steer);
         let round = serde_json::to_value(ChatMessage::new(Role::User, "hi").with_duration_ms(1_500)).unwrap();
         assert_eq!(round["duration_ms"], 1_500);
+    }
+
+    #[test]
+    fn steer_flag_survives_serde_round_trip_and_defaults_to_false() {
+        let steer = ChatMessage::new(Role::User, "插话").with_steer(true);
+        assert!(steer.is_steer());
+        let encoded = serde_json::to_value(&steer).unwrap();
+        assert_eq!(encoded["steer"], true);
+        let decoded: ChatMessage = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.is_steer());
+        assert!(!ChatMessage::new(Role::Assistant, "steer").with_steer(true).is_steer());
     }
 }

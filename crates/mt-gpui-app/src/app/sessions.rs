@@ -525,18 +525,30 @@ impl AppView {
 
     pub(super) fn close_chat_session_tab(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.clear_orch_overlay(cx);
+        self.close_chat_session_tab_inner(session_id, false, false, cx);
+    }
+
+    pub(super) fn close_bots_chat_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let archived = self.plugins.bots.read(cx, |v| v.state().snapshot.bots.iter().any(|b| b.sessions.iter().any(|s| s.id == session_id && s.archived))).unwrap_or(false);
+        self.clear_orch_overlay(cx);
+        self.close_chat_session_tab_inner(session_id, true, archived, cx);
+    }
+
+    fn close_chat_session_tab_inner(&mut self, session_id: &str, allow_bot_main: bool, skip_worker_stop: bool, cx: &mut Context<Self>) {
         if pane_layout::contains_session(self.layout.as_ref(), session_id) {
             self.layout = pane_layout::close_tab(self.layout.as_ref(), session_id).root;
         }
         self.attention.forget(&notify::session_attention_key(session_id));
         let was_hydrated = self.hydrated_chat_ids.remove(session_id);
-        let stop_id = session_id.to_string(); let stop_conv = self.workspace.state.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.conversation_id.clone());
-        if let Ok(handle) = self.bridge.handle() {
-            drop(handle.spawn_blocking(move || { let _ = mt_core::orchestration::close_workers_for_session(&stop_id, stop_conv.as_deref()); }));
-        } else {
-            let _ = mt_core::orchestration::close_workers_for_session(session_id, stop_conv.as_deref());
+        if !skip_worker_stop {
+            let stop_id = session_id.to_string(); let stop_conv = self.workspace.state.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.conversation_id.clone());
+            if let Ok(handle) = self.bridge.handle() {
+                drop(handle.spawn_blocking(move || { let _ = mt_core::orchestration::close_workers_for_session(&stop_id, stop_conv.as_deref()); }));
+            } else {
+                let _ = mt_core::orchestration::close_workers_for_session(session_id, stop_conv.as_deref());
+            }
         }
-        let closed_in_chat = self.chat.update(cx, |c, cx| c.close_session(session_id, cx));
+        let closed_in_chat = self.chat.update(cx, |c, cx| if allow_bot_main { c.close_archived_bot_session(session_id, cx) } else { c.close_session(session_id, cx) });
         let before = self.workspace.state.sessions.len();
         self.workspace.state.sessions.retain(|s| s.id != session_id);
         let removed_from_state = self.workspace.state.sessions.len() != before;
@@ -747,8 +759,28 @@ impl AppView {
     }
 
     pub(super) fn sync_bot_workers(&mut self, cx: &mut Context<Self>) {
+        if self.plugins.bots.cloned().is_none() {
+            return;
+        }
+        // Fetch worker list off the UI thread: in host mode `list_workers` is an
+        // IPC RPC and must never block the window.
+        let task = cx
+            .background_executor()
+            .spawn(async { mt_core::orchestration::list_workers(None) });
+        cx.spawn(async move |this, cx| {
+            let workers = task.await;
+            let _ = this.update(cx, |view, cx| view.apply_bot_workers_snapshot(workers, cx));
+        })
+        .detach();
+    }
+
+    fn apply_bot_workers_snapshot(
+        &mut self,
+        workers: Vec<mt_core::orchestration::WorkerRecord>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(bots) = self.plugins.bots.cloned() else { return };
-        let workers: Vec<BotWorker> = mt_core::orchestration::list_workers(None)
+        let workers: Vec<BotWorker> = workers
             .into_iter()
             .filter(|w| w.status != mt_core::orchestration::WorkerStatus::Cancelled)
             .map(|w| {
@@ -869,7 +901,7 @@ impl AppView {
         self.capture_window_bounds(window);
         self.chat.update(cx, |chat, _| chat.flush_hot_checkpoints());
         self.persist_state_now();
-        mt_gpui_browser::close(cx);
+        mt_gpui_browser::close(cx); mt_core::host_spi::set_browser_open(false);
         self.close_all_pptx_reviewers(cx);
     }
 
@@ -909,10 +941,64 @@ impl AppView {
             cx.quit();
         }
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CloseCleanupPlan {
+    pub stop_orchestration: bool,
+    pub shutdown_all_backend: bool,
+    pub clear_hot_checkpoints: bool,
+    pub disconnect_backend: bool,
+    pub shutdown_host_daemon: bool,
+}
+
+/// Close-cleanup policy for the close modal.
+///
+/// - `KeepAndClose` ("Keep running in background" / "Keep terminals"): detaches
+///   the UI from backend/host connections and never stops chat sessions or host
+///   orchestration.
+/// - `KillAndClose` ("Quit completely" / Kill all): stops orchestration
+///   background and all chat sessions on the backend(s) regardless of whether
+///   local or host mode is active, and shuts down the host daemon when host
+///   mode is active.
+pub(super) fn close_cleanup_plan(
+    action: close_flow::CloseAction,
+    host_active: bool,
+) -> CloseCleanupPlan {
+    match action {
+        close_flow::CloseAction::Cancel => CloseCleanupPlan {
+            stop_orchestration: false,
+            shutdown_all_backend: false,
+            clear_hot_checkpoints: false,
+            disconnect_backend: false,
+            shutdown_host_daemon: false,
+        },
+        close_flow::CloseAction::KeepAndClose => CloseCleanupPlan {
+            stop_orchestration: false,
+            shutdown_all_backend: false,
+            clear_hot_checkpoints: false,
+            disconnect_backend: true,
+            shutdown_host_daemon: false,
+        },
+        close_flow::CloseAction::KillAndClose => CloseCleanupPlan {
+            stop_orchestration: true,
+            shutdown_all_backend: true,
+            clear_hot_checkpoints: true,
+            disconnect_backend: true,
+            shutdown_host_daemon: host_active,
+        },
+    }
+}
+
+impl AppView {
     pub(super) fn answer_close(&mut self, answer: CloseAnswer, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_chat_sessions_to_state(cx);
-        match close_flow::close_action(answer) {
+        let action = close_flow::close_action(answer);
+        let host_selected = self.agent_host_active
+            || self.chat.read(cx).agent_host_enabled()
+            || mt_core::agent_host::launch_active();
+        let plan = close_cleanup_plan(action, host_selected);
+        match action {
             CloseAction::Cancel => {
                 self.close_prompt = None;
                 self.close_controller.release_close();
@@ -922,7 +1008,9 @@ impl AppView {
                 self.close_prompt = None;
                 self.close_controller.allow_close();
                 self.flush_before_close(window, cx);
-                self.chat.update(cx, |chat, _| chat.disconnect_backend());
+                if plan.disconnect_backend {
+                    self.chat.update(cx, |chat, _| chat.disconnect_backend());
+                }
                 self.pty_client.disconnect();
                 cx.quit();
             }
@@ -932,12 +1020,21 @@ impl AppView {
                 self.pty_client.shutdown();
                 self.pty_client.disconnect();
                 self.flush_before_close(window, cx);
-                if self.agent_host_active {
+                if plan.stop_orchestration {
                     mt_core::orchestration::shutdown_background();
-                    self.chat.update(cx, |chat, _| {
+                }
+                self.chat.update(cx, |chat, _| {
+                    if plan.shutdown_all_backend {
                         chat.shutdown_all_backend();
+                    }
+                    if plan.clear_hot_checkpoints {
                         chat.clear_hot_checkpoints();
-                    });
+                    }
+                    if plan.disconnect_backend {
+                        chat.disconnect_backend();
+                    }
+                });
+                if plan.shutdown_host_daemon {
                     let _ = mt_core::agent_host::shutdown_host(&mt_core::paths::user_data_dir());
                 }
                 cx.quit();

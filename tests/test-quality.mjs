@@ -1,13 +1,15 @@
 // Unit checks for the executable quality guardrail scanner plus a repository run.
-// Pure Node: no cargo, no network.
+// Pure Node: no cargo, no network, no file writes.
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   analyzeRepository,
   collectRustFiles,
   countProductionLines,
   countProductionUnwrapExpect,
   findBannedPatterns,
+  findIndirectRenderSideEffects,
   findScrollHandlerReentrancy,
   findRenderSideEffects,
   stripRustCommentsAndStrings,
@@ -209,5 +211,236 @@ check('max_prod_lines ratchet rejects production line count regressions', () => 
     overBudget.violations.some((v) => v.includes('max_prod_lines')),
     `expected max_prod_lines violation, got: ${overBudget.violations.join('; ')}`,
   )
+})
+
+check('package.json verify runs npm test, typecheck and cargo check --all-targets', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const verify = pkg.scripts.verify
+  assert.ok(verify.includes('npm test'), `verify must still run npm test: ${verify}`)
+  assert.ok(verify.includes('npm run typecheck'), `verify must still run typecheck: ${verify}`)
+  assert.ok(
+    verify.includes('cargo check --workspace --all-targets --locked'),
+    `verify must check all Rust targets including tests: ${verify}`,
+  )
+  assert.ok(verify.indexOf('npm test') < verify.indexOf('cargo check'), 'fast node tests run before cargo check')
+})
+
+check('findBannedPatterns reports every occurrence, not just the first per pattern', () => {
+  const src = [
+    'fn first() { dbg!(1); }',
+    'fn second() { dbg!(2); }',
+    '#[cfg(test)] fn test_only() { dbg!(3); todo!(); }',
+    'fn third() { todo!(); todo!("later"); }',
+  ].join('\n')
+  const hits = findBannedPatterns(src, 'demo/src/lib.rs')
+  const dbgHits = hits.filter((hit) => hit.pattern === 'dbg!()')
+  assert.equal(dbgHits.length, 2, `expected two dbg! hits outside tests, got ${JSON.stringify(hits)}`)
+  assert.deepEqual(dbgHits.map((hit) => hit.line), [1, 2])
+  assert.ok(dbgHits.every((hit) => hit.file === 'demo/src/lib.rs'))
+
+  const todoHits = hits.filter((hit) => hit.pattern === 'todo!()')
+  assert.equal(todoHits.length, 2, `two todo! on one production line must both be reported: ${JSON.stringify(hits)}`)
+  assert.deepEqual(todoHits.map((hit) => hit.line), [4, 4])
+})
+
+check('findIndirectRenderSideEffects flags self.helper() IO and points at the token line', () => {
+  const src = [
+    'impl Foo {',
+    '  fn render_foo(&mut self) {',
+    '    self.load_stuff();',
+    '  }',
+    '  fn load_stuff(&self) {',
+    '    let _s = std::fs::read_to_string("a");',
+    '  }',
+    '}',
+  ].join('\n')
+  assert.deepEqual(findRenderSideEffects(src), [], 'direct scan alone misses the helper call')
+  const hits = findIndirectRenderSideEffects(src, 'crates/demo/src/view.rs')
+  assert.ok(hits.length >= 1, `expected indirect side effect hits, got ${JSON.stringify(hits)}`)
+  assert.ok(hits.some((hit) => hit.token === 'read_to_string'))
+  for (const hit of hits) {
+    assert.deepEqual(Object.keys(hit).sort(), ['file', 'fn', 'line', 'token'])
+    assert.equal(hit.file, 'crates/demo/src/view.rs')
+    assert.equal(hit.line, 6, `token line should be the read_to_string line (6), got ${hit.line}`)
+    assert.ok(hit.fn.includes('load_stuff') && hit.fn.includes('render_foo'), hit.fn)
+  }
+})
+
+check('findIndirectRenderSideEffects handles Self::helper() associated calls', () => {
+  const src = [
+    'impl Foo {',
+    '  fn render_list(&self) {',
+    '    Self::read_cache();',
+    '  }',
+    '  fn read_cache() -> String {',
+    '    std::thread::sleep(std::time::Duration::from_millis(1));',
+    '    String::new()',
+    '  }',
+    '}',
+  ].join('\n')
+  const hits = findIndirectRenderSideEffects(src, 'view.rs')
+  assert.ok(hits.length >= 1)
+  assert.ok(hits.every((hit) => hit.line === 6))
+  assert.ok(hits.some((hit) => hit.token === 'thread::sleep' || hit.token === 'std::thread::sleep'))
+})
+
+check('findIndirectRenderSideEffects ignores non-self receivers and uncalled helpers', () => {
+  const otherReceiver = [
+    'impl Foo {',
+    '  fn render_foo(&mut self, other: &Bar) {',
+    '    other.load_stuff();',
+    '  }',
+    '  fn load_stuff(&self) { std::fs::read_to_string("a"); }',
+    '}',
+  ].join('\n')
+  assert.deepEqual(findIndirectRenderSideEffects(otherReceiver), [])
+
+  const uncalledHelper = [
+    'impl Foo {',
+    '  fn render_foo(&mut self) { self.helper2(); }',
+    '  fn helper(&self) { std::fs::read_to_string("a"); }',
+    '  fn helper2(&self) -> u32 { 42 }',
+    '}',
+  ].join('\n')
+  assert.deepEqual(findIndirectRenderSideEffects(uncalledHelper), [])
+})
+
+check('findIndirectRenderSideEffects skips bodyless fn declarations, render* helpers and test code', () => {
+  // A bodyless `fn load_stuff(&self);` must NOT borrow the body of the next function.
+  const traitDecl = [
+    'trait Loader {',
+    '  fn load_stuff(&self);',
+    '}',
+    'fn unrelated() { std::fs::read_to_string("x"); }',
+    'impl Foo { fn render_foo(&self) { self.load_stuff(); } }',
+  ].join('\n')
+  assert.deepEqual(findIndirectRenderSideEffects(traitDecl), [])
+
+  // Calls to render* helpers are already scanned directly; indirect scan must not duplicate them.
+  const renderChain = [
+    'impl Foo {',
+    '  fn render_outer(&self) { self.render_inner(); }',
+    '  fn render_inner(&self) { std::fs::read_to_string("x"); }',
+    '}',
+  ].join('\n')
+  assert.deepEqual(findIndirectRenderSideEffects(renderChain), [])
+  const directHits = findRenderSideEffects(renderChain)
+  assert.ok(directHits.length >= 1 && directHits.every((hit) => hit.fn === 'render_inner'))
+
+  // Helpers annotated with #[cfg(test)] are not production helpers, and comments/strings never match.
+  const testHelperAndComments = [
+    '#[cfg(test)] fn load_fixture(&self) { std::fs::read_to_string("x"); }',
+    'impl Foo {',
+    '  fn render_foo(&self) {',
+    '    // self.load_stuff();',
+    '    let _s = "self.load_stuff()";',
+    '    self.load_fixture();',
+    '  }',
+    '  fn load_stuff(&self) { std::fs::read_to_string("x"); }',
+    '}',
+  ].join('\n')
+  assert.deepEqual(findIndirectRenderSideEffects(testHelperAndComments), [])
+})
+
+check('analyzeRepository exposes non-blocking indirectRenderSideEffects fields', () => {
+  const result = analyzeRepository()
+  assert.ok(Number.isInteger(result.indirectRenderSideEffects) && result.indirectRenderSideEffects >= 0)
+  assert.ok(Array.isArray(result.indirectRenderSideEffectDetails))
+  assert.equal(result.indirectRenderSideEffectDetails.length, result.indirectRenderSideEffects)
+  for (const hit of result.indirectRenderSideEffectDetails) {
+    assert.deepEqual(Object.keys(hit).sort(), ['file', 'fn', 'line', 'token'])
+  }
+  assert.equal(result.ok, result.violations.length === 0)
+  for (const detail of result.indirectRenderSideEffectDetails) {
+    const formatted = `${detail.file}:${detail.line}: render side effect ${detail.token} in ${detail.fn}()`
+    assert.ok(!result.violations.includes(formatted), 'indirect hits must not be pushed into violations')
+  }
+})
+
+check('countProductionUnwrapExpect and productionPart respect exact cfg(test) boundaries', () => {
+  // #[cfg(test)] module masked completely; code after it still production.
+  const modTest = [
+    'impl Foo {',
+    '  fn a(&self) -> u32 { self.v.unwrap() }',
+    '}',
+    '#[cfg(test)]',
+    'mod tests {',
+    '  fn t() { x.unwrap(); y.expect("t"); }',
+    '}',
+    'fn tail() { z.unwrap(); }',
+  ].join('\n')
+  assert.equal(countProductionUnwrapExpect(modTest), 2)
+  const maskedMod = productionPart(modTest)
+  assert.ok(!maskedMod.includes('mod tests'))
+  assert.ok(maskedMod.includes('fn tail() { z.unwrap(); }'))
+
+  // Plain impl method unwrap counts.
+  assert.equal(countProductionUnwrapExpect('impl Bar { pub fn get(&self) -> u32 { self.x.unwrap() } }'), 1)
+
+  // cfg(not(test)) must never be treated as cfg(test).
+  assert.equal(countProductionUnwrapExpect('#[cfg(not(test))]\nfn prod() { x.unwrap(); y.expect("e"); }'), 2)
+
+  // Compound cfg expressions containing test do NOT match pure #[cfg(test)] and stay production.
+  for (const attr of [
+    '#[cfg(all(test, feature = "x"))]',
+    '#[cfg(any(test, feature = "y"))]',
+    '#[cfg(test, feature = "z")]',
+    '#[cfg_attr(test, allow(dead_code))]',
+    '#[ cfg ( test , feature = "w" ) ]',
+  ]) {
+    const src = `${attr}\nfn item() { x.unwrap(); }`
+    assert.equal(countProductionUnwrapExpect(src), 1, `${attr} must not hide production code`)
+  }
+
+  // Pure #[cfg(test)] with varied whitespace is still masked.
+  assert.equal(countProductionUnwrapExpect('# [ cfg ( test ) ]\nfn helper() { x.unwrap(); }'), 0)
+})
+
+check('productionPart handles cfg(test) on struct fields, where-clause commas and macros cleanly', () => {
+  const fieldCase = [
+    'struct Config {',
+    '  #[cfg(test)]',
+    '  pub override_cache: Option<String>,',
+    '  pub real_path: String,',
+    '}',
+    'fn prod() { x.unwrap(); y.expect("ok"); }',
+  ].join('\n')
+  assert.equal(countProductionUnwrapExpect(fieldCase), 2)
+  const prodFieldPart = productionPart(fieldCase)
+  assert.ok(prodFieldPart.includes('pub real_path: String,'), 'sibling field must remain in productionPart')
+  assert.ok(!prodFieldPart.includes('override_cache'), 'cfg(test) field itself is masked')
+  assert.ok(prodFieldPart.includes('struct Config {'), 'enclosing struct header is kept')
+
+  const genericFieldCase = [
+    'struct MapHolder {',
+    '  #[cfg(test)] a: HashMap<String, u32>, b: u32,',
+    '}',
+    '#[cfg(test)] struct TupleOnly(#[cfg(test)] u32, u32);',
+  ].join('\n')
+  const genericPart = productionPart(genericFieldCase)
+  assert.ok(genericPart.includes('b: u32,'), 'generic type comma inside <...> must not end field mask early')
+
+  const whereCase = [
+    '#[cfg(test)]',
+    'fn helper<T: Clone>(x: T) -> Result<Vec<String>, String>',
+    'where',
+    '  T: std::fmt::Debug,',
+    '  T: Send,',
+    '{',
+    '  x.unwrap();',
+    '}',
+    'fn prod() { y.unwrap(); }',
+  ].join('\n')
+  assert.equal(countProductionUnwrapExpect(whereCase), 1, 'where-clause comma must not split fn item early')
+
+  const macroCase = [
+    '#[cfg(test)]',
+    'thread_local! {',
+    '  static COUNTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };',
+    '}',
+    'fn prod() { z.unwrap(); }',
+  ].join('\n')
+  assert.equal(countProductionUnwrapExpect(macroCase), 1)
+  assert.ok(!productionPart(macroCase).includes('COUNTER'))
 })
 console.log(`test-quality: ${checks} checks passed`)

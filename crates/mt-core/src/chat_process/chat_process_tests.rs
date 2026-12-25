@@ -440,6 +440,18 @@ fn a_plain_chat_is_told_to_ask_in_cards_and_a_bot_chat_is_not() {
 }
 
 #[test]
+fn browser_prompt_is_gated_on_the_local_browser_being_open() {
+    crate::host_spi::set_browser_open(false);
+    assert!(!super::spawn::browser_prompt_enabled(None, false));
+    assert!(!super::spawn::browser_prompt_enabled(Some("bot"), false));
+    crate::host_spi::set_browser_open(true);
+    assert!(super::spawn::browser_prompt_enabled(None, false));
+    assert!(!super::spawn::browser_prompt_enabled(None, true));
+    assert!(!super::spawn::browser_prompt_enabled(Some("bot"), false));
+    crate::host_spi::set_browser_open(false);
+}
+
+#[test]
 fn two_session_targets_are_refused() {
     let mut bad = spec();
     bad.session_file = Some("a.jsonl".into());

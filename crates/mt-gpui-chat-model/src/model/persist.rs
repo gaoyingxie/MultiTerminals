@@ -8,6 +8,7 @@ use super::codex::codex_rollout_records;
 use super::session::ChatDrafts;
 use super::timeline::{cap_tool_output, ChatToolState};
 use super::types::{ChatImage, ChatPermission, ChatRowModel, JournalRecord};
+use super::util::parse_timestamp_ms;
 use crate::message::{ChatMessage, MessageStatus, Role};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -56,7 +57,19 @@ impl PersistedChatSession {
 }
 
 pub fn pi_messages_records(messages: &[Value]) -> Vec<JournalRecord> {
-    messages.iter().filter(|m| m.is_object()).map(|m| JournalRecord::new("message").with("message", m.clone())).collect()
+    messages
+        .iter()
+        .filter(|m| m.is_object())
+        .map(|m| {
+            let mut record = JournalRecord::new("message").with("message", m.clone());
+            for key in ["ts", "timestamp"] {
+                if let Some(value) = m.get(key) {
+                    record = record.with(key, value.clone());
+                }
+            }
+            record
+        })
+        .collect()
 }
 
 pub fn replay_records(agent: &str, transcript: &str) -> Vec<JournalRecord> {
@@ -76,7 +89,12 @@ fn replay_pi_records(transcript: &str) -> Vec<JournalRecord> {
     transcript.split('\n').filter_map(|line| {
         let v = serde_json::from_str::<Value>(line.trim()).ok()?;
         if v.get("type").and_then(Value::as_str) == Some("message") {
-            v.get("message").map(|m| JournalRecord::new("message").with("message", m.clone()))
+            let m = v.get("message")?;
+            let mut record = JournalRecord::new("message").with("message", m.clone());
+            for key in ["ts", "timestamp"] {
+                if let Some(ts) = v.get(key) { record = record.with(key, ts.clone()); }
+            }
+            Some(record)
         } else if v.get("role").is_some() {
             Some(JournalRecord::new("message").with("message", v))
         } else {
@@ -113,7 +131,18 @@ fn content_images(content: Option<&Value>) -> Vec<ChatImage> {
     }).collect()
 }
 
-fn ts_of(r: &JournalRecord) -> Option<i64> { r.num_field("ts").filter(|t| *t > 0.0).map(|t| t as i64) }
+fn ts_of(r: &JournalRecord) -> Option<i64> {
+    let parse = |value: Option<&Value>| {
+        value
+            .map(parse_timestamp_ms)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t as i64)
+    };
+    parse(r.get("ts"))
+        .or_else(|| parse(r.get("timestamp")))
+        .or_else(|| parse(r.get("message").and_then(|m| m.get("timestamp"))))
+        .or_else(|| parse(r.get("message").and_then(|m| m.get("ts"))))
+}
 
 pub fn content_thinking(content: Option<&Value>) -> Vec<String> {
     let Some(Value::Array(blocks)) = content else { return Vec::new(); };
@@ -198,11 +227,27 @@ pub fn records_to_messages(records: &[JournalRecord]) -> Vec<ChatMessage> {
                 let (text, imgs) = (content_text(content), content_images(content));
                 if text.trim().is_empty() && imgs.is_empty() { continue; }
                 match role {
-                    "user" if !text.contains("[Request interrupted by user]") => messages.push(build_row(Role::User, text, r, imgs)),
+                    "user" if !text.contains("[Request interrupted by user]") => {
+                        let steer = r.bool_field("steer") == Some(true)
+                            || m.get("steer").and_then(Value::as_bool) == Some(true)
+                            || m.get("steering").and_then(Value::as_bool) == Some(true);
+                        messages.push(build_row(Role::User, text, r, imgs).with_steer(steer));
+                    }
                     "assistant" => {
-                        for th in content_thinking(content) { messages.push(ChatMessage::new(Role::Reasoning, th).with_status(MessageStatus::Complete)); }
+                        for th in content_thinking(content) {
+                            let mut row = ChatMessage::new(Role::Reasoning, th).with_status(MessageStatus::Complete);
+                            if let Some(ts) = ts_of(r) { row = row.with_timestamp_ms(ts); }
+                            messages.push(row);
+                        }
                         messages.push(build_row(Role::Assistant, extract_content_text(content, false), r, imgs));
                         for (id, name, args) in content_tool_calls(content) { push_tool_start(&mut messages, &id, &name, args.as_ref(), ts_of(r)); }
+                        let ms = m.get("durationMs").or_else(|| m.get("duration_ms")).and_then(Value::as_f64);
+                        if let Some(ms) = ms.filter(|ms| ms.is_finite() && *ms > 0.0) {
+                            if let Some(user) = messages.iter_mut().rev().find(|row| row.role == Role::User && !row.steer) {
+                                let value = ms.round() as i64;
+                                user.duration_ms = Some(user.duration_ms.map_or(value, |old| old.max(value)));
+                            }
+                        }
                     }
                     "toolResult" => {
                         let id = m.get("toolCallId").and_then(Value::as_str).unwrap_or("");
@@ -273,7 +318,7 @@ pub fn records_to_messages(records: &[JournalRecord]) -> Vec<ChatMessage> {
             "turn_duration" => {
                 let ms = r.num_field("durationMs").or_else(|| r.num_field("duration_ms")).unwrap_or(0.0);
                 if ms.is_finite() && ms > 0.0 {
-                    if let Some(user) = messages.iter_mut().rev().find(|m| m.role == Role::User) {
+                    if let Some(user) = messages.iter_mut().rev().find(|m| m.role == Role::User && !m.steer) {
                         user.duration_ms = Some(ms.round() as i64);
                     }
                 }
@@ -609,4 +654,70 @@ mod tests {
         assert!(ignored[0].duration_ms.is_none());
     }
 
+    #[test]
+    fn replay_pi_messages_preserves_stamps_and_message_duration() {
+        let messages = vec![
+            json!({"role":"user","content":"q","timestamp":"2026-11-25T01:00:00.000Z"}),
+            json!({"role":"assistant","content":[{"type":"text","text":"a"}],"timestamp":"2026-11-25T01:00:05.000Z","durationMs":4200}),
+        ];
+        let rows = replay_pi_messages(&messages);
+        assert_eq!(rows[0].timestamp_ms, Some(1_795_568_400_000));
+        assert_eq!(rows[1].timestamp_ms, Some(1_795_568_405_000));
+        assert_eq!(rows[0].duration_ms, Some(4200));
+        assert_eq!(rows[1].duration_ms, None);
+
+        let numeric = vec![
+            json!({"role":"user","content":"q","ts":1234}),
+            json!({"role":"assistant","content":"a","ts":2345,"durationMs":1110}),
+        ];
+        let rows = replay_pi_messages(&numeric);
+        assert_eq!(rows[0].timestamp_ms, Some(1234));
+        assert_eq!(rows[1].timestamp_ms, Some(2345));
+        assert_eq!(rows[0].duration_ms, Some(1110));
+    }
+
+    #[test]
+    fn codex_rollout_replay_attributes_task_duration_to_opener_not_steer() {
+        let lines = [
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"task_started"}}),
+            json!({"timestamp":"2026-11-25T01:00:00.000Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":1000,"item":{"type":"UserMessage","content":[{"type":"text","text":"first"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:01.000Z","type":"event_msg","payload":{"type":"item_completed","completed_at_ms":2000,"item":{"type":"AgentMessage","content":[{"type":"text","text":"one"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:03.000Z","type":"event_msg","payload":{"type":"item_completed","started_at_ms":3000,"item":{"type":"UserMessage","content":[{"type":"text","text":"steer now"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:04.000Z","type":"event_msg","payload":{"type":"item_completed","completed_at_ms":4000,"item":{"type":"AgentMessage","content":[{"type":"text","text":"two"}]}}}),
+            json!({"timestamp":"2026-11-25T01:00:09.000Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":9000}}),
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let rows = replay_messages("codex", &lines);
+        let users: Vec<&ChatMessage> = rows.iter().filter(|m| m.role == Role::User).collect();
+        assert_eq!(users.len(), 2);
+        assert!(!users[0].steer && users[0].duration_ms == Some(9000), "{users:?}");
+        assert!(users[1].steer && users[1].duration_ms.is_none(), "{users:?}");
+    }
+
+    #[test]
+    fn codex_turn_history_and_pi_explicit_flags_mark_steer_rows() {
+        use super::super::codex::codex_history_records;
+        let turns = vec![json!({
+            "id": "t1", "status": "completed", "startedAt": 1, "completedAt": 10, "durationMs": 9000,
+            "items": [
+                {"type": "userMessage", "id": "u1", "content": [{"type": "text", "text": "first"}]},
+                {"type": "userMessage", "id": "u2", "content": [{"type": "text", "text": "steer"}]},
+            ]
+        })];
+        let rows = records_to_messages(&codex_history_records(&turns));
+        assert!(!rows[0].steer && rows[0].duration_ms == Some(9000));
+        assert!(rows[1].steer && rows[1].duration_ms.is_none());
+
+        let pi = vec![
+            json!({"role":"user","content":"q","timestamp":1000}),
+            json!({"role":"user","content":"mid","steer":true,"timestamp":2000}),
+            json!({"role":"assistant","content":"a","timestamp":5000,"durationMs":4000}),
+        ];
+        let rows = replay_pi_messages(&pi);
+        assert!(!rows[0].steer && rows[0].duration_ms == Some(4000));
+        assert!(rows[1].steer && rows[1].duration_ms.is_none());
+    }
 }

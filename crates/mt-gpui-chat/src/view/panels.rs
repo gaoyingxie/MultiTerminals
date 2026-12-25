@@ -143,7 +143,7 @@ impl ChatView {
             column = column.child(
                 Callout::new(theme, Tone::Accent, "Following terminal").action(
                     Button::new(theme, "chat-open-terminal", "Open terminal").ghost().sm().on_click(move |_, _, cx| {
-                        if let Some(v) = weak.upgrade() { v.update(cx, |_, cx| cx.emit(ChatViewEvent::OpenTerminal)); }
+                        let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::OpenTerminal));
                     }),
                 ),
             );
@@ -153,7 +153,7 @@ impl ChatView {
             column = column.child(
                 Callout::new(theme, Tone::Warn, "Chat connection closed; the transcript is still readable").action(
                     Button::new(theme, "chat-reopen-connection", "Reopen").primary().sm().on_click(move |_, _, cx| {
-                        if let Some(v) = weak.upgrade() { v.update(cx, |_, cx| cx.emit(ChatViewEvent::Reopen)); }
+                        let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::Reopen));
                     }),
                 ),
             );
@@ -165,14 +165,9 @@ impl ChatView {
             column = column.child(
                 div().flex().flex_row().justify_center().px(px(12.)).py(px(4.)).child(
                     Button::new(theme, "chat-back-to-bottom", text).sm().on_click(move |_, _, cx| {
-                        if let Some(v) = weak.upgrade() {
-                            v.update(cx, |this, cx| {
-                                this.state.back_to_bottom();
-                                this.rail_active = None;
-                                this.timeline_scroll.follow_tail();
-                                cx.notify();
-                            });
-                        }
+                        let _ = weak.update(cx, |this, cx| {
+                            this.state.back_to_bottom(); this.rail_active = None; this.timeline_scroll.follow_tail(); cx.notify();
+                        });
                     }),
                 ),
             );
@@ -188,14 +183,10 @@ impl ChatView {
             column = column.child(
                 div().flex().flex_row().justify_center().px(px(12.)).py(px(4.)).child(
                     Button::new(theme, "chat-jump-question", "Jump to this question").ghost().sm().on_click(move |_, _, cx| {
-                        if let Some(v) = weak.upgrade() {
-                            v.update(cx, |this, cx| {
-                                this.state.set_pinned_to_bottom(false);
-                                this.rail_active = Some(target);
-                                this.timeline_scroll.jump_to_row(target);
-                                cx.notify();
-                            });
-                        }
+                        let _ = weak.update(cx, |this, cx| {
+                            this.state.set_pinned_to_bottom(false); this.rail_active = Some(target);
+                            this.timeline_scroll.jump_to_row(target); cx.notify();
+                        });
                     }),
                 ),
             );
@@ -211,13 +202,10 @@ impl ChatView {
         for task in tasks {
             let (open_id, weak) = (task.id.clone(), cx.entity().downgrade());
             list = list.child(
-                Button::new(theme, SharedString::from(format!("subagent-bg-{}", task.id)), format!("{} · {}", task.description, task.kind))
+                Button::new(theme, SharedString::from(format!("subagent-bg-{}", task.id)), format!("{} · {}", task.description, task.badge()))
                     .ghost().sm()
                     .on_click(move |_, _, cx| {
-                        if let Some(v) = weak.upgrade() {
-                            let id = open_id.clone();
-                            v.update(cx, |this, cx| { this.open_background_subagent(&id, cx); });
-                        }
+                        let _ = weak.update(cx, |this, cx| { this.open_background_subagent(&open_id, cx); });
                     }),
             );
             if self.subagent_stop_enabled {
@@ -226,10 +214,7 @@ impl ChatView {
                     Button::new(theme, SharedString::from(format!("subagent-stop-{}", task.id)), "Stop")
                         .sm()
                         .on_click(move |_, _, cx| {
-                            if let Some(v) = weak.upgrade() {
-                                let id = stop_id.clone();
-                                v.update(cx, |_, cx| cx.emit(ChatViewEvent::StopSubagent { id }));
-                            }
+                            let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::StopSubagent { id: stop_id.clone() }));
                         }),
                 );
             }

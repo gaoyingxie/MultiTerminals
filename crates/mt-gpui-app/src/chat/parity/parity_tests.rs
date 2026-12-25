@@ -187,9 +187,11 @@ fn pi_change_model_and_thinking_send_rpc_and_refresh_ladder() {
     assert!(s.extra_args.contains(&"--thinking".to_string()));
 
     s.busy = true;
+    let before = s.messages.len();
     let effects = s.change_model(Some("p".into()), "m");
     assert!(effects.is_empty());
-    assert!(s.messages.last().unwrap().text.contains("Wait for this turn to finish"));
+    assert_eq!(s.messages.len(), before);
+    assert!(s.hint_bar.as_ref().is_some_and(|h| h.text.contains("Wait for this turn to finish")));
 }
 
 #[test]

@@ -47,9 +47,7 @@ fn render_overlay(arc: Arc<Image>, theme: GraphiteTheme, cx: &mut Context<ChatVi
         .tooltip("Close")
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| { this.close_image_preview(cx); });
-            }
+            let _ = weak.update(cx, |this, cx| this.close_image_preview(cx));
         });
 
     modal_scrim(&theme)

@@ -124,6 +124,9 @@ export function createMtBridge(host) {
       }, effectiveTimeout)
       pending.set(id, { resolve, reject, timer })
       try {
+        // Keep `token` and `id` as the first two serialized keys: if an oversized
+        // payload is refused at the byte cap, the host scans only the leading bytes
+        // to reject this exact request id immediately instead of timing out.
         post.call(host.ipc, JSON.stringify({
           token,
           id,

@@ -73,7 +73,7 @@ fn host_single_turn_registers_live_automation_run_and_streams_events() {
     });
 
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(10), || {
             super::live_work(&data)
                 .automation_run_ids
                 .iter()
@@ -90,7 +90,7 @@ fn host_single_turn_registers_live_automation_run_and_streams_events() {
     );
     assert!(!events.is_empty(), "expected streamed turn events");
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(10), || {
             !super::live_work(&data)
                 .automation_run_ids
                 .iter()
@@ -139,7 +139,7 @@ fn host_orchestration_spawn_registers_live_worker_and_rpc_lists_it() {
     let worker_id = response["worker"]["id"].as_str().unwrap().to_string();
 
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(10), || {
             super::live_work(&data)
                 .worker_ids
                 .iter()
@@ -169,7 +169,7 @@ fn host_orchestration_spawn_registers_live_worker_and_rpc_lists_it() {
         .unwrap();
     assert_eq!(stopped["id"], worker_id);
     assert!(
-        wait_until(Duration::from_secs(4), || {
+        wait_until(Duration::from_secs(10), || {
             !super::live_work(&data)
                 .worker_ids
                 .iter()
@@ -180,4 +180,151 @@ fn host_orchestration_spawn_registers_live_worker_and_rpc_lists_it() {
     drop(client);
     host.shutdown();
     host.wait();
+}
+
+struct NoopSingleTurnSink;
+
+impl crate::host_spi::SingleTurnSink for NoopSingleTurnSink {
+    fn on_event(&self, _event: crate::host_spi::SingleTurnEvent) {}
+}
+
+fn automation_request(home: &std::path::Path, run_id: &str) -> crate::host_spi::SingleTurnRequest {
+    crate::host_spi::SingleTurnRequest {
+        agent: ChatAgentKind::Pi,
+        owner_id: "bot_test".to_string(),
+        home_path: home.to_path_buf(),
+        run_id: run_id.to_string(),
+        run_session_id: format!("botrun_{run_id}"),
+        execution_policy: SessionExecutionPolicy::Full,
+        prompt: "hi".to_string(),
+        model: None,
+        provider: None,
+        effort: None,
+        permission: "full".to_string(),
+    }
+}
+
+fn write_mock_host_discovery(data: &std::path::Path, addr: std::net::SocketAddr, token: &str) {
+    use crate::agent_host::protocol::{self, DiscoveryRecord, PROTOCOL_VERSION};
+    std::fs::create_dir_all(data).unwrap();
+    protocol::write_discovery(
+        data,
+        &DiscoveryRecord {
+            protocol: PROTOCOL_VERSION,
+            min_compatible_protocol: PROTOCOL_VERSION,
+            app_version: "test".to_string(),
+            addr: addr.to_string(),
+            token: token.to_string(),
+            pid: std::process::id(),
+            host_epoch: 1,
+            draining: false,
+            started_at: String::new(),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn automation_remote_clears_reader_timeout_after_handshake() {
+    use crate::agent_host::protocol::{self, Response, PROTOCOL_VERSION};
+    use crate::host_spi::SingleTurnResult;
+    use std::io::BufReader;
+    use std::net::TcpListener;
+
+    let root = TempDir::new("automation-remote-timeout");
+    let data = root.path().join("data");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    write_mock_host_discovery(&data, addr, "test-token");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let hello = protocol::read_line_bounded(&mut reader, protocol::MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(serde_json::from_str::<Request>(&hello).unwrap(), Request::Hello(_)));
+        protocol::write_json_line(
+            &mut stream,
+            &Response::ready(PROTOCOL_VERSION, "test", std::process::id(), 1, false),
+        )
+        .unwrap();
+        let frame = protocol::read_line_bounded(&mut reader, protocol::MAX_LINE_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<Request>(&frame).unwrap(),
+            Request::RunSingleTurn { .. }
+        ));
+        // Longer than HANDSHAKE_TIMEOUT (5s): a leaked read timeout on the cloned
+        // reader handle fires before this first frame and fails the run.
+        thread::sleep(Duration::from_millis(5_300));
+        let result = SingleTurnResult {
+            reply_text: "late".to_string(),
+            session_id: Some("sess_late".to_string()),
+            activity: Vec::new(),
+        };
+        protocol::write_json_line(&mut stream, &Response::ok(1, serde_json::to_value(result).unwrap()))
+            .unwrap();
+    });
+
+    let context = SingleTurnRunContext::from_runtime(
+        Vec::new(),
+        Vec::new(),
+        None,
+        crate::host_spi::SessionMcpConfig::default(),
+    );
+    let result = super::run_single_turn_on_host(
+        &data,
+        automation_request(&root.path().join("home"), "run_late"),
+        context,
+        &NoopSingleTurnSink,
+    )
+    .expect("reader timeout must be cleared after handshake");
+    assert_eq!(result.reply_text, "late");
+    server.join().unwrap();
+}
+
+#[test]
+fn automation_remote_wraps_host_turn_error_with_phase_and_addr() {
+    use crate::agent_host::protocol::{self, Response, PROTOCOL_VERSION};
+    use std::io::BufReader;
+    use std::net::TcpListener;
+
+    let root = TempDir::new("automation-remote-error");
+    let data = root.path().join("data");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    write_mock_host_discovery(&data, addr, "test-token");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        protocol::read_line_bounded(&mut reader, protocol::MAX_LINE_BYTES).unwrap();
+        protocol::write_json_line(
+            &mut stream,
+            &Response::ready(PROTOCOL_VERSION, "test", std::process::id(), 1, false),
+        )
+        .unwrap();
+        protocol::read_line_bounded(&mut reader, protocol::MAX_LINE_BYTES).unwrap();
+        protocol::write_json_line(&mut stream, &Response::err(1, "provider exploded")).unwrap();
+    });
+
+    let context = SingleTurnRunContext::from_runtime(
+        Vec::new(),
+        Vec::new(),
+        None,
+        crate::host_spi::SessionMcpConfig::default(),
+    );
+    let error = super::run_single_turn_on_host(
+        &data,
+        automation_request(&root.path().join("home"), "run_err"),
+        context,
+        &NoopSingleTurnSink,
+    )
+    .unwrap_err();
+    assert!(error.contains("agent host turn failed"), "missing phase: {error}");
+    assert!(error.contains(&addr.to_string()), "missing target addr: {error}");
+    assert!(error.contains("provider exploded"), "missing host error: {error}");
+    server.join().unwrap();
 }

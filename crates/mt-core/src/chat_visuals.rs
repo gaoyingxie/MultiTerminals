@@ -824,11 +824,9 @@ fn text_response(status: StatusCode, body: &str) -> Response<Vec<u8>> {
 fn visuals_prompt(visuals_dir: &Path) -> String {
     let dir = visuals_dir.display();
     format!(
-        "Inline HTML Visuals: save a complete single-file .html (max 512 KB) directly in MT_CHAT_VISUALS_DIR ({dir}) using a new filename each time (letters, digits, ., _, -, ending in .html, e.g. latency-by-region-7c1e.html). \
-Inline styles, scripts, and data; prefer lightweight inline SVG/CSS. External libraries and fonts may load only from cdn.jsdelivr.net, unpkg.com, cdnjs.cloudflare.com, esm.sh, fonts.googleapis.com, fonts.gstatic.com. \
-No fetch/XHR/WS requests and no audio/video elements. Never size to 100vh because the frame auto-fits content height. \
-Use host theme tokens (--background, --foreground, --card, --card-foreground, --muted, --muted-foreground, --primary, --primary-foreground, --accent, --accent-foreground, --border, --radius, --font-sans, --font-mono, --chart-1..--chart-5) with browser-readable fallbacks and never redefine them on :root. \
-Embed on its own line outside code blocks: ::visual{{file='latency-by-region-7c1e.html' title='Latency by region'}} (bare filename, optional title, max 8 per reply)."
+        "Inline HTML Visuals: save single-file .html (max 512KB) in MT_CHAT_VISUALS_DIR ({dir}); inline CSS/JS/data, approved CDNs, no fetch/XHR/WS/media, no 100vh. \
+Use host CSS vars (--background/--foreground/--card/--muted/--primary/--border/--font-sans/--font-mono/--chart-1..5) with fallbacks; never redefine :root. \
+Embed: ::visual{{file='report.html' title='Report'}} (max 8/reply)."
     )
 }
 
@@ -856,7 +854,7 @@ pub fn claude_system_prompt(session_id: &str) -> Option<String> {
 /// Bot chats skip it: their preamble carries the full rule plus the `mt-bot item ask`
 /// approval half.
 pub fn asking_prompt() -> &'static str {
-    "Asking the owner: when a decision is the owner's to make, use the question tool (AskUserQuestion or requestUserInput) if it is available, so the answer arrives as clickable option cards with the recommended option first; ask the whole set at once and never write a/b/c or Option 1/2/3 lists as chat text."
+    "Asking the owner: use the question tool (AskUserQuestion or requestUserInput) when available for owner decisions: clickable option cards, concrete labels, recommended option first, whole set in one call; never write a/b/c or Option 1/2/3 lists as chat text."
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,6 +1221,7 @@ mod tests {
         assert!(prompt.contains("MT_CHAT_VISUALS_DIR"));
         assert!(prompt.contains("::visual{"));
         assert!(prompt.contains("100vh"));
+        assert!(prompt.len() <= 450, "visuals prompt should stay <= 450 chars (got {})", prompt.len());
         assert!(!prompt.contains('\n'));
         for bad in ['"', '%', '!', '&', '|', '<', '>', '^'] {
             assert!(
@@ -1256,6 +1255,7 @@ mod tests {
         assert!(prompt.contains("requestUserInput"));
         assert!(prompt.contains("option cards"));
         assert!(prompt.contains("recommended option first"));
+        assert!(prompt.contains("clickable option cards"));
         assert!(!prompt.contains('\n'));
         for bad in ['"', '%', '!', '&', '|', '<', '>', '^'] {
             assert!(

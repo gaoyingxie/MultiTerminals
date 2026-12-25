@@ -11,15 +11,15 @@ test('buildGuidance returns coordinator and worker prompts and ignores unknown r
   assert.match(coord, /send --to/)
   assert.match(coord, /Max 8 active workers/)
   assert.match(coord, /Omit `--agent`/)
-  assert.match(coord, /Prefer this bridge over built-in subagent\/Agent tools/)
-  assert.ok(coord.length <= 850, `coordinator guidance should stay compact (got ${coord.length} chars)`)
+  assert.match(coord, /Prefer over built-in Agent\/subagent tools/)
+  assert.ok(coord.length <= 760, `coordinator guidance should stay compact (got ${coord.length} chars)`)
 
   const worker = buildGuidance('worker', 'node "C:\\data\\mt-orch.mjs"')
   assert.ok(worker)
   assert.match(worker, /nested spawn disabled/)
   assert.match(worker, /done --summary/)
   assert.match(worker, /ask --question/)
-  assert.ok(worker.length <= 450, `worker guidance should stay compact (got ${worker.length} chars)`)
+  assert.ok(worker.length <= 320, `worker guidance should stay compact (got ${worker.length} chars)`)
 
   assert.equal(buildGuidance('unknown', 'node mt-orch.mjs'), null)
   assert.equal(buildGuidance('coordinator', '   '), null)

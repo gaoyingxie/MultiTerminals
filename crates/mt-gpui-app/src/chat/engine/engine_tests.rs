@@ -1037,6 +1037,46 @@ fn claude_background_tasks_replace_and_keep_first_sighting_time() {
 }
 
 #[test]
+fn claude_background_agent_shows_model_from_tool_result() {
+    let mut s = ChatSessionState::new("c-bg-model", AgentKind::Claude, "C:/w");
+    s.set_started();
+    let roster = |extra: bool| {
+        let mut tasks = vec![json!({
+            "task_id": "a9b7232a11972f877", "description": "Probe bg model",
+            "task_type": "local_agent", "subagent_type": "general-purpose"
+        })];
+        if extra {
+            tasks.push(json!({"task_id": "b1", "description": "npm run build", "task_type": "local_bash"}));
+        }
+        json!({"type": "system", "subtype": "background_tasks_changed", "tasks": tasks})
+    };
+    s.apply_record(&roster(true));
+    // The roster arrives before the Agent tool result, so there is no model yet.
+    assert_eq!(s.background_tasks[0].model, None);
+    assert_eq!(s.background_tasks[0].badge(), "agent");
+    assert_eq!(s.background_tasks[1].badge(), "shell");
+
+    s.apply_record(&json!({
+        "type": "user",
+        "parent_tool_use_id": null,
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "Async agent launched successfully."}]}]},
+        "tool_use_result": {
+            "status": "async_launched", "isAsync": true,
+            "agentId": "a9b7232a11972f877",
+            "resolvedModel": "deepseek-flash[1m]",
+            "description": "Probe bg model"
+        }
+    }));
+    assert_eq!(s.background_tasks[0].model.as_deref(), Some("deepseek-flash[1m]"));
+    assert_eq!(s.background_tasks[0].badge(), "deepseek-flash");
+
+    // Later roster refreshes must keep the model.
+    s.apply_record(&roster(false));
+    assert_eq!(s.background_tasks.len(), 1);
+    assert_eq!(s.background_tasks[0].badge(), "deepseek-flash");
+}
+
+#[test]
 fn claude_task_tool_gets_subagent_metadata_and_final_reply() {
     let mut s = ChatSessionState::new("c-task", AgentKind::Claude, "C:/w");
     s.set_started();
@@ -1447,6 +1487,60 @@ fn speed_tps_uses_delta_window_and_message_fallback() {
     let fallback = s.speed_apply(40.0, Some(2_000.0)).expect("fallback tps");
     assert!((fallback - 20.0).abs() < 0.01);
     assert_eq!(s.speed_apply(0.0, None), None);
+}
+
+#[test]
+fn claude_context_uses_last_request_and_tps_sums_generation_windows() {
+    let mut s = ChatSessionState::new("c-ctx", AgentKind::Claude, "C:/w");
+    s.model = Some("deepseek-flash[1m]".into());
+    s.set_started();
+
+    // Request 1: prompt 224 + 10496 = 10,720; streams over a 3s window.
+    s.apply_record(&json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1", "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}}));
+    s.apply_record(&json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, "content": [{"type": "text", "text": "checking"}]}}));
+    s.apply_record(&json!({"type": "stream_event", "event": {"type": "message_delta", "usage": {"input_tokens": 224, "output_tokens": 240, "cache_read_input_tokens": 10496, "cache_creation_input_tokens": 0}}}));
+    assert_eq!(s.context_meter().0.tokens, 10_720);
+
+    // Zero usage on a later assistant snapshot must not wipe the reading.
+    s.apply_record(&json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo one"}}]}}));
+    assert_eq!(s.context_meter().0.tokens, 10_720);
+    s.speed_started_ms = Some(1_000);
+    s.speed_first_ms = Some(1_000);
+    s.speed_last_ms = Some(4_000); // 3_000 ms window for request 1
+
+    // Request 2: message_start banks request 1's 3s window; prompt 84 + 10752 + 256 = 11,092.
+    s.apply_record(&json!({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m2", "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}}}));
+    assert_eq!(s.speed_banked_ms, 3_000.0);
+    s.speed_started_ms = Some(10_000);
+    s.speed_first_ms = Some(10_000);
+    s.speed_last_ms = Some(12_000); // 2_000 ms window for request 2
+    s.apply_record(&json!({"type": "stream_event", "event": {"type": "message_delta", "usage": {"input_tokens": 84, "output_tokens": 760, "cache_read_input_tokens": 10752, "cache_creation_input_tokens": 256}}}));
+
+    // Turn sum: input 224+84=308, output 240+760=1000, cache_read 10496+10752=21248, cache_write 256.
+    s.apply_record(&json!({
+        "type": "result", "subtype": "success",
+        "usage": {"input_tokens": 308, "output_tokens": 1000, "cache_read_input_tokens": 21248, "cache_creation_input_tokens": 256},
+        "duration_api_ms": 9_000, "duration_ms": 12_000
+    }));
+
+    let (ctx, measured) = s.context_meter();
+    assert!(measured);
+    assert_eq!(ctx.tokens, 11_092, "context must be the last request's prompt, not the turn sum 22,812");
+    assert_eq!(ctx.window, 1_000_000);
+    assert_eq!(ctx.percent, 1);
+    assert!((s.tps().unwrap() - 200.0).abs() < 0.01, "1000 output tokens over 3s+2s = 200 tps, got {:?}", s.tps());
+}
+
+#[test]
+fn claude_tps_falls_back_to_duration_api_ms_without_windows() {
+    let mut s = ChatSessionState::new("c-tps-fb", AgentKind::Claude, "C:/w");
+    s.set_started();
+    s.apply_record(&json!({
+        "type": "result", "subtype": "success",
+        "usage": {"input_tokens": 84, "output_tokens": 339, "cache_read_input_tokens": 10752, "cache_creation_input_tokens": 256},
+        "duration_api_ms": 6_000, "duration_ms": 8_000
+    }));
+    assert!((s.tps().unwrap() - 56.5).abs() < 0.01);
 }
 
 #[test]
@@ -2223,3 +2317,159 @@ fn live_turns_stamp_user_time_and_attach_turn_duration() {
     raw.apply_record(&json!({ "type": "turn_duration", "durationMs": 3000 }));
     assert_eq!(raw.messages[0].duration_ms, Some(3000));
 }
+
+#[test]
+fn turn_clock_binds_opener_and_keeps_larger_duration() {
+    let mut s = pi_session();
+    s.echo_user("question");
+    s.messages[0].timestamp_ms = Some(1_000);
+    s.live_turn_started_ms = Some(1_000);
+    s.busy = true;
+    s.echo_user("steer");
+    let steer_index = s.messages.len() - 1;
+    assert!(s.messages[steer_index].timestamp_ms.is_some_and(|ts| ts > 1_000));
+    s.note_turn_duration(1_500.0);
+    assert_eq!(s.messages[0].duration_ms, Some(1_500));
+    assert_eq!(s.messages[steer_index].duration_ms, None);
+
+    let now = ChatSessionState::now_ms_u64() as i64;
+    s.messages[0].timestamp_ms = Some(now - 5_000);
+    s.live_turn_started_ms = Some(now - 5_000);
+    s.messages[0].duration_ms = Some(60_000);
+    s.finish_turn_clock();
+    assert_eq!(s.messages[0].duration_ms, Some(60_000));
+
+    s.messages[0].timestamp_ms = Some(now - 5_000);
+    s.live_turn_started_ms = Some(now - 5_000);
+    s.messages[0].duration_ms = Some(100);
+    s.finish_turn_clock();
+    assert!(s.messages[0].duration_ms.is_some_and(|ms| ms >= 4_000), "{:?}", s.messages[0].duration_ms);
+}
+
+#[test]
+fn history_restore_preserves_valid_clocks_when_replay_lacks_them() {
+    let mut s = pi_session();
+    s.echo_user("question");
+    s.messages[0].timestamp_ms = Some(1234);
+    s.messages[0].duration_ms = Some(5_000);
+    s.restore_pi_messages(&[json!({"role":"user","content":"question"})]);
+    assert_eq!(s.messages[0].timestamp_ms, Some(1234));
+    assert_eq!(s.messages[0].duration_ms, Some(5_000));
+
+    let restored = s.restore_pi_messages(&[
+        json!({"role":"user","content":"next","timestamp":"2026-11-25T01:00:00.000Z"}),
+        json!({"role":"assistant","content":"ok","timestamp":"2026-11-25T01:00:04.000Z","durationMs":4000}),
+    ]);
+    assert_eq!(restored, 2);
+    assert_eq!(s.messages[0].timestamp_ms, Some(1_795_568_400_000));
+    assert_eq!(s.messages[0].duration_ms, Some(4000));
+}
+
+#[test]
+fn hot_checkpoint_restore_keeps_live_clocks_and_tolerates_legacy_none_stamps() {
+    let mut live = pi_session();
+    live.echo_user("question");
+    live.messages[0].timestamp_ms = Some(1_234);
+    live.messages[0].duration_ms = Some(4_200);
+    let mut checkpoint = live.capture_hot_checkpoint(7, "inst".into(), 0);
+    checkpoint.messages[0].timestamp_ms = None;
+    checkpoint.messages[0].duration_ms = None;
+    let mut restored = pi_session();
+    restored.messages = live.messages.clone();
+    restored.apply_hot_checkpoint(&checkpoint);
+    assert_eq!(restored.messages[0].timestamp_ms, Some(1_234));
+    assert_eq!(restored.messages[0].duration_ms, Some(4_200));
+
+    let mut legacy = pi_session();
+    legacy.apply_hot_checkpoint(&checkpoint);
+    assert_eq!(legacy.messages[0].timestamp_ms, None);
+    assert_eq!(legacy.messages[0].duration_ms, None);
+}
+
+#[test]
+fn wait_busy_sets_hint_bar_without_adding_messages() {
+    let mut s = pi_session();
+    s.echo_user("question");
+    s.busy = true;
+    let before = s.messages.len();
+    assert!(s.change_model(Some("p".into()), "m").is_empty());
+    assert_eq!(s.messages.len(), before);
+    let hint = s.hint_bar.as_ref().expect("transient hint bar");
+    assert!(hint.text.contains("Wait for this turn to finish before switching models."));
+    assert!(hint.action_label.is_none() && hint.action_id.is_none());
+}
+
+#[test]
+fn agent_usage_paths_report_cache_hit_rate() {
+    let mut claude = ChatSessionState::new("claude-hit", AgentKind::Claude, "C:/work");
+    claude.set_started();
+    claude.apply_record(&json!({
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "usage": {"input_tokens": 100, "output_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 100}
+        }
+    }));
+    assert_eq!(claude.cache_hit_rate(), Some(60.0));
+
+    let mut codex = ChatSessionState::new("codex-hit", AgentKind::Codex, "C:/work");
+    codex.set_started();
+    codex.apply_record(&json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {"tokenUsage": {"last": {
+            "inputTokens": 1000, "cachedInputTokens": 200, "cacheWriteInputTokens": 50,
+            "outputTokens": 100, "totalTokens": 1300
+        }}}
+    }));
+    assert_eq!(codex.cache_hit_rate(), Some(20.0));
+
+    let mut pi = pi_session();
+    pi.apply_record(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "usage": {"input": 10, "output": 20, "cacheRead": 80, "cacheWrite": 10, "totalTokens": 120}
+        }
+    }));
+    assert_eq!(pi.cache_hit_rate(), Some(80.0));
+}
+
+#[test]
+fn pi_session_stats_keep_latest_turn_cache_hit_and_fallback_to_cumulative() {
+    let mut live = pi_session();
+    live.apply_record(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "usage": {"input": 10, "output": 20, "cacheRead": 80, "cacheWrite": 10, "totalTokens": 120}
+        }
+    }));
+    assert_eq!(live.cache_hit_rate(), Some(80.0));
+    live.apply_record(&json!({
+        "type": "response",
+        "command": "get_session_stats",
+        "success": true,
+        "data": {
+            "tokens": {"input": 1000, "output": 500, "cacheRead": 1000, "cacheWrite": 0},
+            "contextUsage": {"tokens": 120, "contextWindow": 200000, "percent": 0}
+        }
+    }));
+    assert_eq!(live.context_meter().0.tokens, 120);
+    assert_eq!(live.cache_hit_rate(), Some(80.0));
+
+    let mut restored = pi_session();
+    restored.apply_record(&json!({
+        "type": "response",
+        "command": "get_session_stats",
+        "success": true,
+        "data": {
+            "tokens": {"input": 1000, "output": 42, "cacheRead": 3000, "cacheWrite": 0},
+            "contextUsage": {"tokens": 2000, "contextWindow": 200000, "percent": 1}
+        }
+    }));
+    assert_eq!(restored.cache_hit_rate(), Some(75.0));
+}
+

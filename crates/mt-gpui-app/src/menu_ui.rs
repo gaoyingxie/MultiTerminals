@@ -193,6 +193,13 @@ pub const MENU_ROW_EXTENT: f32 = 28.0;
 pub const MENU_SEPARATOR_EXTENT: f32 = 9.0;
 pub const MENU_PANEL_PAD: f32 = 6.0;
 
+/// Context-menu width fits long labels plus shortcut hints and its host clamp.
+pub const CONTEXT_MENU_WIDTH: f32 = 310.0;
+
+pub fn clamp_menu_x(px0: f32, viewport_w: f32) -> f32 {
+    px0.clamp(MENU_EDGE, (viewport_w - CONTEXT_MENU_WIDTH - MENU_EDGE).max(MENU_EDGE))
+}
+
 pub fn flyout_origin(
     parent: (f32, f32),
     panel_w: f32,
@@ -847,5 +854,28 @@ mod tests {
         let (_, clamped_y) = flyout_origin((10.0, 700.0), 264.0, &items, 5, 300.0, 1000.0, 800.0);
         assert!(clamped_y <= 800.0 - 300.0 - 6.0);
         assert!(clamped_y >= 6.0);
+    }
+
+    #[test]
+    fn context_menu_width_fits_long_labels_and_clamps_inside_viewport() {
+        assert_eq!(CONTEXT_MENU_WIDTH, 310.0);
+        assert!(CONTEXT_MENU_WIDTH >= 300.0, "widened from 240 for long action labels + hints");
+        let viewport_w = 900.0;
+        assert_eq!(clamp_menu_x(10.0, viewport_w), 10.0);
+        let edge_x = clamp_menu_x(viewport_w - 5.0, viewport_w);
+        assert_eq!(edge_x, viewport_w - CONTEXT_MENU_WIDTH - MENU_EDGE);
+        assert!(edge_x + CONTEXT_MENU_WIDTH <= viewport_w - MENU_EDGE);
+        assert_eq!(clamp_menu_x(120.0, 200.0), MENU_EDGE);
+        let items = menu();
+        let (fx, _) = flyout_origin(
+            (viewport_w - 320.0, 100.0),
+            CONTEXT_MENU_WIDTH,
+            &items,
+            1,
+            200.0,
+            viewport_w,
+            800.0,
+        );
+        assert!(fx >= MENU_EDGE && fx + CONTEXT_MENU_WIDTH <= viewport_w - MENU_EDGE);
     }
 }

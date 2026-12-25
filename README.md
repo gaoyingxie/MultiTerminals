@@ -92,7 +92,7 @@ No Chromium, no Node runtime, and no persistent WebView2 renderer. GPUI draws te
 
 Windows 10 1809+ (x64). Per-user install, no administrator rights.
 
-- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.8_x64-setup.exe) · checksum `SHA256-1.0.8.txt`
+- **Installer:** [Download .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.9_x64-setup.exe) · checksum `SHA256-1.0.9.txt`
 - **npm:** `npx multi-terminals@latest` (first run opens the installer, run again to launch) · or `npm i -g multi-terminals`
 - **Upgrades:** install over the old version and relaunch; running terminals stay alive
 
@@ -106,7 +106,7 @@ Requires Windows 10 1809+, Node.js 22.12+ (see `package.json`), the Rust toolcha
 ```powershell
 npm install
 npm run build   # release\MultiTerminals_<version>_x64-setup.exe + SHA256-<version>.txt
-npm run verify  # pure-Node tests + typecheck
+npm run verify  # Node tests + typecheck + Rust cargo check --all-targets
 ```
 
 Dev window: `cargo run -p multiterminals`. Packaging and release scripts are documented in [AGENTS.md](AGENTS.md).

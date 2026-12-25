@@ -158,7 +158,7 @@ impl BotsUiState {
                 if matches!(outcome.action, BotsAction::ResetMainSession { .. }) {
                     self.notice = Some("Main thread reset — previous Main archived.".into());
                     if let Some(old_main) = self.snapshot.bots.iter().find(|b| b.id == session.bot_id)
-                        .and_then(|b| b.main_session().map(|s| s.id.clone()))
+                        .and_then(|b| b.main_session().map(|s| s.id.clone())).filter(|id| id != &session.id)
                     {
                         self.events_out.push(BotsViewEvent::CloseBotChat { session_id: old_main });
                     }
@@ -166,6 +166,8 @@ impl BotsUiState {
                     self.notice = Some(format!("Thread created: {}", session.title));
                 }
                 self.events_out.push(BotsViewEvent::OpenBotChat { bot_id: session.bot_id.clone(), session_id: session.id.clone() });
+                let active_is_new = outcome.snapshot.as_ref().and_then(|s| s.bots.iter().find(|b| b.id == session.bot_id)).and_then(|b| b.active_session_id.as_deref()).is_some_and(|aid| aid == session.id || aid == session.session_id);
+                if matches!(outcome.action, BotsAction::ResetMainSession { .. }) && !active_is_new { followups.push(BotsAction::SelectSession { bot_id: session.bot_id.clone(), session_id: session.id.clone() }); }
             }
             ActionData::HomeEntries(entries) => {
                 self.apply_home_entries(entries.clone());

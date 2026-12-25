@@ -15,6 +15,8 @@ use super::server::{is_http_method_line, HostShared};
 use super::server_ops;
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_READ_POLL: Duration = Duration::from_millis(200);
 const CLIENT_QUEUE: usize = 512;
 
@@ -73,15 +75,35 @@ impl ConnHandle {
             return Err("connection closed".into());
         }
         let (ack_tx, ack_rx) = mpsc::channel();
-        self.out_tx
+        if self
+            .out_tx
             .send(OutFrame {
                 line: line.to_string(),
                 ack: Some(ack_tx),
             })
-            .map_err(|_| "connection writer stopped".to_string())?;
-        ack_rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "connection writer did not flush".to_string())
+            .is_err()
+        {
+            // The writer thread is gone: the socket is already unusable.
+            self.kick();
+            return Err("connection writer stopped".to_string());
+        }
+        match ack_rx.recv_timeout(FLUSH_ACK_TIMEOUT) {
+            Ok(()) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A temporarily starved writer is not a dead connection: keep serving
+                // instead of dropping the socket and sending an RST to the client.
+                crate::log::log(
+                    "agent-host",
+                    "reply flush confirmation is delayed; keeping connection open",
+                    Some(&format!("connId={}", self.id)),
+                );
+                Err("connection writer flush confirmation timed out".to_string())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.kick();
+                Err("connection writer stopped".to_string())
+            }
+        }
     }
 
     pub(super) fn kick(&self) {
@@ -188,7 +210,7 @@ fn writer_loop(
     closed: Arc<AtomicBool>,
     shared: Arc<HostShared>,
 ) {
-    let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(WRITER_WRITE_TIMEOUT));
     while let Ok(frame) = out_rx.recv() {
         if closed.load(Ordering::SeqCst) {
             break;

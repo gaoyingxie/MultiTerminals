@@ -352,6 +352,11 @@ impl ChatSessionState {
             "get_session_stats" => {
                 let explicit = explicit_context_window(data);
                 if let Some(mut parsed) = usage_from(data) {
+                    // Session stats carry cumulative tokens; keep the latest-turn cache hit
+                    // aligned with context usage and output speed once a live turn produced one.
+                    if let Some(prev) = self.usage.as_ref().and_then(|u| u.cache_hit_rate) {
+                        parsed.cache_hit_rate = Some(prev);
+                    }
                     if explicit.is_none() {
                         let resolved = self.resolve_context_window(None) as f64;
                         if (resolved - parsed.window).abs() >= 1.0 {
@@ -525,6 +530,7 @@ impl ChatSessionState {
             let trailing_system: Vec<_> = self.messages.drain(..).filter(|m| m.role == Role::System).collect();
             self.messages = rows;
             self.messages.extend(trailing_system);
+            if !self.busy { self.settle_running(); }
             self.clear_user_echo_tracking();
         }
         self.codex_turns = turns.iter().filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string)).collect();
@@ -565,17 +571,22 @@ impl ChatSessionState {
                     self.add_error(msg);
                 }
                 Some("thread/resume") => {
+                    self.pending_codex_compact = false;
+                    self.compacting = false;
                     self.add_system(format!("Could not resume that Codex thread ({msg}); started a new one."));
                     self.codex_thread_id = None; self.conversation_id = None;
                     let params = codex_thread_start_params(&self.cwd, self.model.as_deref(), self.permission, self.codex_developer_instructions.as_deref());
                     return vec![self.send_codex_request("thread/start", params)];
                 }
-                Some("thread/start") => { self.pending_codex_turn = None; self.note_busy(false); self.refuse_pending_send(msg); self.add_error(msg); }
+                Some("thread/start") => { self.pending_codex_compact = false; self.compacting = false; self.pending_codex_turn = None; self.note_busy(false); self.refuse_pending_send(msg); self.add_error(msg); }
                 Some("thread/compact/start") => {
                     self.compacting = false;
                     self.compact_reported = true;
                     self.note_busy(false);
                     self.add_error(format!("Compacting conversation failed: {msg}"));
+                    let mut effects = self.flush_pending_codex_turn();
+                    effects.extend(self.drain_after_turn());
+                    return effects;
                 }
                 _ => self.add_system(format!("Codex: {msg}")),
             }

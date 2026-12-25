@@ -9,6 +9,7 @@ use super::model::{
 const ELEMENT_LIST_LIMIT: usize = 8;
 const EXCERPT_LIMIT: usize = 160;
 const NAME_LIMIT: usize = 60;
+pub const MAX_PROMPT_COMMENT_CHARS: usize = 32_000;
 
 /// Inputs to [`build_review_prompt`].
 #[derive(Debug, Clone)]
@@ -24,14 +25,42 @@ fn pct(value: f64) -> String {
     format!("{:.1}%", finite * 100.0)
 }
 
+/// Strip C0 (`0x00..=0x1f`), DEL (`0x7f`) and C1 (`0x80..=0x9f`) control characters,
+/// including ESC (`0x1b`) and CSI (`0x9b`), so untrusted shape metadata or comment
+/// text can never smuggle terminal escape sequences into a review prompt.
+/// Line breaks become `\n` when `keep_newlines` is true, otherwise a plain space.
+fn strip_controls(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' if keep_newlines => out.push('\n'),
+            '\r' | '\n' | '\t' => out.push(' '),
+            '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{80}'..='\u{9f}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn clean(text: &str, limit: usize) -> String {
     let normalized = text.replace("\r\n", "\n");
-    truncate_chars(normalized.trim(), limit)
+    let safe = strip_controls(&normalized, true);
+    truncate_chars(safe.trim(), limit)
 }
 
 fn inline(text: &str, limit: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let safe = strip_controls(text, false);
+    let collapsed = safe.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&collapsed, limit)
+}
+
+/// Shape ids stay single-line: embedded newlines/CR become spaces and all control
+/// characters (especially ESC) are removed.
+fn clean_id(text: &str) -> String {
+    strip_controls(text, false)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn quote(text: &str) -> String {
@@ -61,7 +90,7 @@ fn describe_element(node: Option<&CommentNode>) -> String {
         .map(|s| inline(s, NAME_LIMIT))
         .unwrap_or_default();
     let mut details = Vec::new();
-    if let Some(id) = node.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(id) = node.id.as_deref().map(clean_id).filter(|s| !s.is_empty()) {
         details.push(format!("id {id}"));
     }
     let text = node
@@ -197,9 +226,15 @@ pub fn build_review_prompt(req: &PromptRequest<'_>) -> Result<String, String> {
     .join("\n");
 
     let mut blocks = Vec::with_capacity(ordered.len());
-    for comment in ordered {
-        blocks.push(comment_block(comment)?);
+    let (mut used_chars, mut omitted) = (0usize, 0usize);
+    for (idx, comment) in ordered.iter().enumerate() {
+        let block = comment_block(comment)?;
+        let sep = if blocks.is_empty() { 0 } else { 2 };
+        if blocks.len() > 0 && used_chars + sep + block.chars().count() > MAX_PROMPT_COMMENT_CHARS { omitted = ordered.len() - idx; break; }
+        used_chars += sep + block.chars().count();
+        blocks.push(block);
     }
+    if omitted > 0 { blocks.push(format!("_... {omitted} more comment(s) omitted: comment budget exceeded_")); }
 
     let edit_target = if !path.is_empty() {
         format!("`{path}`")
@@ -398,5 +433,90 @@ mod tests {
             comments: &[],
         })
         .is_err());
+    }
+
+    #[test]
+    fn strips_escape_and_control_characters_from_shape_ids_and_comment_text() {
+        let mut evil = element_comment();
+        evil.node = Some(CommentNode {
+            id: Some("5\x1b[201~\necho PWNED\r\n\x1b[200~\u{7}\u{7f}\u{9b}31m".into()),
+            name: Some("Ti\x1btle\u{7} 1".into()),
+            node_type: Some("shape".into()),
+            text_preview: Some("Pre\x1b[31mview".into()),
+        });
+        evil.text = "Adjust \x1b[201~\necho PWNED\n\x1b[200~ font\u{7}\u{7f}\u{85} now\r".into();
+        let mut evil_area = area_comment();
+        evil_area.elements[0].id = Some("7\r\nInjected\nLine".into());
+
+        let prompt = build_review_prompt(&PromptRequest {
+            file_label: "quar\x1bterly.pptx",
+            relative_path: "decks/\x1b[201~quarterly.pptx",
+            matched: true,
+            comments: &[evil_area, evil],
+        })
+        .expect("prompt");
+
+        for bad in ['\x1b', '\u{7}', '\u{7f}', '\u{85}', '\u{9b}', '\r'] {
+            assert!(!prompt.contains(bad), "prompt leaked control {bad:?}: {prompt}");
+        }
+        // Newlines inside an id must not split `id ...` onto extra lines.
+        let element_line = prompt
+            .lines()
+            .find(|l| l.starts_with("- Element:"))
+            .expect("element line");
+        assert!(element_line.contains("id 5[201~ echo PWNED [200~31m"), "{element_line}");
+        assert!(element_line.contains("Pre[31mview"), "{element_line}");
+        assert!(!prompt.lines().any(|l| l.starts_with("7 Injected")), "{prompt}");
+        assert!(prompt.contains("id 7 Injected Line"), "{prompt}");
+        // Comment body newlines are preserved, ESC sequences are gone.
+        assert!(prompt.contains("Comment:\nAdjust [201~\necho PWNED\n[200~ font now"), "{prompt}");
+    }
+
+    #[test]
+    fn comment_list_stays_under_total_prompt_budget_and_marks_omissions() {
+        let make = |number: usize, size: usize| ReviewComment {
+            id: Some(format!("c{number}")),
+            number,
+            slide_index: 0,
+            mode: "element".into(),
+            node: Some(CommentNode {
+                id: Some(number.to_string()),
+                name: Some(format!("Shape {number}")),
+                node_type: Some("shape".into()),
+                text_preview: Some(format!("Text {number}")),
+            }),
+            elements: Vec::new(),
+            rect_norm: RectNorm { x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+            text: "z".repeat(size),
+            status: None,
+            element_changed: false,
+        };
+        let small = vec![make(1, 100)];
+        let prompt = build_review_prompt(&PromptRequest {
+            file_label: "deck.pptx",
+            relative_path: "deck.pptx",
+            matched: true,
+            comments: &small,
+        })
+        .expect("small prompt");
+        assert!(!prompt.contains("more comment(s) omitted"));
+        assert!(prompt.contains("- Comments: 1"));
+
+        let comments: Vec<ReviewComment> = (1..=6).map(|n| make(n, MAX_TEXT_CHARS)).collect();
+        let prompt = build_review_prompt(&PromptRequest {
+            file_label: "deck.pptx",
+            relative_path: "deck.pptx",
+            matched: true,
+            comments: &comments,
+        })
+        .expect("bounded prompt");
+        assert!(prompt.contains("- Comments: 6"));
+        assert!(prompt.contains("more comment(s) omitted: comment budget exceeded"));
+        let comment_section = prompt.split("## Instructions").next().unwrap_or(&prompt);
+        assert!(
+            comment_section.len() <= MAX_PROMPT_COMMENT_CHARS + 1_500,
+            "comment section should stay close to budget (got {})",
+            comment_section.len()
+        );
     }
 }

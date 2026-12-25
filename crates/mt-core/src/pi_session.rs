@@ -332,7 +332,13 @@ fn active_branch_with_limit(path: &Path, max_bytes: u64, tail_bytes: u64) -> Vec
         ) else {
             return;
         };
-        payload.insert(id.to_string(), message.clone());
+        let mut message = message.clone();
+        if let (Some(obj), Some(ts)) = (message.as_object_mut(), entry.get("timestamp")) {
+            if !obj.contains_key("timestamp") && !obj.contains_key("ts") {
+                obj.insert("timestamp".into(), ts.clone());
+            }
+        }
+        payload.insert(id.to_string(), message);
         order.push(id.to_string());
     });
     let mut chain: Vec<Value> = Vec::new();
@@ -1128,6 +1134,22 @@ mod tests {
         let painted = active_branch(&file);
 
         assert_eq!(texts(&painted), ["first", "kept", "second"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn painted_branch_keeps_entry_timestamps() {
+        let dir = tmp("branch-timestamps");
+        let file = dir.join(format!("2026-11-16T06-52-04-251Z_{ID_A}.jsonl"));
+        let lines = [
+            r#"{"type":"message","id":"u1","parentId":null,"timestamp":"2026-11-16T06:52:04.251Z","message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-11-16T06:52:06.751Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"durationMs":2500}}"#,
+        ];
+        fs::write(&file, lines.join("\n")).unwrap();
+        let painted = active_branch(&file);
+        assert_eq!(painted.len(), 2);
+        assert_eq!(painted[0]["timestamp"], "2026-11-16T06:52:04.251Z");
+        assert_eq!(painted[1]["timestamp"], "2026-11-16T06:52:06.751Z");
         fs::remove_dir_all(dir).ok();
     }
 

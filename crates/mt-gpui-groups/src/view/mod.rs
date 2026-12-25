@@ -252,8 +252,10 @@ impl GroupsView {
                     let value = input.read(cx).value().to_string();
                     let cursor = char_index_for_byte(&value, input.read(cx).cursor());
                     if let Some(gid) = this.state.selected_group_id.clone() {
+                        let prev = (this.state.composer_can_send(&gid), this.state.draft_preview(&gid), this.state.mention.clone());
                         this.state.set_draft(&gid, value, cursor);
-                        cx.notify();
+                        let next = (this.state.composer_can_send(&gid), this.state.draft_preview(&gid), this.state.mention.clone());
+                        if prev != next { cx.notify(); }
                     }
                 }
                 InputEvent::PressEnter { shift, .. } if !*shift => {

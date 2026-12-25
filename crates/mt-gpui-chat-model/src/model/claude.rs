@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
-use crate::model::context::{explicit_context_window, resolve_context_window};
+use crate::model::context::{cache_hit_rate, explicit_context_window, resolve_context_window};
 use crate::model::types::{ChatImage, ChatRowModel, ChatTraceEntry, ChatUsage, JournalRecord, ModelChoice};
 use crate::model::util::{non_empty_val, parse_timestamp_ms};
 
@@ -31,7 +31,7 @@ fn transcript_images(content: &Value) -> Vec<ChatImage> {
     }).collect()
 }
 
-fn claude_usage(value: &Value, model: Option<&str>, explicit_window: Option<u64>, catalog_window: Option<u64>) -> Option<ChatUsage> {
+pub fn claude_usage(value: &Value, model: Option<&str>, explicit_window: Option<u64>, catalog_window: Option<u64>) -> Option<ChatUsage> {
     let raw = value.as_object()?;
     let num = |k: &str| raw.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
     let (input, output, cache_read, cache_write) = (num("input_tokens"), num("output_tokens"), num("cache_read_input_tokens"), num("cache_creation_input_tokens"));
@@ -42,7 +42,7 @@ fn claude_usage(value: &Value, model: Option<&str>, explicit_window: Option<u64>
     Some(ChatUsage {
         context, window, percent: ((context / window) * 100.0).round().min(100.0),
         input, output, cache_read, cache_write, tps: None,
-        cache_hit_rate: (context != 0.0).then(|| (cache_read / context) * 100.0),
+        cache_hit_rate: cache_hit_rate(input, cache_read, cache_write),
         estimated: explicit.is_none().then_some(true),
     })
 }
@@ -597,5 +597,35 @@ mod tests {
         assert_eq!(ids, vec!["", "opus", "sonnet", "haiku", "fable"]);
         assert_eq!(models[0].name, "Default model");
         assert!(models.iter().all(|model| model.provider == "claude"));
+    }
+
+    #[test]
+    fn claude_cache_hit_uses_prompt_cache_share() {
+        let usage = claude_usage(
+            &json!({"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 100}),
+            None,
+            Some(1000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(usage.cache_hit_rate, Some(60.0));
+        let all_cached = claude_usage(
+            &json!({"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 500}),
+            None,
+            Some(1000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(all_cached.cache_hit_rate, Some(100.0));
+        let no_prompt = claude_usage(
+            &json!({"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
+            None,
+            Some(1000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(no_prompt.cache_hit_rate, None);
+        let missing = claude_usage(&json!({"output_tokens": 5}), None, Some(1000), None).unwrap();
+        assert_eq!(missing.cache_hit_rate, None);
     }
 }

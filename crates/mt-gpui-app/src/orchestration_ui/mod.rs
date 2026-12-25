@@ -102,6 +102,19 @@ pub struct OrchestrationUi {
     pub(crate) dismissed_workers: HashSet<String>,
     pub(crate) worker_ui: WorkerUiState,
     pub(crate) action_queue: Vec<OrchestrationUiAction>,
+    pub(crate) refresh_inflight: bool,
+    pub(crate) refresh_queued: bool,
+}
+
+/// One combined orchestration backend snapshot fetched off the UI thread and
+/// applied atomically on the foreground thread.
+#[derive(Debug, Default, Clone)]
+pub struct OrchBackendSnapshot {
+    pub workers: Vec<WorkerRecord>,
+    pub notices: Vec<ParentNoticeSnapshot>,
+    pub breakers: Vec<CircuitBreakerSnapshot>,
+    pub runs: Vec<OrchRun>,
+    pub tasks: Vec<OrchTask>,
 }
 
 impl EventEmitter<OrchestrationUiEvent> for OrchestrationUi {}
@@ -143,14 +156,90 @@ impl OrchestrationUi {
     pub fn push_action(&mut self, action: OrchestrationUiAction) { self.action_queue.push(action); }
     // ------------------------------------------------------- backend sync
     /// Replace the store from the process-wide `mt-core` orchestration snapshots. Safe before the orchestration service is initialized (empty snapshots are returned and the UI simply renders nothing).
+    ///
+    /// Synchronous entry point kept for tests and synchronous callers; the UI
+    /// shell uses [`Self::request_refresh`] so RPCs never run on the main thread.
     pub fn sync_from_backend(&mut self) {
-        self.apply_workers_snapshot(mt_core::orchestration::list_workers(None));
-        self.apply_notices_snapshot(mt_core::orchestration::list_notices());
-        self.apply_breakers_snapshot(mt_core::orchestration::list_circuit_breakers());
-        self.apply_runs_tasks(mt_core::orchestration::list_runs(None), mt_core::orchestration::list_tasks(None, None, false));
+        self.apply_backend_snapshot(Self::fetch_backend_snapshot());
     }
-    /// Initial load / `HostNotice::OrchRefresh` entry point.
+    /// Initial load entry point for synchronous contexts. UI callers should
+    /// prefer [`Self::request_refresh`].
     pub fn sync(&mut self, cx: &mut Context<Self>) { self.sync_from_backend(); cx.notify(); }
+
+    /// Fetch the five orchestration list endpoints from a background thread.
+    pub fn fetch_backend_snapshot() -> OrchBackendSnapshot {
+        OrchBackendSnapshot {
+            workers: mt_core::orchestration::list_workers(None),
+            notices: mt_core::orchestration::list_notices(),
+            breakers: mt_core::orchestration::list_circuit_breakers(),
+            runs: mt_core::orchestration::list_runs(None),
+            tasks: mt_core::orchestration::list_tasks(None, None, false),
+        }
+    }
+
+    pub fn apply_backend_snapshot(&mut self, snapshot: OrchBackendSnapshot) {
+        self.apply_workers_snapshot(snapshot.workers);
+        self.apply_notices_snapshot(snapshot.notices);
+        self.apply_breakers_snapshot(snapshot.breakers);
+        self.apply_runs_tasks(snapshot.runs, snapshot.tasks);
+    }
+
+    /// Non-blocking UI refresh: fetches all five lists on
+    /// `cx.background_executor()` and applies them in one foreground update.
+    /// Concurrent requests are coalesced (`refresh_queued` runs at most one
+    /// follow-up pass after the in-flight pass completes).
+    pub fn request_refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.mark_refresh_requested() {
+            return;
+        }
+        let task = cx
+            .background_executor()
+            .spawn(async move { Self::fetch_backend_snapshot() });
+        cx.spawn(async move |this, cx| {
+            let snapshot = task.await;
+            let _ = this.update(cx, |ui, cx| {
+                let run_again = ui.take_refresh_completed();
+                ui.apply_backend_snapshot(snapshot);
+                cx.notify();
+                if run_again {
+                    ui.request_refresh(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Coalescing state machine for background refreshes. Returns `true` when
+    /// the caller should spawn a background fetch now; `false` (with
+    /// `refresh_queued` latched) when a fetch is already in flight.
+    pub fn mark_refresh_requested(&mut self) -> bool {
+        if self.refresh_inflight {
+            self.refresh_queued = true;
+            return false;
+        }
+        self.refresh_inflight = true;
+        true
+    }
+
+    /// Mark an in-flight refresh finished and return whether one follow-up
+    /// refresh is needed because new requests arrived while it was running.
+    pub fn take_refresh_completed(&mut self) -> bool {
+        self.refresh_inflight = false;
+        std::mem::take(&mut self.refresh_queued)
+    }
+
+    /// Foreground host-event application that never blocks on orchestration
+    /// RPCs: list-changing `TasksChanged` triggers an async `request_refresh`
+    /// instead of a synchronous `list_runs`/`list_tasks` pair.
+    pub fn apply_host_update_live(&mut self, update: &OrchestrationHostUpdate, cx: &mut Context<Self>) {
+        match update {
+            OrchestrationHostUpdate::TasksChanged(_) => self.request_refresh(cx),
+            other => {
+                self.apply_host_update(other);
+                cx.notify();
+            }
+        }
+    }
     pub fn refresh_runs_tasks_from_backend(&mut self) {
         self.apply_runs_tasks(mt_core::orchestration::list_runs(None), mt_core::orchestration::list_tasks(None, None, false));
     }
@@ -1247,5 +1336,56 @@ mod tests {
         ui.apply_worker_changed(worker("w1", "conv-1"));
         assert!(ui.worker("w1").is_none() && ui.worker("w2").is_none());
         assert!(ui.worker("w3").is_some());
+    }
+
+    #[test]
+    fn b4_request_refresh_coalesces_duplicate_triggers_and_runs_one_followup() {
+        let mut ui = OrchestrationUi::default();
+        assert!(ui.mark_refresh_requested(), "first request starts background fetch");
+        assert!(!ui.mark_refresh_requested(), "second click while in flight is coalesced");
+        assert!(!ui.mark_refresh_requested(), "third click still coalesced");
+        assert!(ui.take_refresh_completed(), "exactly one follow-up refresh is due");
+        assert!(!ui.refresh_inflight);
+        assert!(!ui.take_refresh_completed(), "follow-up latch was cleared");
+
+        assert!(ui.mark_refresh_requested());
+        assert!(!ui.take_refresh_completed(), "no queued work when nobody clicked again");
+    }
+
+    #[test]
+    fn b4_apply_backend_snapshot_updates_all_five_lists_together() {
+        let mut ui = OrchestrationUi::default();
+        ui.apply_workers_snapshot(vec![worker("old", "p")]);
+        let snapshot = OrchBackendSnapshot {
+            workers: vec![worker("w1", "p"), worker("w2", "p")],
+            notices: vec![ParentNoticeSnapshot {
+                parent_session_id: "p".into(),
+                formatted_prompt: "p".into(),
+                items: vec![WakeItem {
+                    worker_id: "w1".into(), worker_title: "T".into(), agent: "pi".into(),
+                    kind: WakeKind::Done, status: WorkerStatus::Completed, text: "done".into(),
+                    options: vec![], artifacts: vec![], created_at: 1,
+                }],
+            }],
+            breakers: vec![CircuitBreakerSnapshot { parent_session_id: "p".into(), failures: 2, open: true }],
+            runs: vec![OrchRun {
+                id: "r1".into(), parent_session_id: "p".into(), title: "R".into(),
+                status: RunStatus::Active, created_at: 1, updated_at: 1,
+            }],
+            tasks: vec![OrchTask {
+                id: "t1".into(), run_id: "r1".into(), parent_session_id: "p".into(),
+                title: "T".into(), description: String::new(), deps: vec![],
+                requires_gate: false, gate_approved: None, gate_note: None,
+                status: TaskStatus::Ready, worker_id: None, summary: None,
+                created_at: 1, updated_at: 1,
+            }],
+        };
+        ui.apply_backend_snapshot(snapshot);
+        assert_eq!(ui.workers().len(), 2);
+        assert!(ui.worker("old").is_none() && ui.worker("w1").is_some());
+        assert_eq!(ui.notices().len(), 1);
+        assert_eq!(ui.breakers().len(), 1);
+        assert_eq!(ui.runs().len(), 1);
+        assert_eq!(ui.tasks().len(), 1);
     }
 }

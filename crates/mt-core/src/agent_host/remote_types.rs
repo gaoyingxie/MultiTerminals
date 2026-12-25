@@ -15,9 +15,14 @@ use crate::lock::LockOrRecover;
 
 use super::protocol::{encode_line, Request};
 
+#[derive(Debug)]
 pub(super) enum CallFailure {
     Transport(String),
     Server(String),
+    /// Local serialization / size-limit failure: nothing was written to the socket.
+    Local(String),
+    /// Request was written but no reply arrived in time: the host may still run it.
+    Timeout(String),
 }
 
 pub(super) struct Conn {
@@ -40,26 +45,32 @@ impl Conn {
     pub(super) fn request(&self, request: Request, timeout: Duration) -> Result<Value, CallFailure> {
         let rid = request
             .rid()
-            .ok_or_else(|| CallFailure::Server("hello is not a request".into()))?;
+            .ok_or_else(|| CallFailure::Local("hello is not a request".into()))?;
+        // Encode before registering or writing so an oversized frame never touches
+        // the shared socket and never surfaces as a transport failure.
+        let line = encode_line(&request).map_err(CallFailure::Local)?;
         let (tx, rx) = mpsc::channel();
         self.pending.lock_or_recover().insert(rid, tx);
-        let write = (|| -> Result<(), String> {
-            let line = encode_line(&request).map_err(|e| e.to_string())?;
+        let write = {
             let mut writer = self.writer.lock_or_recover();
             writer
                 .write_all(line.as_bytes())
                 .and_then(|()| writer.flush())
                 .map_err(|e| e.to_string())
-        })();
+        };
         if let Err(error) = write {
             self.pending.lock_or_recover().remove(&rid);
             return Err(CallFailure::Transport(error));
         }
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.pending.lock_or_recover().remove(&rid);
-                Err(CallFailure::Transport("agent host request timed out".into()))
+                Err(CallFailure::Timeout("agent host request timed out".into()))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.pending.lock_or_recover().remove(&rid);
+                Err(CallFailure::Transport("agent host connection closed".into()))
             }
         }
     }

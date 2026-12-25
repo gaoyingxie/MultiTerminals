@@ -53,6 +53,10 @@ pub struct BrowserStatusSnapshot {
     pub open: bool,
     pub webview_ready: bool,
     pub url: Option<String>,
+    #[serde(default)]
+    pub committed_url: Option<String>,
+    #[serde(default)]
+    pub navigation_dispatched: bool,
     pub title: String,
     pub loading: bool,
     pub fallback: Option<String>,
@@ -67,6 +71,8 @@ impl Default for BrowserStatusSnapshot {
             open: false,
             webview_ready: false,
             url: None,
+            committed_url: None,
+            navigation_dispatched: false,
             title: crate::model::DEFAULT_TITLE.to_string(),
             loading: false,
             fallback: None,

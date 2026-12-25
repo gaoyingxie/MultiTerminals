@@ -55,7 +55,9 @@ impl ChatSessionState {
     }
 
     pub(crate) fn apply_hot_checkpoint(&mut self, checkpoint: &HotCheckpointV1) {
-        self.messages = checkpoint.messages.clone();
+        let mut restored = checkpoint.messages.clone();
+        super::commands::preserve_turn_metadata(&mut restored, &self.messages);
+        self.messages = restored;
         self.busy = checkpoint.busy;
         self.status = checkpoint.status.clone();
         self.compacting = checkpoint.compacting;

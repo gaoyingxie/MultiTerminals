@@ -1,7 +1,7 @@
 {
   "name": "multi-terminals",
   "productName": "MultiTerminals",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Lightweight multi-project terminal workspace",
   "license": "MIT",
   "engines": {
@@ -17,8 +17,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "npm run test:quality && npm run test:repo-invariants && npm run test:gpui-packaging && npm run test:readme-version && npm run test:doc-paths && npm run test:pi-chat && npm run test:pi-title && npm run test:pi-status && npm run test:pi-orch && npm run test:pi-browser && npm run test:pi-readonly-gate && npm run test:pi-visuals && npm run test:eval-bots && npm run test:mt-bot-cli && npm run test:mt-browser-cli",
-    "verify": "npm test && npm run typecheck",
+    "test": "npm run test:quality && npm run test:repo-invariants && npm run test:gpui-packaging && npm run test:readme-version && npm run test:doc-paths && npm run test:pi-chat && npm run test:pi-title && npm run test:pi-status && npm run test:pi-orch && npm run test:pi-browser && npm run test:pi-readonly-gate && npm run test:pi-visuals && npm run test:pi-bot && npm run test:eval-bots && npm run test:mt-bot-cli && npm run test:mt-browser-cli",
+    "verify": "npm test && npm run typecheck && cargo check --workspace --all-targets --locked",
     "build": "node scripts/package-gpui.mjs",
     "release:collect": "node scripts/collect-release.mjs",
     "release:npm": "node scripts/release-npm.mjs",
@@ -42,6 +42,7 @@
     "test:pi-browser": "node --experimental-strip-types tests/test-pi-browser.ts",
     "test:pi-readonly-gate": "node --experimental-strip-types tests/test-pi-readonly-gate.ts",
     "test:pi-visuals": "node --experimental-strip-types tests/test-pi-visuals.ts",
+    "test:pi-bot": "node --experimental-strip-types tests/test-pi-bot.ts",
     "typecheck": "tsc --noEmit -p tests/tsconfig.json"
   },
   "devDependencies": {

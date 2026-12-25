@@ -20,10 +20,11 @@ mod automation_remote;
 mod orch_host;
 mod live_query;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -31,6 +32,7 @@ use crate::chat_process::{
     ChatEventSink, ChatProcessInfo, ChatProcessSpec, ChatProcessStatus, ChatProcessSummary,
     PromptImage,
 };
+use crate::lock::LockOrRecover;
 
 pub use client::{AgentHostClient, RemoteChatBackend};
 pub use protocol::{
@@ -159,11 +161,16 @@ pub trait ChatBackend: Send + Sync {
 }
 
 /// Chooses `RemoteChatBackend` when opted in and falls back to the in-process
-/// backend with a warning if connecting or opening through the host fails.
+/// backend for an individual tab (without splitting later calls for that tab
+/// across two backends) when opening through the host fails.
 pub struct ChatBackendRouter {
     remote: Option<Arc<RemoteChatBackend>>,
     in_process: Arc<dyn ChatBackend>,
     remote_active: AtomicBool,
+    /// Tabs whose process currently lives in `in_process` after a per-tab fallback.
+    local_tabs: Mutex<HashSet<String>>,
+    /// Last successful `ListSessions` snapshot, used when the host is temporarily unreachable.
+    last_host_snapshot: Mutex<Option<HostSnapshot>>,
 }
 
 impl ChatBackendRouter {
@@ -178,6 +185,8 @@ impl ChatBackendRouter {
             remote,
             in_process: Arc::new(crate::chat_process::InProcessChatBackend),
             remote_active,
+            local_tabs: Mutex::new(HashSet::new()),
+            last_host_snapshot: Mutex::new(None),
         }
     }
 
@@ -198,6 +207,33 @@ impl ChatBackendRouter {
             );
         }
     }
+
+    fn is_local_tab(&self, tab_id: &str) -> bool {
+        self.local_tabs.lock_or_recover().contains(tab_id)
+    }
+
+    fn tab_backend(&self, tab_id: &str) -> &dyn ChatBackend {
+        if self.is_local_tab(tab_id) {
+            return self.in_process.as_ref();
+        }
+        match self.active_remote() {
+            Some(remote) => remote.as_ref(),
+            None => self.in_process.as_ref(),
+        }
+    }
+
+    fn open_local(&self, spec: ChatProcessSpec, on_event: ChatEventSink) -> Result<ChatProcessInfo, String> {
+        let tab_id = spec.tab_id.clone();
+        let result = self.in_process.open(spec, on_event);
+        if result.is_ok() {
+            self.local_tabs.lock_or_recover().insert(tab_id);
+        }
+        result
+    }
+}
+
+fn is_global_remote_error(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("incompatible protocol")
 }
 
 impl ChatBackend for ChatBackendRouter {
@@ -208,25 +244,39 @@ impl ChatBackend for ChatBackendRouter {
     ) -> Result<ChatProcessInfo, String> {
         if let Some(remote) = self.active_remote() {
             match remote.open(spec.clone(), Arc::clone(&on_event)) {
-                Ok(info) => return Ok(info),
-                Err(error) => self.disable_remote("open", &error),
+                Ok(info) => {
+                    if self.local_tabs.lock_or_recover().remove(&spec.tab_id) {
+                        let _ = self.in_process.close(&spec.tab_id, "switched-to-host");
+                    }
+                    return Ok(info);
+                }
+                Err(error) => {
+                    // OpenSession may have succeeded on the host even though a
+                    // follow-up call failed: close the remote tab before opening
+                    // locally so two processes never write the same conversation.
+                    remote.close_bounded(&spec.tab_id, "fallback-cleanup", Duration::from_secs(3));
+                    if is_global_remote_error(&error) {
+                        self.disable_remote("open", &error);
+                    } else {
+                        crate::log::log(
+                            "agent-host",
+                            "remote open failed for tab; falling back locally for this tab only",
+                            Some(&format!("tab={} error={error}", spec.tab_id)),
+                        );
+                    }
+                    return self.open_local(spec, on_event);
+                }
             }
         }
-        self.in_process.open(spec, on_event)
+        self.open_local(spec, on_event)
     }
 
     fn send(&self, tab_id: &str, line: &str) -> Result<(), String> {
-        match self.active_remote() {
-            Some(remote) => remote.send(tab_id, line),
-            None => self.in_process.send(tab_id, line),
-        }
+        self.tab_backend(tab_id).send(tab_id, line)
     }
 
     fn send_prompt(&self, tab_id: &str, agent: &str, text: &str) -> Result<(), String> {
-        match self.active_remote() {
-            Some(remote) => remote.send_prompt(tab_id, agent, text),
-            None => self.in_process.send_prompt(tab_id, agent, text),
-        }
+        self.tab_backend(tab_id).send_prompt(tab_id, agent, text)
     }
 
     fn send_prompt_with_images(
@@ -236,17 +286,14 @@ impl ChatBackend for ChatBackendRouter {
         text: &str,
         images: &[PromptImage],
     ) -> Result<(), String> {
-        match self.active_remote() {
-            Some(remote) => remote.send_prompt_with_images(tab_id, agent, text, images),
-            None => self.in_process.send_prompt_with_images(tab_id, agent, text, images),
-        }
+        self.tab_backend(tab_id)
+            .send_prompt_with_images(tab_id, agent, text, images)
     }
 
     fn close(&self, tab_id: &str, reason: &str) -> Result<(), String> {
-        match self.active_remote() {
-            Some(remote) => remote.close(tab_id, reason),
-            None => self.in_process.close(tab_id, reason),
-        }
+        let result = self.tab_backend(tab_id).close(tab_id, reason);
+        self.local_tabs.lock_or_recover().remove(tab_id);
+        result
     }
 
     fn close_if_pid(
@@ -255,31 +302,35 @@ impl ChatBackend for ChatBackendRouter {
         expected_pid: Option<u32>,
         reason: &str,
     ) -> Result<(), String> {
-        match self.active_remote() {
-            Some(remote) => remote.close_if_pid(tab_id, expected_pid, reason),
-            None => self.in_process.close_if_pid(tab_id, expected_pid, reason),
-        }
+        let result = self.tab_backend(tab_id).close_if_pid(tab_id, expected_pid, reason);
+        self.local_tabs.lock_or_recover().remove(tab_id);
+        result
     }
 
     fn is_running(&self, tab_id: &str) -> bool {
-        match self.active_remote() {
-            Some(remote) => remote.is_running(tab_id),
-            None => self.in_process.is_running(tab_id),
-        }
+        self.tab_backend(tab_id).is_running(tab_id)
     }
 
     fn status(&self, tab_id: &str) -> Option<ChatProcessStatus> {
-        match self.active_remote() {
-            Some(remote) => remote.status(tab_id),
-            None => self.in_process.status(tab_id),
-        }
+        self.tab_backend(tab_id).status(tab_id)
     }
 
     fn list(&self) -> Vec<ChatProcessSummary> {
-        match self.active_remote() {
-            Some(remote) => remote.list(),
-            None => self.in_process.list(),
+        let Some(remote) = self.active_remote() else {
+            return self.in_process.list();
+        };
+        let local_tabs = self.local_tabs.lock_or_recover();
+        let mut out: Vec<ChatProcessSummary> = remote
+            .list()
+            .into_iter()
+            .filter(|summary| !local_tabs.contains(&summary.tab_id))
+            .collect();
+        for summary in self.in_process.list() {
+            if local_tabs.contains(&summary.tab_id) {
+                out.push(summary);
+            }
         }
+        out
     }
 
     fn shutdown_all(&self) {
@@ -297,13 +348,38 @@ impl ChatBackend for ChatBackendRouter {
         let Some(remote) = self.active_remote() else {
             return Ok(HostSnapshot::default());
         };
-        match remote.host_snapshot() {
-            Ok(snapshot) => Ok(snapshot),
-            Err(error) => {
-                self.disable_remote("list_sessions", &error);
-                Ok(HostSnapshot::default())
+        let mut last_error = String::new();
+        for attempt in 0..2 {
+            match remote.host_snapshot() {
+                Ok(mut snapshot) => {
+                    let local_tabs = self.local_tabs.lock_or_recover();
+                    snapshot.sessions.retain(|tab_id, _| !local_tabs.contains(tab_id));
+                    *self.last_host_snapshot.lock_or_recover() = Some(snapshot.clone());
+                    return Ok(snapshot);
+                }
+                Err(error) => {
+                    last_error = error;
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
             }
         }
+        if is_global_remote_error(&last_error) {
+            self.disable_remote("list_sessions", &last_error);
+        }
+        let cached = self.last_host_snapshot.lock_or_recover().clone();
+        if let Some(mut snapshot) = cached {
+            let local_tabs = self.local_tabs.lock_or_recover();
+            snapshot.sessions.retain(|tab_id, _| !local_tabs.contains(tab_id));
+            crate::log::log(
+                "agent-host",
+                "list_sessions failed; returning last known host snapshot",
+                Some(&last_error),
+            );
+            return Ok(snapshot);
+        }
+        Err(format!("agent host list_sessions failed: {last_error}"))
     }
 
     fn attach_hot(
@@ -312,6 +388,9 @@ impl ChatBackend for ChatBackendRouter {
         after_seq: u64,
         on_event: ChatEventSink,
     ) -> Result<HotAttachInfo, String> {
+        if self.is_local_tab(tab_id) {
+            return Err("tab is running in-process".into());
+        }
         let Some(remote) = self.active_remote() else {
             return Err("agent host backend is not active".into());
         };
@@ -319,6 +398,9 @@ impl ChatBackend for ChatBackendRouter {
     }
 
     fn session_last_seq(&self, tab_id: &str) -> Option<u64> {
+        if self.is_local_tab(tab_id) {
+            return None;
+        }
         self.active_remote()
             .and_then(|remote| remote.session_last_seq(tab_id))
     }
@@ -329,6 +411,9 @@ impl ChatBackend for ChatBackendRouter {
     }
 
     fn session_instance_id(&self, tab_id: &str) -> Option<String> {
+        if self.is_local_tab(tab_id) {
+            return None;
+        }
         self.active_remote()
             .and_then(|remote| remote.session_instance_id(tab_id))
     }
@@ -480,3 +565,5 @@ mod session_buf_tests;
 mod nsis_overwrite_tests;
 #[cfg(test)]
 mod host_orchestration_tests;
+#[cfg(test)]
+mod lifecycle_fix_tests;

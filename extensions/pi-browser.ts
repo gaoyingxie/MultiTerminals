@@ -2,8 +2,8 @@
  * MultiTerminals local browser bridge prompt extension (`pi-browser.ts`).
  *
  * Loaded by `chat_process.rs` via `pi_ext.rs` (never modifying `~/.pi`).
- * When `MT_BROWSER_CMD` is present for a non-bot chat session, appends concise
- * instructions for driving the local WebView2 browser via `mt-browser.mjs`.
+ * Injects only when the built-in Local Browser is open (`MT_BROWSER_OPEN=1`)
+ * and `MT_BROWSER_CMD` is present; a closed browser costs zero prompt tax.
  */
 
 export function buildBrowserGuidance(cmd: string, isBotSession = false): string | null {
@@ -22,9 +22,10 @@ export function buildBrowserGuidance(cmd: string, isBotSession = false): string 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export default function (pi: any): void {
   try {
+    const enabled = (process.env.MT_BROWSER_OPEN ?? '').trim() === '1'
     const cmd = (process.env.MT_BROWSER_CMD ?? '').trim()
     const isBot = Boolean((process.env.MT_BOT_ID ?? '').trim())
-    const guidance = buildBrowserGuidance(cmd, isBot)
+    const guidance = enabled ? buildBrowserGuidance(cmd, isBot) : null
     if (!guidance || typeof pi?.on !== 'function') return
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

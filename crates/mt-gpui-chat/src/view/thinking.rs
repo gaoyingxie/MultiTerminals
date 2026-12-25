@@ -4,12 +4,11 @@
 //! Hide/Show hint) with the expanded body hanging off a thin left rule.
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, ClickEvent, Context, ElementId, Entity, FontWeight, Window};
+use gpui::{div, px, AnyElement, ClickEvent, Context, ElementId, Entity, Window};
 use gpui_component::text::TextViewState;
-use gpui_component::{Icon, IconName, Sizable};
-use mt_gpui_ui::{h_stack, v_stack, EllipsisLine};
+use mt_gpui_ui::v_stack;
 
-use super::chrome::label;
+use super::chrome::{fold_header, label};
 use super::selection_model::escape_plain_markdown;
 use super::{ChatView, TimelineItem};
 
@@ -32,29 +31,16 @@ impl ChatView {
         } else {
             length_label(item.text.trim().chars().count())
         };
-        let (hover_bg, faint) = (theme.row_hover.to_hsla(), theme.fg_faint.to_hsla());
-
-        let header = h_stack(6.0 * zoom)
-            .id(ElementId::Name(format!("chat-thinking-toggle-{ix}").into()))
-            .w_full().min_w_0().px(px(6.0 * zoom)).py(px(4.0 * zoom)).rounded(px(5.))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.state.toggle_reasoning(primary_index);
-                cx.notify();
-            }))
-            .child(
-                Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .with_size(px(12.))
-                    .text_color(faint),
-            )
-            .child(
-                label(theme.type_scale.small, theme.fg_dim.to_hsla(), "Thinking")
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM),
-            )
-            .child(div().flex_1().min_w_0().child(EllipsisLine::new(meta, theme.type_scale.micro, faint)))
-            .child(label(theme.type_scale.micro, faint, if open { "Hide" } else { "Show" }).flex_none());
+        let header = fold_header(
+            ElementId::Name(format!("chat-thinking-toggle-{ix}").into()), open,
+            Some(("Thinking".into(), theme.fg_dim.to_hsla())), meta, theme.fg_faint.to_hsla(),
+            None, &theme, zoom,
+        )
+        .child(label(theme.type_scale.micro, theme.fg_faint.to_hsla(), if open { "Hide" } else { "Show" }).flex_none())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.state.toggle_reasoning(primary_index);
+            cx.notify();
+        }));
 
         let mut card = v_stack(2.0 * zoom).w_full().min_w_0().child(header);
         let mut entity = None;

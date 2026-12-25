@@ -485,9 +485,21 @@ fn install_browser_cdp_bridge(
         mt_gpui_browser::BrowserCdpPolicy::default(),
         screenshots_dir,
     ));
-    mt_core::host_spi::register_http_extension(Arc::new(
-        mt_gpui_browser::BrowserHttpExtension::new(service),
-    ));
+    let http_extension = Arc::new(mt_gpui_browser::BrowserHttpExtension::new(service));
+    mt_core::host_spi::register_http_extension(http_extension.clone());
+    // Dedicated 127.0.0.1 listener so `--agent-host` (where MT_ORCH_URL points in
+    // host mode) can proxy `/v1/browser/*` back to this UI process's extension.
+    static UI_BROWSER_BRIDGE_SERVER: std::sync::OnceLock<
+        mt_gpui_browser::BrowserBridgeServerHandle,
+    > = std::sync::OnceLock::new();
+    if UI_BROWSER_BRIDGE_SERVER.get().is_none() {
+        match mt_gpui_browser::start_browser_bridge_server(data_dir, http_extension) {
+            Ok(handle) => {
+                let _ = UI_BROWSER_BRIDGE_SERVER.set(handle);
+            }
+            Err(err) => eprintln!("[mt-gpui-app] failed to start UI browser bridge listener: {err}"),
+        }
+    }
 }
 
 
@@ -758,6 +770,15 @@ struct TextPrompt {
 enum ConfirmAction {
     RemoveProject(String),
     RemoveWorkspace(String),
+    SendConflictFeedback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingConflictFeedback {
+    target: mt_core::review::ReviewTarget,
+    worker_id: String,
+    conflicts: Vec<String>,
+    target_branch: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -892,6 +913,7 @@ pub struct AppView {
     attention: AttentionTracker,
     window_focused: bool,
     _activation_subscription: Subscription,
+    _visibility_subscription: Subscription,
     update_phase: UpdatePhase,
     update_dialog_open: bool,
     update_tx: Option<flume::Sender<UpdateCommand>>,
@@ -910,6 +932,10 @@ pub struct AppView {
     _text_prompt_subscription: Subscription,
     pending_text_prompt_init: bool,
     confirm_dialog: Option<ConfirmDialog>,
+    pending_conflict_feedback: Option<PendingConflictFeedback>,
+    /// In-flight background orchestration actions (keys such as
+    /// `stop:<worker_id>`); duplicate clicks are ignored while present.
+    orch_pending_actions: events::PendingActionSet,
     _bounds_subscription: Subscription,
     pending_pick_workspace: Option<String>,
     pending_project_drop: PendingDrop,
@@ -1023,10 +1049,20 @@ impl AppView {
         );
         let chat_project = selected_project_name(&groups, selected_project.as_deref());
         let chat_runtime = bridge.handle().ok();
-        let mut agent_host_active = mt_core::agent_host::agent_host_requested_for_launch(
+        let requested_host = mt_core::agent_host::agent_host_requested_for_launch(
             smoke,
             headless || fixture,
             settings.chat_agent_host,
+        );
+        let mode = plugin_mode(smoke, headless);
+        // Resolve host availability ONCE via `init_backend` before creating
+        // `ChatWorkspace`. Its return value is the single effective decision:
+        // it matches `host_spi` hooks, orchestration backend, `set_launch_active`
+        // and `AppView.agent_host_active`, and is what `ChatBackendRouter` uses.
+        let agent_host_active = crate::chat::resolve_effective_host(
+            requested_host,
+            mode == PluginMode::Live,
+            crate::chat::init_backend,
         );
         let chat = cx.new(|cx| {
             ChatWorkspace::new(
@@ -1050,17 +1086,9 @@ impl AppView {
             let open_sheet = e2e_flag("MT_GPUI_E2E_CHAT_SHEET");
             chat.update(cx, |chat, cx| chat.seed_e2e_demo(open_sheet, cx));
         }
-        let mode = plugin_mode(smoke, headless);
         // Plugins emit `plugin:event` through the host SPI; wire that onto the
         // shell broadcast channel before any live service can emit.
         host_events::install_plugin_event_emitter();
-        if mode == PluginMode::Live {
-            // Live Workflows needs the GPUI StepSessionHost registration; normal
-            // runs already did this in `run()`, but keep it explicit and idempotent
-            // (init_backend is `Once`). Fixture runs never touch it.
-            crate::chat::init_backend(agent_host_active);
-        }
-        agent_host_active = mt_core::agent_host::launch_active();
         let plugin_data_dir = mt_core::paths::user_data_dir();
         let plugin_backends = build_plugin_backends(mode, &plugin_data_dir, &workspace.state.settings.plugins);
         if mode == PluginMode::Live {
@@ -1095,7 +1123,7 @@ impl AppView {
             },
         );
         let orch = cx.new(OrchestrationUi::new);
-        orch.update(cx, |ui, cx| ui.sync(cx));
+        orch.update(cx, |ui, cx| ui.request_refresh(cx));
         let _orch_subscription = cx.subscribe(
             &orch,
             |this, _ui, event: &OrchestrationUiEvent, cx| {
@@ -1218,6 +1246,9 @@ impl AppView {
             this.capture_window_bounds(window);
             cx.notify();
         });
+        let visibility_subscription = cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+            this.sync_docked_reviewer_visibility(false, visibility.is_visible(), cx);
+        });
         {
             let weak = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| match weak.upgrade() {
@@ -1312,6 +1343,7 @@ impl AppView {
             attention: AttentionTracker::new(),
             window_focused,
             _activation_subscription: activation_subscription,
+            _visibility_subscription: visibility_subscription,
             update_phase: UpdatePhase::Idle,
             update_dialog_open: false,
             update_tx: Some(update_tx),
@@ -1330,6 +1362,8 @@ impl AppView {
             _text_prompt_subscription: text_prompt_subscription,
             pending_text_prompt_init: false,
             confirm_dialog: None,
+            pending_conflict_feedback: None,
+            orch_pending_actions: events::PendingActionSet::default(),
             _bounds_subscription: bounds_subscription,
             pending_pick_workspace: None,
             pending_project_drop: None,
@@ -1730,7 +1764,7 @@ impl Render for AppView {
 
         let theme = self.settings.theme.graphite();
         let viewport_w = window.viewport_size().width.as_f32();
-        self.sync_docked_reviewer_visibility(false, cx);
+        self.sync_docked_reviewer_visibility(false, window.is_visible(), cx);
         let docked_reviewer_w = self.active_docked_reviewer_width(viewport_w);
         let mut body = div()
             .flex_1()

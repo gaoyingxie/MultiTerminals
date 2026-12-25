@@ -117,3 +117,21 @@ test('bridge reports fetch failure via __mtReviewerOnDocError without throwing',
   assert.equal(errors.length, 1)
   assert.match(errors[0], /404/)
 })
+
+test('bridge serializes token and id as the first envelope fields and rejects immediately on host error', async () => {
+  const rawPayloads = []
+  const { host } = fakeHost({ token: 'cap-token' })
+  host.ipc.postMessage = (raw) => rawPayloads.push(raw)
+  const bridge = createMtBridge(host)
+
+  const pending = bridge.orca.plugin.request('saveComments', { fileKey: 'k', comments: [] })
+  assert.equal(rawPayloads.length, 1)
+  assert.ok(rawPayloads[0].startsWith('{"token":"cap-token","id":"req-1",'), rawPayloads[0].slice(0, 60))
+
+  // Host's ParsedIpc::Rejected / size-limit reply rejects the promise immediately.
+  const t0 = Date.now()
+  bridge.resolveRequest('req-1', false, { message: 'Reviewer request exceeds the maximum message size of 8 MiB' })
+  await assert.rejects(pending, /maximum message size/)
+  assert.ok(Date.now() - t0 < 1000)
+  assert.equal(bridge.pendingCount(), 0)
+})

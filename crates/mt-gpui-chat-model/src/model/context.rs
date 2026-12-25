@@ -43,6 +43,15 @@ pub fn context_usage(rows: &[UsageRow], model: &str, known_window: Option<u64>) 
     ContextUsage { tokens, window, percent: ((tokens * 100) / window.max(1)).min(100) }
 }
 
+/// Share of prompt input served from the provider's prompt cache.
+/// `input` is fresh (uncached) prompt input; zero/negative/non-finite counts contribute nothing.
+pub fn cache_hit_rate(input: f64, cache_read: f64, cache_write: f64) -> Option<f64> {
+    let count = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (input, cache_read, cache_write) = (count(input), count(cache_read), count(cache_write));
+    let total = input + cache_read + cache_write;
+    (total > 0.0).then(|| (cache_read / total * 100.0).clamp(0.0, 100.0))
+}
+
 fn usage_num(raw: &Value, key: &str) -> f64 {
     raw.get(key).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0)
 }
@@ -56,11 +65,10 @@ pub fn prompt_usage(usage: &Value, window: f64) -> Option<ChatUsage> {
     let context = if total > 0.0 { total } else { input + output + cache_read + cache_write };
     if context <= 0.0 { return None; }
     let known = if window.is_finite() && window > 0.0 { window } else { 200_000.0 };
-    let prompt = input + cache_read + cache_write;
     Some(ChatUsage {
         context, window: known, percent: ((context / known) * 100.0).round().min(100.0),
         input, output, cache_read, cache_write, tps: None,
-        cache_hit_rate: (prompt > 0.0).then(|| (cache_read / prompt) * 100.0),
+        cache_hit_rate: cache_hit_rate(input, cache_read, cache_write),
         estimated: Some(true),
     })
 }
@@ -537,5 +545,23 @@ mod tests {
         assert_eq!(usage_to_context(&over).percent, 100);
         assert_eq!(usage_to_context(&over).tokens, 0);
         assert_eq!(usage_to_context(&over).window, 1);
+    }
+
+    #[test]
+    fn cache_hit_rate_is_zero_safe_and_clamped() {
+        assert_eq!(cache_hit_rate(0.0, 0.0, 0.0), None);
+        assert_eq!(cache_hit_rate(f64::NAN, f64::INFINITY, -1.0), None);
+        assert_eq!(cache_hit_rate(100.0, 0.0, 0.0), Some(0.0));
+        assert_eq!(cache_hit_rate(0.0, 50.0, 0.0), Some(100.0));
+        assert_eq!(cache_hit_rate(10.0, 80.0, 10.0), Some(80.0));
+        assert_eq!(cache_hit_rate(-10.0, 5.0, 0.0), Some(100.0));
+        let pi_shape = prompt_usage(
+            &json!({"input": 10, "output": 5, "cacheRead": 60, "cacheWrite": 30, "totalTokens": 105}),
+            1_000.0,
+        )
+        .unwrap();
+        assert_eq!(pi_shape.cache_hit_rate, Some(60.0));
+        let all_cached = prompt_usage(&json!({"input": 0, "output": 5, "cacheRead": 30}), 1_000.0).unwrap();
+        assert_eq!(all_cached.cache_hit_rate, Some(100.0));
     }
 }

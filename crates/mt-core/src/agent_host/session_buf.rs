@@ -15,6 +15,7 @@ pub struct SessionEventLog {
     spill: Option<File>,
     spill_bytes: u64,
     spill_capped: bool,
+    spill_failed: bool,
     spill_last_seq: u64,
     ring: VecDeque<SessionItem>,
     ring_bytes: usize,
@@ -34,11 +35,13 @@ impl SessionEventLog {
     ) -> Self {
         let spill_path = spill_path_for(data_dir, tab_id);
         let spill = open_spill(&spill_path);
+        let spill_failed = spill.is_none();
         Self {
             spill_path,
             spill,
             spill_bytes: 0,
             spill_capped: false,
+            spill_failed,
             spill_last_seq: 0,
             ring: VecDeque::new(),
             ring_bytes: 0,
@@ -66,16 +69,21 @@ impl SessionEventLog {
         self.latest_seq
     }
 
+    pub fn ring_oldest_seq(&self) -> u64 {
+        self.ring
+            .front()
+            .map(|item| item.seq)
+            .unwrap_or_else(|| self.latest_seq.saturating_add(1))
+    }
+
     pub fn oldest_available_seq(&self) -> u64 {
         if self.latest_seq == 0 {
             return 1;
         }
-        let ring_oldest = self
-            .ring
-            .front()
-            .map(|item| item.seq)
-            .unwrap_or(self.latest_seq + 1);
-        let spill_contiguous = self.spill_last_seq > 0
+        let ring_oldest = self.ring_oldest_seq();
+        let spill_contiguous = !self.spill_failed
+            && self.spill.is_some()
+            && self.spill_last_seq > 0
             && self.spill_last_seq.saturating_add(1) >= ring_oldest;
         if spill_contiguous {
             1
@@ -172,16 +180,16 @@ impl SessionEventLog {
                 ..base
             };
         }
-        let ring_first = self
-            .ring
-            .front()
-            .map(|item| item.seq)
-            .unwrap_or(self.latest_seq + 1);
+        let ring_first = self.ring_oldest_seq();
+        // Fallback earliest contiguous seq if spill cannot serve `start..ring_first`:
+        // never claim seq 1 is replayable when only `ring_first..=latest` can be read.
+        let contiguous_oldest = ring_first;
         let mut items = Vec::new();
         if start < ring_first {
             let Some(spill_items) = self.read_spill_range(start, ring_first) else {
                 return ReplayResult {
                     overflow: true,
+                    oldest_available_seq: contiguous_oldest,
                     ..base
                 };
             };
@@ -197,6 +205,7 @@ impl SessionEventLog {
             if item.seq != expected {
                 return ReplayResult {
                     overflow: true,
+                    oldest_available_seq: contiguous_oldest,
                     ..base
                 };
             }
@@ -205,6 +214,7 @@ impl SessionEventLog {
         if expected != self.latest_seq.saturating_add(1) {
             return ReplayResult {
                 overflow: true,
+                oldest_available_seq: contiguous_oldest,
                 ..base
             };
         }
@@ -218,6 +228,7 @@ impl SessionEventLog {
 
     pub fn delete_spill(&mut self) {
         self.spill.take();
+        self.spill_failed = true;
         let _ = std::fs::remove_file(&self.spill_path);
     }
 
@@ -265,6 +276,7 @@ impl SessionEventLog {
         };
         let Ok(mut line) = serde_json::to_vec(item) else {
             self.spill_capped = true;
+            self.spill_failed = true;
             return;
         };
         line.push(b'\n');
@@ -275,6 +287,7 @@ impl SessionEventLog {
         }
         if file.write_all(&line).is_err() {
             self.spill_capped = true;
+            self.spill_failed = true;
             return;
         }
         self.spill_bytes = next;
@@ -322,11 +335,10 @@ fn approval_transition(record: &Value) -> ApprovalTransition {
     if kind == Some("control_request") && record.get("request").is_some() {
         return ApprovalTransition::Set;
     }
-    if kind == Some("extension_ui_request")
-        && record.get("id").is_some_and(|id| !id.is_null())
-        && matches!(method, Some("select" | "confirm" | "input" | "editor"))
-    {
-        return ApprovalTransition::Set;
+    if kind == Some("extension_ui_request") {
+        let is_prompt = record.get("id").is_some_and(|id| !id.is_null())
+            && matches!(method, Some("select" | "confirm" | "input" | "editor"));
+        return if is_prompt { ApprovalTransition::Set } else { ApprovalTransition::None };
     }
     if let Some(method) = method {
         if method == "serverRequest/resolved" {

@@ -38,6 +38,12 @@ const TERMINAL_SUBMIT_DELAY_MS: u64 = 80;
 pub(super) const DEFAULT_DOCKED_REVIEWER_WIDTH: f32 = 560.0;
 const DOCKED_REVIEWER_MIN_WIDTH: f32 = 380.0;
 
+/// Whether a queued docked-open request may mount a docked panel: only when the
+/// standalone reviewer is neither open nor asynchronously being opened.
+pub(super) fn should_mount_queued_docked_reviewer(standalone_open_or_opening: bool) -> bool {
+    !standalone_open_or_opening
+}
+
 /// Clamp the right-hand docked panel width to keep both Chat/Terminal and the deck usable.
 pub(super) fn clamp_docked_reviewer_width(raw: f32, viewport_w: f32) -> f32 {
     let max_w = (viewport_w * 0.72).max(DOCKED_REVIEWER_MIN_WIDTH + 80.0);
@@ -59,6 +65,7 @@ pub(super) fn should_hide_docked_reviewer(
     continuation: bool,
     resizing_reviewer: bool,
     bots_modal: bool,
+    window_hidden: bool,
 ) -> bool {
     settings_overlay
         || menu_open
@@ -71,6 +78,7 @@ pub(super) fn should_hide_docked_reviewer(
         || continuation
         || resizing_reviewer
         || bots_modal
+        || window_hidden
 }
 
 /// Convert workspace project records into lightweight plugin project infos.
@@ -176,6 +184,18 @@ pub(super) fn build_prompt_for_send(
 /// Refuses multi-line raw writes when `bracketed_paste` is disabled (typically a
 /// bare shell rather than an agent TUI) so Markdown lines are never executed as
 /// separate shell commands.
+/// Defense-in-depth for terminal delivery: strip ESC and every C0/C1/DEL control
+/// character except `\n` and `\t`, so no upstream prompt field can terminate a
+/// bracketed paste or smuggle CSI sequences into the PTY stream.
+fn strip_terminal_control_chars(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            matches!(ch, '\n' | '\t')
+                || !matches!(ch, '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{80}'..='\u{9f}')
+        })
+        .collect()
+}
+
 pub(super) fn encode_terminal_review_payload(
     prompt: &str,
     bracketed_paste: bool,
@@ -186,7 +206,8 @@ pub(super) fn encode_terminal_review_payload(
                 .to_string(),
         );
     }
-    let bytes = encode_paste(prompt, bracketed_paste);
+    let safe = strip_terminal_control_chars(prompt);
+    let bytes = encode_paste(&safe, bracketed_paste);
     String::from_utf8(bytes).map_err(|err| format!("Failed to encode terminal paste payload: {err}"))
 }
 
@@ -325,6 +346,12 @@ impl AppView {
             .and_then(|n| n.to_str())
             .unwrap_or("presentation");
         if mt_gpui_reviewer::is_open(cx) {
+            // `is_open` also covers an in-flight Pop out window creation: cancel any
+            // queued docked mount so we never end up with docked + standalone at once.
+            self.pending_docked_reviewer_open = None;
+            if self.docked_reviewer.is_some() {
+                self.close_docked_reviewer(cx);
+            }
             mt_gpui_reviewer::open_or_focus(path.clone(), theme, cx);
         } else {
             self.pending_docked_reviewer_open = Some(path.clone());
@@ -401,6 +428,7 @@ impl AppView {
     pub(super) fn sync_docked_reviewer_visibility(
         &self,
         settings_as_overlay: bool,
+        window_visible: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(docked) = &self.docked_reviewer else {
@@ -423,6 +451,7 @@ impl AppView {
             self.continuation.is_some(),
             matches!(self.drag, Some(DragState::ReviewerResize { .. })),
             bots_modal,
+            !window_visible,
         );
         docked.update(cx, |v, cx| v.set_webview_visible(!hide, cx));
     }
@@ -569,7 +598,13 @@ impl AppView {
     /// Execute deferred reviewer RPCs that required `&mut Window`.
     pub(super) fn drain_reviewer_rpcs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.pending_docked_reviewer_open.take() {
-            self.open_docked_reviewer_now(path, window, cx);
+            if should_mount_queued_docked_reviewer(mt_gpui_reviewer::is_open(cx)) {
+                self.open_docked_reviewer_now(path, window, cx);
+            } else {
+                let theme = self.settings.theme.reviewer_theme();
+                install_reviewer_handlers(self.bridge.sender(), theme, cx);
+                mt_gpui_reviewer::open_or_focus(path, theme, cx);
+            }
         }
         if self.pending_reviewer_rpcs.is_empty() {
             return;
@@ -1005,22 +1040,32 @@ mod tests {
     #[test]
     fn docked_webview_airspace_guard_hides_for_any_overlay_modal_or_resize_drag() {
         assert!(!should_hide_docked_reviewer(
-            false, false, false, false, false, false, false, false, false, false, false
+            false, false, false, false, false, false, false, false, false, false, false, false
         ));
         assert!(should_hide_docked_reviewer(
-            true, false, false, false, false, false, false, false, false, false, false
+            true, false, false, false, false, false, false, false, false, false, false, false
         ));
         assert!(should_hide_docked_reviewer(
-            false, true, false, false, false, false, false, false, false, false, false
+            false, true, false, false, false, false, false, false, false, false, false, false
         ));
         assert!(should_hide_docked_reviewer(
-            false, false, false, false, false, false, false, false, false, true, false
+            false, false, false, false, false, false, false, false, false, true, false, false
         ));
         assert!(should_hide_docked_reviewer(
-            false, false, false, false, false, false, false, false, false, false, true
+            false, false, false, false, false, false, false, false, false, false, true, false
+        ));
+        assert!(should_hide_docked_reviewer(
+            false, false, false, false, false, false, false, false, false, false, false, true
         ));
         assert_eq!(clamp_docked_reviewer_width(100.0, 1400.0), 380.0);
         assert_eq!(clamp_docked_reviewer_width(1200.0, 1400.0), 1400.0 * 0.72);
+    }
+
+    #[test]
+    fn queued_docked_open_is_suppressed_when_standalone_is_open_or_opening() {
+        assert!(should_mount_queued_docked_reviewer(false));
+        // Pop out in flight (`host.opening == true` => `is_open` == true): no docked mount.
+        assert!(!should_mount_queued_docked_reviewer(true));
     }
 
     #[test]
@@ -1053,6 +1098,22 @@ mod tests {
 
         let single = encode_terminal_review_payload("one line", false).expect("single line");
         assert_eq!(single, "one line");
+    }
+
+    #[test]
+    fn terminal_review_payload_cannot_break_out_of_bracketed_paste() {
+        let hostile = "Review \x1b[201~\necho PWNED\n\x1b[200~ \u{7}\u{7f}\u{9b}31m end";
+        let ok = encode_terminal_review_payload(hostile, true).expect("bracketed");
+        assert!(ok.starts_with("\x1b[200~"), "{ok:?}");
+        assert!(ok.ends_with("\x1b[201~"), "{ok:?}");
+        assert_eq!(ok.matches("\x1b[200~").count(), 1);
+        assert_eq!(ok.matches("\x1b[201~").count(), 1);
+        assert_eq!(ok.bytes().filter(|&b| b == 0x1b).count(), 2);
+        assert!(!ok.contains('\u{7}') && !ok.contains('\u{7f}') && !ok.contains('\u{9b}'));
+
+        let raw = encode_terminal_review_payload("one \x1b[31mline\x1b[0m", false).expect("single");
+        assert_eq!(raw, "one [31mline[0m");
+        assert!(encode_terminal_review_payload("a\nb", false).is_err());
     }
 
     #[test]

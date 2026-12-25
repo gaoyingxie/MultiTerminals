@@ -198,14 +198,11 @@ fn install_bots_event_handler(view: &Entity<BotsView>, sender: flume::Sender<App
 }
 
 fn install_bots_chat_slot(view: &mut BotsView, chat: &Entity<ChatWorkspace>, cx: &mut Context<BotsView>) {
+    use crate::chat::workspace_sessions::bot_chat_slot_matches;
     let chat_entity = chat.clone();
-    let renderer: mt_gpui_bots::BotChatSlotRenderer = Rc::new(move |bot_id, _session_id, _window, app| {
+    let renderer: mt_gpui_bots::BotChatSlotRenderer = Rc::new(move |bot_id, session_id, _window, app| {
         let chat = chat_entity.read(app);
-        let active = chat.active_tab_id()?;
-        chat.bot_bindings()
-            .iter()
-            .any(|(bid, tab, ..)| bid == bot_id && tab == &active)
-            .then(|| chat_entity.clone().into_any_element())
+        bot_chat_slot_matches(chat.active_tab_id().as_deref(), &chat.bot_bindings(), bot_id, session_id).then(|| chat_entity.clone().into_any_element())
     });
     view.set_chat_slot_renderer(Some(renderer), cx);
 }

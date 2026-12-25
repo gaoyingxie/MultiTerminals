@@ -246,11 +246,23 @@ pub(crate) fn ensure_host_discovery(data_dir: &Path) -> Result<DiscoveryRecord, 
         }
     };
     if let Some(record) = protocol::read_discovery(data_dir) {
-        if record.protocol == protocol::PROTOCOL_VERSION && host_pid_alive(record.pid) {
-            return Ok(record);
+        if record.protocol > protocol::PROTOCOL_VERSION {
+            return Err(format!(
+                "agent host speaks incompatible protocol {}",
+                record.protocol
+            ));
         }
         if !host_pid_alive(record.pid) {
-            let _ = std::fs::remove_file(protocol::discovery_path(data_dir));
+            protocol::remove_discovery_if_owned(data_dir, record.pid);
+        } else if record.protocol == protocol::PROTOCOL_VERSION {
+            return Ok(record);
+        } else {
+            super::remote_connect::retire_legacy_host(
+                data_dir,
+                &record,
+                &format!("runtime-{}", std::process::id()),
+                Duration::from_secs(3),
+            );
         }
     }
     let runtime = resolve(data_dir)?;
@@ -283,6 +295,16 @@ pub fn spawn_host(runtime: &AgentHostRuntime, data_dir: &Path) -> Result<u32, St
     let (child, breakaway) = spawn_detached(&runtime.exe, &args)?;
     let pid = child.id();
     runtime.mark_in_use(pid);
+    if runtime.copied {
+        if let Some(dir) = runtime.exe.parent() {
+            if let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) {
+                // Prune copies of exited hosts after recording the new pid, never
+                // touching the version directory this host was just started from.
+                let keep = name.to_string_lossy().into_owned();
+                prune_root(root, Some(&keep));
+            }
+        }
+    }
     crate::log::log(
         "agent-host",
         "started the agent host",

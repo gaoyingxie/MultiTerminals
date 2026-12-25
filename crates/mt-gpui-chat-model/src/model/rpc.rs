@@ -6,6 +6,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::model::context::cache_hit_rate;
 use crate::model::types::{ChatBackgroundTask, ChatCommand, ChatUsage};
 use crate::model::util::{compile_regex, WS_CLASS};
 
@@ -92,7 +93,7 @@ pub fn usage_from(data: &Value) -> Option<ChatUsage> {
         0.0 => ((used / window.max(1.0)) * 100.0).round().min(100.0),
         p => p,
     };
-    Some(ChatUsage { context: used, window, percent, input, output, cache_read, cache_write, tps: None, cache_hit_rate: None, estimated: None })
+    Some(ChatUsage { context: used, window, percent, input, output, cache_read, cache_write, tps: None, cache_hit_rate: cache_hit_rate(input, cache_read, cache_write), estimated: None })
 }
 
 pub fn count(value: &Value) -> usize { value.as_array().map_or(0, Vec::len) }
@@ -114,6 +115,7 @@ pub fn background_subagents(value: &Value, now: f64) -> Vec<ChatBackgroundTask> 
             id: id.into(),
             description: if desc.is_empty() { "Subagent" } else { desc }.into(),
             kind: if kind.is_empty() { "agent" } else { kind }.into(),
+            model: None,
             started_at: o.get("startedAt").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(now),
         })
     }).collect()
@@ -391,6 +393,7 @@ mod tests {
         assert_eq!(usage.input, 1000.0);
         assert_eq!(usage.output, 42.0);
         assert_eq!(usage.cache_read, 3000.0);
+        assert_eq!(usage.cache_hit_rate, Some(75.0));
     }
 
     #[test]
@@ -423,5 +426,21 @@ mod tests {
         assert_eq!(tasks[1].description, "Subagent");
         assert_eq!(tasks[1].kind, "agent");
         assert_eq!(tasks[1].started_at, 999.0);
+    }
+
+    #[test]
+    fn session_stats_cache_hit_is_none_without_prompt_input_and_clamps() {
+        let none = usage_from(&json!({
+            "tokens": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextUsage": {"tokens": 100, "contextWindow": 200000}
+        }))
+        .unwrap();
+        assert_eq!(none.cache_hit_rate, None);
+        let all_cached = usage_from(&json!({
+            "tokens": {"input": 0, "output": 0, "cacheRead": 50, "cacheWrite": 0},
+            "contextUsage": {"tokens": 50, "contextWindow": 200000}
+        }))
+        .unwrap();
+        assert_eq!(all_cached.cache_hit_rate, Some(100.0));
     }
 }

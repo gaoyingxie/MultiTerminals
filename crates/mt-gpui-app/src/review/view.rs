@@ -22,7 +22,10 @@ use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{h_stack, v_stack, Button, EmptyState, PillBadge, SectionHead, Tone};
 
 use super::comments::{render_feedback_banner, render_resume_confirm_banner};
-use super::merge_panel::{render_merge_panel, render_merge_unavailable_panel};
+use super::merge_panel::{
+    render_clean_force_confirm_banner, render_merge_error_box, render_merge_panel,
+    render_merge_unavailable_panel,
+};
 use super::model::{
     file_change_badge, format_file_path, middle_ellipsis_path, origin_label, FeedbackSendDecision,
     ReviewViewState,
@@ -244,7 +247,11 @@ impl ReviewView {
     }
 
     pub fn apply_clean_error(&mut self, error: String, cx: &mut Context<Self>) {
-        self.state.apply_clean_error(error);
+        if error.contains(mt_core::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER) {
+            self.state.require_clean_force_confirmation(&error);
+        } else {
+            self.state.apply_clean_error(error);
+        }
         cx.notify();
     }
 
@@ -555,14 +562,34 @@ impl ReviewView {
     }
 
     pub(super) fn request_clean_worktree(&mut self, cx: &mut Context<Self>) {
-        if let Some(worker_id) = self.state.begin_clean_worktree() {
-            let force = self.state.snapshot.as_ref().is_some_and(|s| s.merged);
+        if let Some(worker_id) = self.state.begin_clean_worktree_with_force(false) {
             cx.notify();
             cx.emit(ReviewViewEvent::CleanWorktree {
                 target: self.state.target.clone(),
                 worker_id,
-                force,
+                force: false,
             });
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn confirm_force_clean_worktree(&mut self, cx: &mut Context<Self>) {
+        if let Some(worker_id) = self.state.confirm_force_clean_worktree() {
+            cx.notify();
+            cx.emit(ReviewViewEvent::CleanWorktree {
+                target: self.state.target.clone(),
+                worker_id,
+                force: true,
+            });
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn cancel_clean_confirmation(&mut self, cx: &mut Context<Self>) {
+        if self.state.cancel_clean_force_confirmation() {
+            cx.notify();
         }
     }
 
@@ -886,6 +913,10 @@ impl ReviewView {
             render_resume_confirm_banner(&theme, pending_comments, self.state.sending_feedback, cx)
         });
 
+        let clean_force_confirm_bar = self.state.merge.clean_force_confirm.as_deref().map(|reason| {
+            render_clean_force_confirm_banner(&theme, reason, self.state.merge.clean_busy, cx)
+        });
+
         let merge_panel = if self.state.merge.open {
             if let Some(snap) = self.state.snapshot.as_ref() {
                 Some(render_merge_panel(
@@ -979,12 +1010,19 @@ impl ReviewView {
             centered_empty(EmptyState::new(theme, "Review unavailable", desc).action(retry))
         };
 
+        let closed_merge_error_bar = (!self.state.merge.open)
+            .then(|| self.state.merge.error.as_ref())
+            .flatten()
+            .map(|err| render_merge_error_box(&theme, err));
+
         div()
             .flex_1().min_w_0().min_h_0().flex().flex_col().bg(theme.canvas.to_hsla())
             .child(top_bar)
             .children(feedback_bar)
             .children(resume_confirm_bar)
+            .children(clean_force_confirm_bar)
             .children(merge_panel)
+            .children(closed_merge_error_bar)
             .children(error_bar)
             .child(body)
             .into_any_element()

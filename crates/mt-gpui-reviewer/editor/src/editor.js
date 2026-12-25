@@ -76,7 +76,11 @@ let identifyToken = 0
 let saveTimer = 0
 
 const store = createCommentStore((reason) => {
+  // `store` already wrote its localStorage draft synchronously before this callback.
+  // `load` normally skips a ledger write, except when merging local drafts or
+  // comments typed before load produced changes the ledger does not have yet.
   if (reason !== 'load') scheduleSave()
+  else if (store.dirty) void saveNow()
   updateReviewUi()
   overlay?.refresh()
   review.currentSlide = current
@@ -88,7 +92,7 @@ const store = createCommentStore((reason) => {
  * `undefined`, `NaN` or `Infinity` anywhere is refused by Orca's host before the worker runs
  * ("input: Invalid input"), so every value here stays defined and JSON-safe.
  */
-function toWire(comment) {
+function toWire(comment, index) {
   const wire = {
     id: comment.id,
     slideIndex: comment.slideIndex,
@@ -100,9 +104,10 @@ function toWire(comment) {
     elementChanged: comment.elementChanged,
     status: comment.status,
     createdAt: comment.createdAt,
+    updatedAt: Number.isFinite(comment.updatedAt) ? comment.updatedAt : comment.createdAt,
     sentAt: Number.isFinite(comment.sentAt) ? comment.sentAt : null
   }
-  const number = store.numberOf(comment.id)
+  const number = Number.isInteger(index) ? index + 1 : store.numberOf(comment.id)
   if (number > 0) wire.number = number
   return wire
 }
@@ -127,20 +132,28 @@ function getNodes(slideIndex) {
 
 function relocateComments() {
   const active = viewer
-  if (!active) return
-  store.relocate((comment) => {
-    if (comment.slideIndex >= active.slideCount) return null
-    const node = findCommentNode(comment, getNodes(comment.slideIndex))
-    if (!node) return null
-    return {
-      rectNorm: boundsToNorm(node.bounds, active.slideWidth, active.slideHeight),
-      node: summarizeNode(node)
-    }
-  })
+  if (active) {
+    store.relocate((comment) => {
+      if (comment.slideIndex >= active.slideCount) return null
+      const node = findCommentNode(comment, getNodes(comment.slideIndex))
+      if (!node) return null
+      return {
+        rectNorm: boundsToNorm(node.bounds, active.slideWidth, active.slideHeight),
+        node: summarizeNode(node)
+      }
+    })
+  }
+  // Even when relocate changed nothing (e.g. area-only comments), unsaved local
+  // additions recovered from localStorage or typed during startup must still save.
+  if (store.dirty && store.loaded && store.fileKey) scheduleSave()
 }
 
 // ---------------------------------------------------------------------------
 // Worker requests
+
+let saveRunning = false
+let saveAgain = false
+let saveIdleWaiters = []
 
 function scheduleSave() {
   clearTimeout(saveTimer)
@@ -150,30 +163,74 @@ function scheduleSave() {
   }, 350)
 }
 
+function persistDraftSync() {
+  try {
+    store.persistDraftNow()
+  } catch {
+    // Best effort on teardown.
+  }
+}
+
 function flushSaveNow() {
-  if (!saveTimer) return Promise.resolve()
-  clearTimeout(saveTimer)
-  saveTimer = 0
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = 0
+  }
   return saveNow()
 }
 
 globalThis.__mtReviewerFlushHandler = flushSaveNow
+globalThis.__mtReviewerPersistDraftSync = persistDraftSync
 window.addEventListener('pagehide', () => {
+  persistDraftSync()
   void flushSaveNow()
 })
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') persistDraftSync()
+})
 
-async function saveNow() {
-  const fileKey = review.fileKey
-  if (!fileKey || !store.loaded) return
+/**
+ * Single-flight serialized `saveComments` writer. Only one save per WebView is
+ * ever in flight, so two concurrent saves can never land on disk out of order.
+ * Saves are keyed by `store.fileKey` (the owner of `store.comments`), never
+ * `review.fileKey` which may already point at the next file mid-identify.
+ */
+function saveNow() {
+  if (!store.fileKey || !store.loaded) {
+    // `store.dirty` stays set and the in-memory list is kept; `setFile` saves it.
+    return Promise.resolve()
+  }
+  saveAgain = true
+  if (!saveRunning) void runSaveLoop()
+  return new Promise((resolve) => saveIdleWaiters.push(resolve))
+}
+
+async function runSaveLoop() {
+  saveRunning = true
   try {
-    await request('saveComments', { fileKey, comments: store.comments.map(toWire) })
-    if (review.saveError) {
-      review.saveError = ''
-      panel.refresh()
-    }
-  } catch (error) {
-    review.saveError = `Failed to save comments: ${error.message}`
-    panel.refresh()
+    do {
+      saveAgain = false
+      const fileKey = store.fileKey
+      if (!fileKey || !store.loaded) break
+      const revisionAtSend = store.revision
+      const comments = store.comments.map((comment, index) => toWire(comment, index))
+      try {
+        await request('saveComments', { fileKey, comments })
+        if (store.markSaved(revisionAtSend) && review.saveError) {
+          review.saveError = ''
+          panel?.refresh()
+        }
+      } catch (error) {
+        review.saveError = `Failed to save comments: ${error.message}`
+        panel?.refresh()
+        break
+      }
+    } while (store.dirty || saveAgain)
+  } finally {
+    saveRunning = false
+    const waiters = saveIdleWaiters
+    saveIdleWaiters = []
+    for (const resolve of waiters) resolve()
   }
 }
 
@@ -214,9 +271,10 @@ async function identifyFile(buffer) {
       } else {
         const loaded = await request('loadComments', { fileKey: review.fileKey })
         if (token !== identifyToken) return
-        store.setFile(review.fileKey, loaded?.comments)
+        store.setFile(review.fileKey, loaded?.comments, { updatedAt: loaded?.updatedAt })
         relocateComments()
       }
+      if (store.dirty && store.loaded && store.fileKey) scheduleSave()
     }
     await loadTargets()
   } catch (error) {

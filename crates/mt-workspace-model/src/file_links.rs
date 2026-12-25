@@ -375,12 +375,43 @@ fn can_keep_trailing_separator(path_text: &str) -> bool {
     RE_CAN_KEEP_TRAILING.is_match(path_text)
 }
 
+/// A bare `\.claude.json` is escaped prose or a drive-root fragment, not an
+/// absolute path. A UNC share starts with two backslashes and is left alone.
+fn starts_with_single_backslash(path_text: &str) -> bool {
+    path_text.starts_with('\\') && !path_text.starts_with("\\\\")
+}
+
+/// `20/20`, `2024/01/02`: a ratio or date, not a workspace path.
+fn is_numeric_relative_fragment(path_text: &str) -> bool {
+    if path_text.starts_with('/')
+        || path_text.starts_with('\\')
+        || path_text.starts_with('~')
+        || RE_WINDOWS_DRIVE.is_match(path_text)
+    {
+        return false;
+    }
+    let mut segments = 0usize;
+    for segment in path_text.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if !segment.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
+}
+
 /// The final gate before a candidate is allowed to be a path at all.
 fn parse_explicit_file_link_target(value: &str) -> Option<LocationParse> {
     let parsed = parse_file_link_location(value)?;
 
     // A leading `/` followed by a space is the start of a sentence in a comment.
     if RE_LEADING_SLASH_SPACE.is_match(&parsed.path_text) {
+        return None;
+    }
+
+    if starts_with_single_backslash(&parsed.path_text)
+        || is_numeric_relative_fragment(&parsed.path_text)
+    {
         return None;
     }
 
@@ -480,6 +511,28 @@ fn has_internal_whitespace_before_trimmed_end(text: &str) -> bool {
 /// Nothing but whitespace follows: the path was the last thing on the line.
 fn is_at_trimmed_line_end(line_text: &str, end_index: usize) -> bool {
     js_trim(utf16_slice_from(line_text, end_index)).is_empty()
+}
+
+/// A quote closes a spaced path even when prose follows it:
+/// `"C:/Program Files/a b.txt" 完成`.
+fn is_at_quoted_boundary(line_text: &str, end_index: usize) -> bool {
+    matches!(
+        utf16_slice_from(line_text, end_index).chars().next(),
+        Some('"') | Some('\'')
+    )
+}
+
+/// A `/` or `\` directly after a word character is prose punctuation
+/// (`中文/词组`), not the start of an absolute path. The Unicode tail added
+/// for CJK filenames made that fragment match from the slash onward.
+fn range_starts_inside_word(line_text: &str, range: &Range) -> bool {
+    if !range.text.starts_with('/') && !range.text.starts_with('\\') {
+        return false;
+    }
+    utf16_slice(line_text, 0, range.start_index)
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 /// Internal whitespace AND a filename-looking tail — i.e. prose followed by a file.
@@ -733,10 +786,15 @@ fn detect_spaced_local_path_links(
     // predicates AND together, and the hover prefix branch always fires. This
     // reproduces that exact behaviour rather than the apparent intent.
     for range in &ranges {
-        let accepted = has_separator_after_whitespace(&range.text)
-            && has_spaced_path_extension(&range.text)
-            && has_internal_whitespace_before_trimmed_end(&range.text)
+        if range_starts_inside_word(line_text, range) {
+            continue;
+        }
+        let line_ending = has_separator_after_whitespace(&range.text)
             && is_at_trimmed_line_end(line_text, range.end_index);
+        let quoted_ending = is_at_quoted_boundary(line_text, range.end_index);
+        let accepted = has_spaced_path_extension(&range.text)
+            && has_internal_whitespace_before_trimmed_end(&range.text)
+            && (line_ending || quoted_ending);
         if !accepted {
             continue;
         }
@@ -798,6 +856,9 @@ fn detect_local_path_links(line_text: &str, include_hover_candidates: bool) -> V
             continue;
         }
         if !has_path_separator(&range.text) {
+            continue;
+        }
+        if range_starts_inside_word(line_text, &range) {
             continue;
         }
         if let Some(link) = to_parsed_link(&range) {
@@ -1043,5 +1104,74 @@ mod regex_tests {
         ] {
             assert!(re.is_compiled());
         }
+    }
+
+    #[test]
+    fn rejects_numeric_ratios_and_escaped_dotfile_fragments() {
+        assert!(extract_file_links("(20/20)").is_empty());
+        assert!(extract_file_links("20/20").is_empty());
+        assert!(extract_file_links("2024/01/02").is_empty());
+        assert!(extract_file_links(r"\.claude.json").is_empty());
+        assert!(extract_file_links(r"see \.claude.json now").is_empty());
+    }
+
+    #[test]
+    fn rejects_slash_inside_a_cjk_phrase() {
+        assert!(extract_file_links("带引号中文/行内代码路径点击").is_empty());
+        assert!(extract_file_links("说明 带引号中文/行内代码路径点击 完成").is_empty());
+        for sample in ["排查/修复已完成", "正文/图片下方", "绝对/中文引号", "DirectComposition/"] {
+            assert!(extract_file_links(sample).is_empty(), "{sample} must stay plain");
+        }
+        let links = extract_file_links("src/中文文件.ts");
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].display_text, "src/中文文件.ts");
+        let links = extract_file_links(
+            r"C:\Users\gaoyingxie\Documents\高英协的笔记\H73\voxel-terrain-ppt\01-环境交互篇.pptx",
+        );
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].display_text,
+            r"C:\Users\gaoyingxie\Documents\高英协的笔记\H73\voxel-terrain-ppt\01-环境交互篇.pptx"
+        );
+    }
+
+    #[test]
+    fn keeps_quoted_spaced_windows_paths_whole() {
+        let line = r#"打开 "C:\Program Files\高英协 的笔记\01-环境交互篇.pptx" 完成"#;
+        let links = extract_file_links(line);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].display_text,
+            r"C:\Program Files\高英协 的笔记\01-环境交互篇.pptx"
+        );
+        assert_eq!(
+            resolve_file_link(&links[0], "", Some(r"C:\Users\me"))
+                .unwrap()
+                .absolute_path,
+            "C:/Program Files/高英协 的笔记/01-环境交互篇.pptx"
+        );
+    }
+
+    #[test]
+    fn keeps_dotfile_absolute_paths() {
+        let path = r"C:\Users\gaoyingxie\.claude.json";
+        let links = extract_file_links(path);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].display_text, path);
+        assert_eq!(links[0].path_text, path);
+        assert_eq!(
+            resolve_file_link(&links[0], "", Some(r"C:\Users\gaoyingxie"))
+                .unwrap()
+                .absolute_path,
+            "C:/Users/gaoyingxie/.claude.json"
+        );
+    }
+
+    #[test]
+    fn quoted_relative_chinese_paths_still_extract() {
+        let links = extract_file_links(r#"打开 "src/中文文件.ts:7" 完成"#);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].path_text, "src/中文文件.ts");
+        assert_eq!(links[0].line, Some(7));
     }
 }

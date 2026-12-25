@@ -67,7 +67,9 @@ impl MockCdpTransport {
         let mut state = BrowserState::new(BrowserTheme::Dark);
         if let Some(u) = url {
             let _ = state.navigate_input(u);
+            state.record_observed_url(u);
             state.set_loading(false);
+            state.mark_navigation_dispatched();
             state.set_title("Local Dev App");
         }
         Arc::new(Self {
@@ -104,6 +106,8 @@ impl MockCdpTransport {
         guard.open = true;
         guard.webview_ready = true;
         guard.state.record_observed_url(raw);
+        guard.state.set_loading(false);
+        guard.state.mark_navigation_dispatched();
     }
 
     fn push_existing_errors(&self) {
@@ -129,7 +133,9 @@ impl CdpTransport for MockCdpTransport {
         BrowserStatusSnapshot {
             open: true,
             webview_ready: guard.webview_ready,
-            url: guard.state.current_url().map(ToString::to_string),
+            url: guard.state.committed_url().map(ToString::to_string),
+            committed_url: guard.state.committed_url().map(ToString::to_string),
+            navigation_dispatched: guard.state.navigation_dispatched(),
             title: guard.state.title().to_string(),
             loading: guard.state.is_loading(),
             fallback: None,
@@ -151,6 +157,7 @@ impl CdpTransport for MockCdpTransport {
             guard.state.record_observed_url(u);
             guard.state.set_title("Loaded Page");
             guard.state.set_loading(false);
+            guard.state.mark_navigation_dispatched();
             guard.webview_ready = true;
         }
         if let Some((console_err, http_err)) = guard.emit_on_next_action.take() {
@@ -170,7 +177,9 @@ impl CdpTransport for MockCdpTransport {
         Ok(BrowserStatusSnapshot {
             open: true,
             webview_ready: guard.webview_ready,
-            url: guard.state.current_url().map(ToString::to_string),
+            url: guard.state.committed_url().map(ToString::to_string),
+            committed_url: guard.state.committed_url().map(ToString::to_string),
+            navigation_dispatched: guard.state.navigation_dispatched(),
             title: guard.state.title().to_string(),
             loading: false,
             fallback: None,
@@ -282,6 +291,14 @@ impl CdpTransport for MockCdpTransport {
 }
 
 
+fn registered_user_headers(label: &str) -> HashMap<String, String> {
+    let sid = format!("{label}-{}", mt_host::mint_uuid_v4());
+    mt_host::host_spi::record_non_bot_session_identity(&sid);
+    let mut h = HashMap::new();
+    h.insert("x-mt-session-id".to_string(), sid);
+    h
+}
+
 #[test]
 fn closed_window_degrades_gracefully_without_opening_window() {
     let dir = temp_test_dir("closed");
@@ -292,7 +309,7 @@ fn closed_window_degrades_gracefully_without_opening_window() {
         dir.clone(),
     ));
     let ext = BrowserHttpExtension::new(svc);
-    let headers = HashMap::new();
+    let headers = registered_user_headers("closed-user");
 
     let (status, body) = ext
         .dispatch_http("GET", "/v1/browser/status", "", &headers, &[])
@@ -330,7 +347,7 @@ fn write_actions_return_incremental_effects_and_external_pages_are_blocked() {
         dir.clone(),
     ));
     let ext = BrowserHttpExtension::new(svc);
-    let headers = HashMap::new();
+    let headers = registered_user_headers("effects-user");
 
     // Queue one new console error + one HTTP 500 during click.
     transport.queue_action_errors(
@@ -432,23 +449,24 @@ fn http_bridge_enforces_bearer_401_bot_403_size_caps_and_429_backpressure() {
     assert!(body.contains("Bot"));
 
     // 4. Oversized responses (both ok and error branches) trigger 413 cap cleanly, while bounded errors keep 400.
+    let ok_user = registered_user_headers("size-user");
     let big_str = "x".repeat(2000);
     transport.set_next_eval(Ok(json!({ "result": { "type": "string", "value": big_str } }).to_string()));
-    let (status, body) = ext.dispatch_http("POST", "/v1/browser/eval", "", &HashMap::new(), br#"{"expression":"'x'.repeat(2000)"}"#).unwrap();
+    let (status, body) = ext.dispatch_http("POST", "/v1/browser/eval", "", &ok_user, br#"{"expression":"'x'.repeat(2000)"}"#).unwrap();
     assert_eq!(status, 413);
     assert!(body.contains("exceeded maximum size limit"));
 
     transport.set_next_eval(Ok(json!({ "result": { "type": "object", "value": { "ok": false, "error": "missing" } } }).to_string()));
-    let (status, _) = ext.dispatch_http("POST", "/v1/browser/click", "", &HashMap::new(), br##"{"selector":"#gone"}"##).unwrap();
+    let (status, _) = ext.dispatch_http("POST", "/v1/browser/click", "", &ok_user, br##"{"selector":"#gone"}"##).unwrap();
     assert_eq!(status, 400);
     transport.set_next_eval(Ok(json!({ "result": { "type": "object", "value": { "ok": false, "error": big_str } } }).to_string()));
-    let (status, _) = ext.dispatch_http("POST", "/v1/browser/click", "", &HashMap::new(), br##"{"selector":"#gone"}"##).unwrap();
+    let (status, _) = ext.dispatch_http("POST", "/v1/browser/click", "", &ok_user, br##"{"selector":"#gone"}"##).unwrap();
     assert_eq!(status, 413);
     transport.set_next_eval(Ok(json!({ "result": { "type": "object", "value": { "ok": false, "error": big_str } } }).to_string()));
-    let (status, _) = ext.dispatch_http("POST", "/v1/browser/type", "", &HashMap::new(), br##"{"selector":"#gone","text":"a"}"##).unwrap();
+    let (status, _) = ext.dispatch_http("POST", "/v1/browser/type", "", &ok_user, br##"{"selector":"#gone","text":"a"}"##).unwrap();
     assert_eq!(status, 413);
     transport.set_next_eval(Ok(json!({ "exceptionDetails": { "text": big_str } }).to_string()));
-    let (status, _) = ext.dispatch_http("POST", "/v1/browser/eval", "", &HashMap::new(), br#"{"expression":"boom()"}"#).unwrap();
+    let (status, _) = ext.dispatch_http("POST", "/v1/browser/eval", "", &ok_user, br#"{"expression":"boom()"}"#).unwrap();
     assert_eq!(status, 413);
     // 5. Wrong HTTP method -> 405, unknown route -> 404.
     let (status, _) = ext

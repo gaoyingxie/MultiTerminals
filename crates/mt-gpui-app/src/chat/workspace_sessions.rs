@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub(crate) fn bot_chat_slot_matches(active_tab_id: Option<&str>, bindings: &[BotBindingSnapshot], bot_id: &str, session_id: &str) -> bool {
+    active_tab_id == Some(session_id) && bindings.iter().any(|(bid, tab, ..)| bid == bot_id && tab == session_id)
+}
+
 /// True when a side-chat slot belongs to `parent_tab_id`.
 pub(crate) fn side_belongs_to_parent(
     parent_tab_id: &str,
@@ -42,43 +46,13 @@ pub(crate) enum TabClosePlan {
 }
 
 /// Compute the exact slots affected when closing `target_index`.
-pub(crate) fn plan_tab_close(
-    slots: &[SlotCloseDescriptor<'_>],
-    target_index: usize,
-) -> TabClosePlan {
-    let Some(target) = slots.get(target_index) else {
-        return TabClosePlan::NotFound;
+pub(crate) fn plan_tab_close(slots: &[SlotCloseDescriptor<'_>], target_index: usize, allow_bot_main: bool) -> TabClosePlan {
+    let Some(target) = slots.get(target_index) else { return TabClosePlan::NotFound; };
+    if target.bot_is_main && !allow_bot_main { return TabClosePlan::BlockedMain; }
+    let side_indices: Vec<usize> = if target.side { Vec::new() } else {
+        slots.iter().enumerate().filter(|&(idx, slot)| idx != target_index && slot.side && side_belongs_to_parent(target.tab_id, slot.side_parent, slot.tab_id, slot.side_ordinal)).map(|(idx, _)| idx).collect()
     };
-    if target.bot_is_main {
-        return TabClosePlan::BlockedMain;
-    }
-    let side_indices: Vec<usize> = if target.side {
-        Vec::new()
-    } else {
-        slots
-            .iter()
-            .enumerate()
-            .filter(|&(idx, slot)| {
-                idx != target_index
-                    && slot.side
-                    && side_belongs_to_parent(
-                        target.tab_id,
-                        slot.side_parent,
-                        slot.tab_id,
-                        slot.side_ordinal,
-                    )
-            })
-            .map(|(idx, _)| idx)
-            .collect()
-    };
-    if slots.len() <= 1 + side_indices.len() {
-        TabClosePlan::ResetLastSlot { side_indices }
-    } else {
-        TabClosePlan::Remove {
-            target_index,
-            side_indices,
-        }
-    }
+    if slots.len() <= 1 + side_indices.len() { TabClosePlan::ResetLastSlot { side_indices } } else { TabClosePlan::Remove { target_index, side_indices } }
 }
 
 /// The main chat tab the Side panel button should stay on. When the active
@@ -164,6 +138,11 @@ pub(super) fn plan_bot_thread_open(
     let bound = resume_spec || (live_worker && !stored.is_empty());
     let session_id = if bound {
         stored.to_string()
+    } else if live_worker {
+        // Process is already running in the active backend (e.g. host worker)
+        // but no conversation id is bound locally yet. Leave it empty rather
+        // than minting a fake UUID that would make the backend replace it.
+        String::new()
     } else {
         new_session_id()
     };
@@ -229,7 +208,7 @@ pub(crate) fn bot_thread_launch(
         launch.title.clone()
     };
     state.title_auto = launch.title_auto;
-    if agent != AgentKind::Codex || bound {
+    if !session_id.trim().is_empty() && (agent != AgentKind::Codex || bound) {
         state.conversation_id = Some(session_id.to_string());
     }
     let (model, provider) = mt_core::agent_policy::clean_model_and_provider(
@@ -250,7 +229,7 @@ pub(crate) fn bot_thread_launch(
     let input = super::session_rules::state_launch_input(
         &state,
         tab_id,
-        Some(session_id.to_string()),
+        if session_id.trim().is_empty() { None } else { Some(session_id.to_string()) },
         None,
         None,
         Some(!resume_spec),
@@ -330,6 +309,9 @@ impl ChatWorkspace {
         let Some(index) = self.session_index(tab_id) else {
             return false;
         };
+        if index != self.active {
+            self.sessions[index].view.update(cx, |view, cx| view.collapse_tool_expansions(cx));
+        }
         self.active = index;
         if !self.smoke {
             let lazy = self.sessions.get(index).and_then(|slot| {
@@ -385,13 +367,21 @@ impl ChatWorkspace {
 
     /// Close one chat session by tab id (sidebar row close action).
     pub fn close_session(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.session_index(tab_id) else {
-            return false;
-        };
+        let Some(index) = self.session_index(tab_id) else { return false; };
+        if self.sessions[index].bot_is_main { return false; }
         self.active = index;
         self.close_active_session(cx);
         true
     }
+
+    pub fn close_archived_bot_session(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.session_index(tab_id) else { return false; };
+        if matches!(plan_tab_close(&self.close_descriptors(), index, true), TabClosePlan::NotFound) { return false; }
+        self.sessions[index].bot_is_main = false;
+        if index == self.active { self.close_active_session(cx); } else { self.close_session_by_id(tab_id, cx); }
+        true
+    }
+
     fn subscribe_slot_view(
         view: &Entity<ChatView>,
         tab_id: String,
@@ -416,6 +406,7 @@ impl ChatWorkspace {
         self.seed_models_for_state(&mut state);
         let composer_controls = composer_controls_for(&state);
         let (meter, measured) = state.context_meter();
+        let cache_hit_rate = state.cache_hit_rate();
         let (cwd, home) = (state.cwd.clone(), mt_core::paths::home_dir());
         view.update(cx, |view, cx| {
             view.set_theme(theme, cx);
@@ -431,7 +422,7 @@ impl ChatWorkspace {
             view.set_zoom(zoom, cx);
             view.set_composer_controls(composer_controls, cx);
             if seed_messages_and_meter {
-                view.set_context_meter(meter.tokens, meter.window, meter.percent, measured, cx);
+                view.set_context_meter(meter.tokens, meter.window, meter.percent, measured, cache_hit_rate, cx);
                 view.set_messages(state.messages.clone(), cx);
                 if state.archived {
                     view.set_read_only(true, cx);
@@ -464,6 +455,7 @@ impl ChatWorkspace {
             host_epoch: 0,
             instance_id: None,
             hot_live: false,
+            last_persisted_ledger: None,
         });
         self.sessions.len() - 1
     }
@@ -709,8 +701,19 @@ impl ChatWorkspace {
         initial_prompt: Option<String>,
         activate: bool,
     ) {
+        let tab_id = launch.thread_id.clone();
+        if tab_id.trim().is_empty() {
+            return;
+        }
+        if !self.smoke {
+            self.refresh_host_snapshot_if_stale();
+        }
+        // Liveness comes from the active ChatBackend (host or local), never
+        // from the UI process's local `chat_process` registry.
+        let live_worker = !self.smoke && self.session_running_in_backend(&tab_id);
+        let mut slot_conversation: Option<String> = None;
         let mut replaced_running = false;
-        if let Some(index) = self.session_index(&launch.thread_id) {
+        if let Some(index) = self.session_index(&tab_id) {
             let exited = self.sessions[index].state.exited.is_some();
             let pending = !self.sessions[index].state.started;
             let same_bot =
@@ -720,7 +723,7 @@ impl ChatWorkspace {
                 || stored.is_empty()
                 || self.sessions[index].state.conversation_id.is_none()
                 || self.sessions[index].state.conversation_id.as_deref() == Some(stored);
-            if same_bot && same_conversation && !exited {
+            if (same_bot && same_conversation && !exited) || (same_bot && live_worker && !exited) {
                 self.sessions[index].bot_is_main = launch.is_main;
                 if activate {
                     self.active = index;
@@ -728,6 +731,47 @@ impl ChatWorkspace {
                 if let Some(persona) = launch.persona.clone() {
                     let view = self.sessions[index].view.clone();
                     view.update(cx, |view, cx| view.set_persona(Some(persona), cx));
+                }
+                self.sessions[index].worker_id = self.sessions[index]
+                    .worker_id
+                    .clone()
+                    .or_else(|| launch.worker_id.clone());
+                if live_worker
+                    && !self.sessions[index].state.started
+                    && !self.sessions[index].opening
+                {
+                    // Slot exists but its process was not started locally while
+                    // the backend already runs one: attach instead of spawning.
+                    self.sessions[index].deferred_restore = false;
+                    self.sessions[index].pending_prompt = initial_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string);
+                    if self.sessions[index]
+                        .state
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                        && !stored.is_empty()
+                    {
+                        self.sessions[index].state.conversation_id = Some(stored.to_string());
+                    }
+                    if !self.try_attach_live_remote_slot(index, cx) {
+                        let spec = self.sessions[index].state.restart_spec(&tab_id, None);
+                        self.spawn_open(tab_id.clone(), spec);
+                    }
+                    self.sync_session(index, cx);
+                    if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
+                        cx.emit(event);
+                    }
+                    if activate {
+                        self.emit_active_session(cx);
+                    }
+                    cx.notify();
+                    return;
                 }
                 if activate {
                     self.emit_active_session(cx);
@@ -741,7 +785,15 @@ impl ChatWorkspace {
             // Defer close-then-open onto the background spawn_restart task so
             // replacing this thread id never blocks the UI thread or races with
             // the replacement process.
-            replaced_running = self.sessions[index].state.started || self.sessions[index].opening;
+            if same_bot {
+                slot_conversation = self.sessions[index]
+                    .state
+                    .conversation_id
+                    .clone()
+                    .filter(|s| !s.trim().is_empty());
+            }
+            replaced_running = !live_worker
+                && (self.sessions[index].state.started || self.sessions[index].opening);
             if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
                 cx.emit(event);
             }
@@ -757,11 +809,14 @@ impl ChatWorkspace {
         }
         let agent = AgentKind::from_command(&launch.agent).unwrap_or(self.selected_agent);
         let cwd = launch.cwd.clone();
-        let tab_id = launch.thread_id.clone();
-        if tab_id.trim().is_empty() {
-            return;
-        }
-        let live_worker = launch.worker_id.is_some() && mt_core::chat_process::is_running(&tab_id);
+        let resolved_stored = if live_worker {
+            super::session_liveness::resolve_live_conversation(
+                slot_conversation.as_deref(),
+                &launch.conversation_id,
+            )
+        } else {
+            launch.conversation_id.clone()
+        };
         let BotThreadOpenPlan {
             session_id,
             bound,
@@ -771,7 +826,7 @@ impl ChatWorkspace {
         } = plan_bot_thread_open(
             agent,
             &cwd,
-            &launch.conversation_id,
+            &resolved_stored,
             live_worker,
             replaced_running,
             self.smoke,
@@ -794,13 +849,30 @@ impl ChatWorkspace {
             self.active = index;
         }
         self.ensure_models(index, cx);
-        if let Some(conv_id) = history_session_id {
-            self.spawn_history_restore(index, conv_id, cx);
+        if live_worker {
+            // Never kill or respawn an already-running worker. Remote sessions
+            // attach via `attach_hot` (host `open` would replace mismatched
+            // specs); local `chat_process::open` reuses live workers natively.
+            if !self.try_attach_live_remote_slot(index, cx) {
+                if let Some(conv_id) = history_session_id {
+                    self.spawn_history_restore(index, conv_id, cx);
+                }
+                if !self.smoke {
+                    self.spawn_open(tab_id.clone(), spec);
+                }
+            }
+        } else {
+            if let Some(conv_id) = history_session_id {
+                self.spawn_history_restore(index, conv_id, cx);
+            }
+            match action {
+                BotThreadProcessAction::Open => self.spawn_open(tab_id.clone(), spec),
+                BotThreadProcessAction::Restart => self.spawn_restart(&tab_id, spec),
+                BotThreadProcessAction::Skip => {}
+            }
         }
-        match action {
-            BotThreadProcessAction::Open => self.spawn_open(tab_id, spec),
-            BotThreadProcessAction::Restart => self.spawn_restart(&tab_id, spec),
-            BotThreadProcessAction::Skip => {}
+        if let Some(event) = Self::bot_binding_event(&self.sessions[index]) {
+            cx.emit(event);
         }
         if activate {
             self.emit_active_session(cx);
@@ -837,8 +909,14 @@ impl ChatWorkspace {
             cx.notify();
             return existing_tab;
         }
-        let (tab_id, _agent, state, spec) = workflow_step_launch(&request);
-        let workflow_step_live = workflow_step_live_tab(&request);
+        let wf_tab_id = request
+            .active_tab_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| format!("wfview_{}_{}", request.run_id, request.step_id));
+        let workflow_step_live = !self.smoke && self.session_running_in_backend(&wf_tab_id);
+        let (tab_id, _agent, state, spec) =
+            super::workflow_step_launch_with_live(&request, workflow_step_live);
         let history_restore = state.conversation_id.clone().filter(|id| !id.trim().is_empty());
         let index = self.mount_session_slot(window, cx, state, None, true);
         self.sessions[index].workflow_step = true;
@@ -1588,7 +1666,7 @@ impl ChatWorkspace {
     }
 
     pub(super) fn close_active_session(&mut self, cx: &mut Context<Self>) {
-        match plan_tab_close(&self.close_descriptors(), self.active) {
+        match plan_tab_close(&self.close_descriptors(), self.active, false) {
             TabClosePlan::NotFound | TabClosePlan::BlockedMain => return,
             TabClosePlan::ResetLastSlot { side_indices } if !side_indices.is_empty() => {
                 let target_id = self.sessions[self.active].state.tab_id.clone();
@@ -1845,6 +1923,7 @@ impl ChatWorkspace {
 
     pub(super) fn refresh_host_snapshot(&mut self) {
         self.host_snapshot = self.backend.host_snapshot().unwrap_or_default();
+        self.host_snapshot_checked_at = Some(std::time::Instant::now());
     }
 
     pub(super) fn hot_plan_for(
@@ -2192,7 +2271,7 @@ impl ChatWorkspace {
         let Some(index) = self.session_index(tab_id) else {
             return false;
         };
-        match plan_tab_close(&self.close_descriptors(), index) {
+        match plan_tab_close(&self.close_descriptors(), index, false) {
             TabClosePlan::NotFound | TabClosePlan::BlockedMain => false,
             TabClosePlan::ResetLastSlot { .. } => {
                 let target_id = self.sessions[index].state.tab_id.clone();

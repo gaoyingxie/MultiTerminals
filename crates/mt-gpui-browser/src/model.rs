@@ -14,6 +14,28 @@ use crate::design_mode::{generate_design_nonce, DesignFeedback};
 pub const MAX_CONSOLE_ENTRIES: usize = 200;
 /// Maximum number of HTTP >= 400 / network error entries retained in memory.
 pub const MAX_HTTP_ERRORS: usize = 200;
+/// Maximum retained characters for one console entry's `text` (bounds memory per entry).
+pub const MAX_CONSOLE_TEXT_CHARS: usize = 8_192;
+/// Maximum retained characters for URLs stored in console/HTTP error entries.
+pub const MAX_ENTRY_URL_CHARS: usize = 2_048;
+/// Maximum retained characters for auxiliary HTTP error detail strings.
+pub const MAX_ENTRY_DETAIL_CHARS: usize = 2_048;
+/// Suffix appended when a console/HTTP entry field exceeds its character budget.
+pub const TRUNCATED_SUFFIX: &str = "… [truncated]";
+
+/// Cap a string to `max_chars` characters on UTF-8 boundaries, appending a clear marker.
+pub fn cap_entry_text(text: &str, max_chars: usize) -> String {
+    // Fast path: byte length <= max_chars implies char count <= max_chars without scanning.
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push_str(TRUNCATED_SUFFIX);
+    }
+    out
+}
 
 /// Default window title before a document reports `document.title`.
 pub const DEFAULT_TITLE: &str = "Local Browser";
@@ -120,7 +142,14 @@ impl AttachState {
 pub struct BrowserState {
     theme: BrowserTheme,
     current_url: Option<String>,
+    /// URL of the document actually committed/loaded in the WebView (navigation events only).
+    /// Distinct from `current_url` which `navigate_input` updates optimistically.
+    committed_url: Option<String>,
     address_input: String,
+    /// True while the user is editing the address bar and has not submitted or blurred it.
+    address_input_dirty: bool,
+    /// True once the current navigation target has been handed to the WebView (`load_url`).
+    navigation_dispatched: bool,
     title: String,
     loading: bool,
     history: Vec<String>,
@@ -143,7 +172,10 @@ impl BrowserState {
         Self {
             theme,
             current_url: None,
+            committed_url: None,
             address_input: String::new(),
+            address_input_dirty: false,
+            navigation_dispatched: false,
             title: DEFAULT_TITLE.to_string(),
             loading: false,
             history: Vec::new(),
@@ -164,8 +196,19 @@ impl BrowserState {
 
     pub fn theme(&self) -> BrowserTheme { self.theme }
     pub fn current_url(&self) -> Option<&str> { self.current_url.as_deref() }
+    pub fn committed_url(&self) -> Option<&str> { self.committed_url.as_deref() }
     pub fn address_input(&self) -> &str { &self.address_input }
-    pub fn set_address_input(&mut self, text: String) { self.address_input = text; }
+    /// Called on user keystrokes (`InputEvent::Change`): marks the address bar dirty.
+    /// Keeps `self.address_input` holding the last committed/normalized URL (the
+    /// value `sync_address_bar` restores on Enter/blur), while the live draft text
+    /// stays inside the GPUI `InputState` widget.
+    pub fn set_address_input(&mut self, _draft_text: String) {
+        self.address_input_dirty = true;
+    }
+    pub fn address_input_dirty(&self) -> bool { self.address_input_dirty }
+    pub fn clear_address_input_dirty(&mut self) { self.address_input_dirty = false; }
+    pub fn navigation_dispatched(&self) -> bool { self.navigation_dispatched }
+    pub fn mark_navigation_dispatched(&mut self) { self.navigation_dispatched = true; }
     pub fn title(&self) -> &str { &self.title }
     pub fn is_loading(&self) -> bool { self.loading }
     pub fn set_loading(&mut self, loading: bool) { self.loading = loading; }
@@ -246,6 +289,8 @@ impl BrowserState {
     }
 
     /// Normalize and validate address bar text, recording it in history on success.
+    /// Only updates the optimistic target `current_url` and `loading`; `committed_url`
+    /// remains the previous WebView document until a real WebView navigation event fires.
     pub fn navigate_input(&mut self, raw: &str) -> Result<String, UrlPolicyError> {
         match normalize_user_url(raw) {
             Ok(url) => {
@@ -253,6 +298,8 @@ impl BrowserState {
                 self.fallback = None;
                 self.push_history(url.clone());
                 self.loading = true;
+                self.navigation_dispatched = false;
+                self.address_input_dirty = false;
                 Ok(url)
             }
             Err(err) => {
@@ -262,15 +309,14 @@ impl BrowserState {
         }
     }
 
-    /// Record a URL reported by the WebView itself (in-page links or redirects).
+    /// Record a URL reported by the WebView itself (page load / observed navigation).
+    /// Updates `committed_url` (the document actually owned by WebView2). Does not
+    /// clear `address_input_dirty` so in-progress typing is never clobbered.
     pub fn record_observed_url(&mut self, raw: &str) {
         let Ok(url) = validate_url(raw) else {
             return;
         };
-        if self.current_url.as_deref() == Some(url.as_str()) {
-            self.address_input = url;
-            return;
-        }
+        self.committed_url = Some(url.clone());
         self.push_history(url);
     }
 
@@ -318,6 +364,8 @@ impl BrowserState {
         self.address_input = url.clone();
         self.url_error = None;
         self.loading = true;
+        self.navigation_dispatched = false;
+        self.address_input_dirty = false;
         Some(url)
     }
 
@@ -341,8 +389,8 @@ impl BrowserState {
         self.console.push_back(ConsoleEntry {
             id,
             level,
-            text,
-            source,
+            text: cap_entry_text(&text, MAX_CONSOLE_TEXT_CHARS),
+            source: source.map(|s| cap_entry_text(&s, MAX_ENTRY_URL_CHARS)),
             line,
         });
         if level.is_error() && !self.console_open {
@@ -366,11 +414,11 @@ impl BrowserState {
         self.next_http_error_id = self.next_http_error_id.saturating_add(1);
         self.http_errors.push_back(HttpErrorEntry {
             id,
-            url,
+            url: cap_entry_text(&url, MAX_ENTRY_URL_CHARS),
             status,
-            status_text,
-            resource_type,
-            error_text,
+            status_text: cap_entry_text(&status_text, MAX_ENTRY_DETAIL_CHARS),
+            resource_type: resource_type.map(|s| cap_entry_text(&s, 128)),
+            error_text: error_text.map(|s| cap_entry_text(&s, MAX_ENTRY_DETAIL_CHARS)),
         });
     }
 
@@ -490,8 +538,49 @@ pub(crate) fn classify_browser_shortcut(
 
 /// Whether `BrowserView::sync_address_bar` should overwrite the address input text.
 /// Passive page load events (`force == false`) must not clobber user input while focused.
+/// Retained for the focus-only contract; live view sync uses `should_sync_address_bar_state`.
+#[allow(dead_code)]
 pub(crate) fn should_sync_address_bar(address_focused: bool, force: bool) -> bool {
     force || !address_focused
+}
+
+/// Dirty-aware address bar sync: the user typing (`dirty == true`) is never
+/// overwritten by background page events, whereas once submitted (Enter clears
+/// `dirty`) or blurred (blur clears `dirty`) the bar always follows the page URL
+/// (including `/login` redirects), even if focus lingers on the input.
+pub(crate) fn should_sync_address_bar_state(_address_focused: bool, dirty: bool, _force: bool) -> bool {
+    !dirty
+}
+
+/// Classify a WebView2 `AcceleratorKeyPressed` virtual-key code into a
+/// `BrowserShortcut`, reusing `classify_browser_shortcut` so both keyboard paths
+/// share one mapping. Escape is intentionally left to the page / Design Mode script.
+pub(crate) fn classify_accelerator_key(
+    virtual_key: u32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> Option<BrowserShortcut> {
+    let key = match virtual_key {
+        0x4C => "l",
+        0x52 => "r",
+        0x57 => "w",
+        0x74 => "f5",
+        0x25 => "left",
+        0x27 => "right",
+        _ => return None,
+    };
+    classify_browser_shortcut(key, ctrl, alt, shift, false)
+}
+
+/// Virtual-key codes for modifier keys tracked across WebView2 key events.
+pub(crate) fn modifier_bit_for_virtual_key(virtual_key: u32) -> u8 {
+    match virtual_key {
+        0x10 | 0xA0 | 0xA1 => 0b100, // SHIFT
+        0x11 | 0xA2 | 0xA3 => 0b001, // CTRL
+        0x12 | 0xA4 | 0xA5 => 0b010, // MENU (Alt)
+        _ => 0,
+    }
 }
 
 #[cfg(test)]

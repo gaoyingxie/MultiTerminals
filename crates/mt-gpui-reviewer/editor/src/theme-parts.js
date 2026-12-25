@@ -7,9 +7,13 @@
 // links to and register it in the package's theme map before the presentation is built.
 import JSZip from 'jszip'
 import { relationships, relationshipParts, resolveTarget } from './rels.js'
+import { readZipEntryCapped } from './zip-limits.js'
 
 const THEME_REL = /\/theme$/
-const MAX_THEME_BYTES = 2 * 1024 * 1024
+export const MAX_THEME_BYTES = 2 * 1024 * 1024
+// Aggregate cap across every theme we inflate for one package; themes are kept in
+// memory next to the package so their total needs its own ceiling (mirrors graphic-parts).
+export const MAX_TOTAL_THEME_BYTES = 8 * 1024 * 1024
 
 /** Package paths of the themes the presentation and its masters link to. */
 export function themePartPaths(files) {
@@ -36,13 +40,28 @@ export async function registerThemeParts(bytes, files) {
   for (const [name, entry] of Object.entries(zip.files)) {
     if (!entry.dir) entries.set(name.replace(/\\/g, '/'), entry)
   }
-  await Promise.all(missing.map(async (path) => {
+
+  // Serial loop with an aggregate budget: once total produced bytes exceed
+  // MAX_TOTAL_THEME_BYTES we stop BEFORE touching (inflating) any remaining entry.
+  let totalBytes = 0
+  for (const path of missing) {
+    if (totalBytes >= MAX_TOTAL_THEME_BYTES) break
     const entry = entries.get(path)
-    if (!entry) return
-    // JSZip keeps the declared size from the central directory; refuse oversized parts before inflating.
-    if ((entry._data?.uncompressedSize ?? 0) > MAX_THEME_BYTES) return
-    const xml = await entry.async('string')
-    if (xml.length > MAX_THEME_BYTES || !/<a:theme[\s>]/.test(xml)) return
-    files.themes.set(path, xml)
-  }))
+    if (!entry) continue
+    const result = await readZipEntryCapped(entry, {
+      maxEntryBytes: MAX_THEME_BYTES,
+      remainingBytes: MAX_TOTAL_THEME_BYTES - totalBytes
+    })
+    if (!result.ok) {
+      if (result.oversize) break
+      continue
+    }
+    // Post-inflate check on actual UTF-8 byte length, never just declared size.
+    if (result.bytes > MAX_THEME_BYTES || totalBytes + result.bytes > MAX_TOTAL_THEME_BYTES) {
+      break
+    }
+    if (!/<a:theme[\s>]/.test(result.text)) continue
+    files.themes.set(path, result.text)
+    totalBytes += result.bytes
+  }
 }

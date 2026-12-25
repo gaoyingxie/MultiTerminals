@@ -65,6 +65,18 @@ pub fn tool_path(args: Option<&Value>) -> String {
     first_str_key(args, &["path", "file_path", "file", "filename"], false)
 }
 
+pub fn tool_call_text(tool: &ChatToolState) -> String {
+    let args = tool.args.as_ref();
+    let command = first_str_key(args, &["command"], false);
+    if !command.is_empty() { return command; }
+    let target = tool_target(args); if target.is_empty() { tool_path(args) } else { target }
+}
+
+pub fn tool_preview(tool: &ChatToolState) -> String {
+    tool_call_text(tool).lines().next().unwrap_or("").split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 pub fn output_preview(output: &str) -> String {
     if output.chars().count() > OUTPUT_PREVIEW_LIMIT {
         format!("{}\n… (output truncated)", output.chars().take(OUTPUT_PREVIEW_LIMIT).collect::<String>())

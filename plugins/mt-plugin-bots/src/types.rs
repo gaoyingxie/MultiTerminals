@@ -165,12 +165,11 @@ impl BotRecord {
     }
 
     pub fn main_session_id_resolved(&self) -> Option<&str> {
-        if let Some(ref mid) = self.main_session_id {
-            if self.sessions.iter().any(|s| !s.archived && (s.id == *mid || s.session_id == *mid)) {
-                return Some(mid.as_str());
-            }
+        if let Some(mid) = self.main_session_id.as_deref() {
+            if let Some(s) = self.sessions.iter().find(|s| !s.archived && (s.id == mid || s.session_id == mid)) { return Some(s.id.as_str()); }
         }
-        self.sessions.iter().find(|s| !s.archived && s.source == BotSessionSource::Chat && s.title == "Main")
+        let is_main_title = |s: &BotSessionRecord| !s.archived && s.source == BotSessionSource::Chat && (s.title.trim().is_empty() || s.title.trim().eq_ignore_ascii_case("main"));
+        self.sessions.iter().filter(|s| is_main_title(s)).max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)))
             .or_else(|| self.sessions.iter().find(|s| !s.archived && s.source == BotSessionSource::Chat))
             .or_else(|| self.sessions.iter().find(|s| !s.archived))
             .map(|s| s.id.as_str())
@@ -201,7 +200,7 @@ impl BotRecord {
         let mut dirty = false;
         let existing_main_id = self.main_session_id.as_deref()
             .and_then(|mid| self.sessions.iter().find(|s| !s.archived && s.source == BotSessionSource::Chat && is_main_title(&s.title) && (s.id == mid || s.session_id == mid)))
-            .or_else(|| self.sessions.iter().find(|s| !s.archived && s.source == BotSessionSource::Chat && is_main_title(&s.title)))
+            .or_else(|| self.sessions.iter().filter(|s| !s.archived && s.source == BotSessionSource::Chat && is_main_title(&s.title)).max_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id))))
             .map(|s| s.id.clone());
         if let Some(resolved_id) = existing_main_id {
             if self.main_session_id.as_deref() != Some(resolved_id.as_str()) {

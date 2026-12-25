@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::model::approval::{tui_choice_keys, TuiPermissionPrompt};
-use crate::model::context::compact_tokens;
 use crate::model::find::{highlight_segments, visible_row, FindRow, FindSegment, FindState};
 use crate::model::quote::{compose_quoted_prompt, parse_quotes, source_text, PendingQuote, QuoteSource};
 use crate::model::reply::{make_reply_ref, with_reply, ChatReplyRef, ChatReplyRole};
@@ -23,6 +22,67 @@ use crate::view::attachment::{
 use crate::view::subagent::is_subagent_tool;
 
 pub use mt_gpui_chat_model::message::{format_timestamp, ChatMessage, MessageStatus, Role};
+
+/// Usage tier shared by the context ring, percentage label and progress bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextTone { Normal, Warning, Danger }
+
+impl ContextTone {
+    pub fn for_percent(percent: u64) -> Self {
+        if percent >= 85 { Self::Danger } else if percent >= 70 { Self::Warning } else { Self::Normal }
+    }
+}
+
+/// Pure presentation model for the compact telemetry popover.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextPopover {
+    pub percent_label: String,
+    pub bar_fraction: f32,
+    pub tone: ContextTone,
+    pub used_label: String,
+    pub max_label: String,
+    pub output_speed_label: Option<String>,
+    pub cache_hit_label: Option<String>,
+}
+
+/// Composer context ring reading (`measured == false` means no provider usage yet, estimated from text).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextMeter {
+    pub tokens: u64,
+    pub window: u64,
+    pub percent: u64,
+    pub measured: bool,
+    pub cache_hit_rate: Option<f64>,
+}
+
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(','); }
+        out.push(ch);
+    }
+    out
+}
+
+impl ContextMeter {
+    /// Hover card model: used percentage only (never a remaining/`left` figure), token budget,
+    /// output speed and cache hit rate. Missing samples render as `—` in the view.
+    pub fn popover(&self, tps: Option<f64>) -> ContextPopover {
+        let percent = self.percent.min(100);
+        let tps = tps.filter(|v| v.is_finite() && *v >= 0.0);
+        let cache = self.cache_hit_rate.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+        ContextPopover {
+            percent_label: format!("{percent}%"),
+            bar_fraction: if percent > 0 { (percent as f32 / 100.0).max(0.03) } else { 0.0 },
+            tone: ContextTone::for_percent(percent),
+            used_label: format!("{} used", group_thousands(self.tokens)),
+            max_label: if self.window > 0 { format!("Max {}", group_thousands(self.window)) } else { "Max —".into() },
+            output_speed_label: tps.map(|v| format!("{v:.1} tps")),
+            cache_hit_label: cache.map(|v| format!("{v:.1}%")),
+        }
+    }
+}
 
 /// One rendered timeline row (consecutive assistant chunks merge into one row).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +109,15 @@ impl TimelineItem {
     pub fn image_count(&self) -> usize { self.images.len() }
     pub fn image_labels(&self) -> Vec<String> { self.images.iter().map(ChatImage::label).collect() }
     pub fn model_label(&self, catalog: &[ModelChoice]) -> Option<String> { (self.role == Role::Assistant).then(|| self.model.as_ref().map(|m| m.label(catalog))).flatten() }
+
+    pub fn supports_meta(&self) -> bool {
+        if matches!(self.role, Role::System) { return false; }
+        if matches!(self.role, Role::User | Role::Assistant) { return true; }
+        let text = self.tool.as_ref().map_or(self.text.as_str(), |tool| {
+            if tool.output.is_empty() { tool.diff.as_str() } else { tool.output.as_str() }
+        });
+        self.timestamp_ms.is_some() || !text.trim().is_empty()
+    }
 
     pub fn images_label(&self) -> Option<String> {
         match self.images.len() {
@@ -89,7 +158,7 @@ pub enum DisplayRow {
     SubagentRun { id: String, item_indices: Vec<usize> },
 }
 
-fn run_id_for(timeline: &[TimelineItem], prefix: &str, timeline_index: usize) -> String {
+pub(super) fn run_id_for(timeline: &[TimelineItem], prefix: &str, timeline_index: usize) -> String {
     let fallback_idx = timeline[timeline_index].indices.first().copied().unwrap_or(timeline_index);
     timeline[timeline_index]
         .tool
@@ -220,6 +289,8 @@ pub fn build_display_rows(
 pub const LINE_HEIGHT: f32 = 18.0;
 pub const ITEM_HEADER_HEIGHT: f32 = 22.0;
 pub const ITEM_PADDING: f32 = 14.0;
+pub const META_SLOT_HEIGHT: f32 = 22.0;
+pub const META_SLOT_TOP_GAP: f32 = 4.0;
 pub const ESTIMATED_CHARS_PER_LINE: usize = 80;
 pub const IMAGE_THUMB_HEIGHT: f32 = 72.0;
 
@@ -238,11 +309,12 @@ fn count_code_fences(text: &str) -> usize {
 }
 
 pub fn estimate_item_height(item: &TimelineItem) -> f32 {
-    ITEM_HEADER_HEIGHT
-        + ITEM_PADDING
-        + estimate_text_lines(&item.text) as f32 * LINE_HEIGHT
-        + count_code_fences(&item.text) as f32 * 12.0
-        + item.images.len() as f32 * IMAGE_THUMB_HEIGHT
+    let tool = item.tool.is_some();
+    let lines = if tool { 1 } else { estimate_text_lines(&item.text) };
+    let fences = if tool { 0.0 } else { count_code_fences(&item.text) as f32 * 12.0 };
+    let meta = if item.supports_meta() { META_SLOT_HEIGHT + META_SLOT_TOP_GAP } else { 0.0 };
+    ITEM_HEADER_HEIGHT + ITEM_PADDING + lines as f32 * LINE_HEIGHT
+        + fences + item.images.len() as f32 * IMAGE_THUMB_HEIGHT + meta
 }
 
 /// Prefix-sum layout used to compute the visible range in O(log n).
@@ -369,7 +441,7 @@ impl SubagentDetail {
 }
 
 /// Full pure state behind `ChatView`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatState {
     messages: Vec<ChatMessage>,
     timeline: Vec<TimelineItem>,
@@ -390,7 +462,7 @@ pub struct ChatState {
     reply_target: Option<ChatReplyRef>,
     completion: Option<CompletionState>,
     history: PromptHistory,
-    context_meter: Option<String>,
+    context_meter: Option<ContextMeter>,
     tps: Option<f64>,
     following_terminal: bool,
     connection_closed: bool,
@@ -415,65 +487,26 @@ pub struct ChatState {
     timeline_revision: u64,
 }
 
-impl Default for ChatState {
-    fn default() -> Self { Self::new() }
-}
-
 impl ChatState {
     pub fn new() -> Self {
         Self {
-            messages: Vec::new(),
-            timeline: Vec::new(),
-            metrics: TimelineMetrics { heights: Vec::new(), offsets: vec![0.0] },
-            busy: false,
-            composer: String::new(),
-            images: Vec::new(),
-            text_attachments: Vec::new(),
-            notice: None,
-            hint_bar: None,
-            approval: None,
-            approval_custom: String::new(),
-            background_tasks: Vec::new(),
-            subagent_sheet: None,
-            task_dock: None,
-            task_dock_open: false,
-            find: FindState::new(),
-            reply_target: None,
-            completion: None,
-            history: PromptHistory::new(),
-            context_meter: None,
-            tps: None,
-            following_terminal: false,
-            connection_closed: false,
-            new_messages: 0,
-            pinned_to_bottom: true,
-            jump_target: None,
+            metrics: TimelineMetrics { offsets: vec![0.0], ..Default::default() },
             code_wrap: true,
-            show_visual_source: false,
-            selection_quote: None,
-            selection_quote_source: None,
-            pending_quotes: Vec::new(),
             next_quote_id: 1,
-            startup: None,
-            display: Vec::new(),
-            folded_turns: HashSet::new(),
-            opened_turns: HashSet::new(),
-            open_runs: HashSet::new(),
-            reasoning_override: HashMap::new(),
-            reasoning_default_open: HashSet::new(),
-            read_only: false,
-            startup_resources_open: false,
             timeline_revision: 1,
+            pinned_to_bottom: true,
+            ..Self::default()
         }
     }
 
-    pub fn set_context_meter(&mut self, tokens: u64, window: u64, _percent: u64, _measured: bool) -> bool {
-        let next = format!("{} / {}", compact_tokens(tokens), compact_tokens(window));
-        if self.context_meter.as_deref() == Some(next.as_str()) { return false; }
+    pub fn set_context_meter(&mut self, tokens: u64, window: u64, percent: u64, measured: bool, cache_hit_rate: Option<f64>) -> bool {
+        let cache_hit_rate = cache_hit_rate.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+        let next = ContextMeter { tokens, window, percent: percent.min(100), measured, cache_hit_rate };
+        if self.context_meter == Some(next) { return false; }
         self.context_meter = Some(next);
         true
     }
-    pub fn context_meter(&self) -> Option<&str> { self.context_meter.as_deref() }
+    pub fn context_meter(&self) -> Option<ContextMeter> { self.context_meter }
     pub fn set_tps(&mut self, tps: Option<f64>) -> bool {
         let next = match tps {
             Some(v) if v.is_finite() && v >= 0.0 => Some(v),
@@ -538,6 +571,7 @@ impl ChatState {
     pub fn display_rows(&self) -> &[DisplayRow] { &self.display }
     pub fn is_tool_run_open(&self, id: &str) -> bool { self.open_runs.contains(id) }
     pub fn toggle_tool_run(&mut self, id: &str) { if !self.open_runs.remove(id) { self.open_runs.insert(id.to_string()); } }
+    pub fn clear_tool_folds(&mut self) -> bool { let had = !self.open_runs.is_empty(); self.open_runs.clear(); had }
     pub fn is_turn_folded(&self, user_message_index: usize) -> bool { self.folded_turns.contains(&user_message_index) }
     pub fn is_turn_opened(&self, user_message_index: usize) -> bool { self.opened_turns.contains(&user_message_index) }
     pub fn timeline_revision(&self) -> u64 { self.timeline_revision }
@@ -674,7 +708,7 @@ impl ChatState {
                 Some(SubagentDetail {
                     id: Some(task.id.clone()),
                     label: task.description.clone(),
-                    prompt: format!("{} background task started by the agent.", task.kind),
+                    prompt: format!("{} background task started by the agent.", task.kind_label()),
                     status: SubagentStatus::Running,
                     tokens: None,
                     steps: Vec::new(),
@@ -734,10 +768,11 @@ impl ChatState {
     }
 
     pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
+        // History reloads default-collapse tools; live patch_messages keeps manual state.
+        self.open_runs.clear();
         if messages.is_empty() {
             self.folded_turns.clear();
             self.opened_turns.clear();
-            self.open_runs.clear();
             self.reasoning_override.clear();
         }
         self.messages = messages;
@@ -847,19 +882,32 @@ impl ChatState {
     }
 
     pub fn refresh_completion(
-        &mut self,
-        before_caret: &str,
-        caret: usize,
-        files: Option<&[String]>,
-        commands: Option<&[ChatCommand]>,
-        live_commands: bool,
+        &mut self, before_caret: &str, caret: usize, files: Option<&[String]>,
+        commands: Option<&[ChatCommand]>, live_commands: bool,
     ) -> CompletionUpdate {
         let update = compute_completion(before_caret, caret, files, commands, live_commands);
-        self.completion = match &update {
-            CompletionUpdate::Show(state) => Some(state.clone()),
-            _ => None,
-        };
+        self.completion = match &update { CompletionUpdate::Show(state) => Some(state.clone()), _ => None };
         update
+    }
+
+    /// Apply a keystroke change from the composer input, skipping completion work on
+    /// ordinary typing and returning `(needs_view_notify, reset_completion_scroll)`.
+    pub fn apply_composer_change(
+        &mut self, text: String, files: Option<&[String]>,
+        commands: &[ChatCommand], live_commands: bool,
+    ) -> (bool, bool) {
+        let prev_can_send = self.can_send();
+        let completion_changed = if self.completion.is_some() || has_completion_trigger(&text) {
+            let prev = self.completion.clone();
+            self.refresh_completion(&text, text.len(), files, Some(commands), live_commands);
+            self.completion != prev
+        } else {
+            false
+        };
+        self.composer = text;
+        self.history.reset_cursor();
+        let notify = prev_can_send != self.can_send() || completion_changed;
+        (notify, completion_changed && self.completion.is_some())
     }
 
     pub fn move_completion(&mut self, delta: isize) {
@@ -893,18 +941,13 @@ impl ChatState {
     }
 
     pub fn attach_image_bytes(
-        &mut self,
-        name: impl Into<String>,
-        mime_hint: Option<&str>,
-        bytes: &[u8],
+        &mut self, name: impl Into<String>, mime_hint: Option<&str>, bytes: &[u8],
     ) -> Result<(), AttachmentError> {
-        let att = attachment::image_attachment_from_bytes(name, mime_hint, bytes)?;
-        self.attach_image(att)
+        self.attach_image(attachment::image_attachment_from_bytes(name, mime_hint, bytes)?)
     }
 
     pub fn attach_image_path(&mut self, path: &str, bytes: &[u8]) -> Result<(), AttachmentError> {
-        let att = attachment::image_attachment_from_path_bytes(path, bytes)?;
-        self.attach_image(att)
+        self.attach_image(attachment::image_attachment_from_path_bytes(path, bytes)?)
     }
 
     pub fn attach_image(&mut self, attachment: ImageAttachment) -> Result<(), AttachmentError> {
@@ -956,10 +999,9 @@ impl ChatState {
         if !self.can_send() { return None; }
         let typed = self.composer.trim().to_string();
         let mut body = typed.clone();
-        for att in std::mem::take(&mut self.text_attachments) {
-            if !body.is_empty() { body.push_str("\n\n"); }
-            body.push_str(&att.prompt_block());
-        }
+        let attachments = std::mem::take(&mut self.text_attachments);
+        let composed = attachment::compose_text_attachments(&attachments, attachment::MAX_TOTAL_TEXT_ATTACHMENT_BYTES);
+        if !composed.is_empty() { if !body.is_empty() { body.push_str("\n\n"); } body.push_str(&composed); }
         let body = compose_quoted_prompt(&body, &self.pending_quotes);
         let text = with_reply(&body, self.reply_target.take().as_ref());
         if !typed.is_empty() { self.history.remember(&typed); }
@@ -1001,6 +1043,8 @@ impl ChatState {
         Some(ApprovalAction::Cancel)
     }
 }
+
+pub fn has_completion_trigger(text: &str) -> bool { text.starts_with('/') || text.contains('@') }
 
 #[cfg(test)]
 #[path = "state_tests.rs"]

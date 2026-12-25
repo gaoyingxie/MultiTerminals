@@ -2,7 +2,10 @@
 
 use serde_json::Value;
 
-use crate::model::ConsoleLevel;
+use crate::model::{
+    cap_entry_text, ConsoleLevel, MAX_CONSOLE_TEXT_CHARS, MAX_ENTRY_DETAIL_CHARS, MAX_ENTRY_URL_CHARS,
+    TRUNCATED_SUFFIX,
+};
 
 /// Parsed HTTP >= 400 response or network loading failure from CDP `Network.*` events.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,13 +31,7 @@ pub fn parse_cdp_console_event(
     let text = v
         .get("args")
         .and_then(Value::as_array)
-        .map(|args| {
-            args.iter()
-                .map(format_remote_object)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(|args| join_console_args_bounded(args, MAX_CONSOLE_TEXT_CHARS))
         .unwrap_or_default();
     if text.is_empty() {
         return None;
@@ -48,12 +45,57 @@ pub fn parse_cdp_console_event(
         .and_then(|f| f.get("url"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(|s| cap_entry_text(s, MAX_ENTRY_URL_CHARS));
     let line = frame
         .and_then(|f| f.get("lineNumber"))
         .and_then(Value::as_u64)
         .map(|n| n.saturating_add(1) as u32);
     Some((level, text, source, line))
+}
+
+/// Join remote objects into a single string without ever materializing an
+/// unbounded intermediate string (caps both total characters and per-arg slices).
+/// Appends the truncation marker when input exceeded the character budget.
+fn join_console_args_bounded(args: &[Value], max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+    for (idx, arg) in args.iter().enumerate() {
+        if used_chars >= max_chars {
+            if args[idx..].iter().any(|a| !a.is_null()) {
+                truncated = true;
+            }
+            break;
+        }
+        let remaining = max_chars.saturating_sub(used_chars);
+        // Probe one extra char so we can tell truncation apart from exact length.
+        let probed = format_remote_object_bounded(arg, remaining.saturating_add(1));
+        if probed.chars().count() > remaining {
+            truncated = true;
+        }
+        let part: String = probed.chars().take(remaining).collect();
+        if part.is_empty() {
+            continue;
+        }
+        if used_chars > 0 {
+            if used_chars + 1 > max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            used_chars += 1;
+        }
+        let part_chars = part.chars().count();
+        out.push_str(&part);
+        used_chars = used_chars.saturating_add(part_chars);
+    }
+    if truncated && !out.is_empty() {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push_str(TRUNCATED_SUFFIX);
+    }
+    out
 }
 
 /// Parse a CDP `Runtime.exceptionThrown` event payload into an error console entry tuple.
@@ -71,12 +113,12 @@ pub fn parse_cdp_exception_event(
         .get("text")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let text = desc.or(fallback_text)?.to_string();
+    let text = cap_entry_text(desc.or(fallback_text)?, MAX_CONSOLE_TEXT_CHARS);
     let source = details
         .get("url")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(|s| cap_entry_text(s, MAX_ENTRY_URL_CHARS));
     let line = details
         .get("lineNumber")
         .and_then(Value::as_u64)
@@ -97,16 +139,15 @@ pub fn parse_cdp_network_response_error(json: &str) -> Option<ParsedHttpError> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let status_text = resp
-        .get("statusText")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let status_text = cap_entry_text(
+        resp.get("statusText").and_then(Value::as_str).unwrap_or_default(),
+        MAX_ENTRY_DETAIL_CHARS,
+    );
     let resource_type = v
         .get("type")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+        .map(|s| cap_entry_text(s, 128));
     Some(ParsedHttpError {
         url,
         status: status as u16,
@@ -147,18 +188,21 @@ pub fn parse_cdp_network_loading_failed(json: &str) -> Option<ParsedHttpError> {
     })
 }
 
-fn format_remote_object(arg: &Value) -> String {
+fn format_remote_object_bounded(arg: &Value, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     if let Some(val) = arg.get("value") {
         return match val {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
+            Value::String(s) => s.chars().take(max_chars).collect(),
+            other => cap_entry_text(&other.to_string(), max_chars),
         };
     }
     if let Some(desc) = arg.get("description").and_then(Value::as_str) {
-        return desc.to_string();
+        return desc.chars().take(max_chars).collect();
     }
     if let Some(unserializable) = arg.get("unserializableValue").and_then(Value::as_str) {
-        return unserializable.to_string();
+        return unserializable.chars().take(max_chars).collect();
     }
     arg.get("type")
         .and_then(Value::as_str)

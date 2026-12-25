@@ -22,9 +22,9 @@ use crate::cdp_policy::{
     resolve_screenshot_path, validate_cdp_method, validate_cdp_url, BrowserCdpPolicy,
 };
 use crate::cdp_protocol::{
-    serialize_capped_json_with_status, CdpTransport, ClickRequest, EvalRequest, NavigateRequest, OpenRequest,
-    ScreenshotRequest, SnapshotRequest, TypeRequest, DEFAULT_ACTION_SETTLE_MS,
-    DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_CONSOLE_LIMIT, DEFAULT_NAV_WAIT_MS,
+    serialize_capped_json_with_status, ActionEffects, CdpTransport, ClickRequest, EvalRequest,
+    NavigateRequest, OpenRequest, ScreenshotRequest, SnapshotRequest, TypeRequest,
+    DEFAULT_ACTION_SETTLE_MS, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_CONSOLE_LIMIT, DEFAULT_NAV_WAIT_MS,
     DEFAULT_SNAPSHOT_ELEMENTS, MAX_COMMAND_TIMEOUT_MS, MAX_CONSOLE_LIMIT, MAX_EVAL_EXPR_LEN,
     MAX_QUEUED_COMMANDS, MAX_RESPONSE_BYTES, MAX_SCREENSHOT_BYTES, MAX_SELECTOR_LEN,
     MAX_SNAPSHOT_ELEMENTS, MAX_TYPE_TEXT_LEN, MAX_WAIT_MS,
@@ -119,6 +119,8 @@ impl BrowserCdpService {
         Ok(QueuePermit(&self.in_flight))
     }
 
+    /// Verify the WebView's *committed* document URL (never the optimistic address
+    /// bar target) and refuse page-touching commands while a navigation is in flight.
     fn require_ready_allowed_page(&self) -> Result<String, BridgeError> {
         let status = self.transport.status();
         if !status.open {
@@ -133,20 +135,51 @@ impl BrowserCdpService {
                 format!("Browser WebView2 is unavailable: {fallback}"),
             ));
         }
+        let committed_url = status.committed_url.as_deref().ok_or_else(|| {
+            BridgeError::new(
+                409,
+                "Browser has no committed page document yet. Call `navigate <url>` and wait for load.",
+            )
+        })?;
+        // Check the committed URL BEFORE the loading flag so a tab that is still on
+        // an external page (and navigating to localhost) never runs scripts on it.
+        let validated = validate_cdp_url(committed_url, &self.policy)
+            .map_err(|e| BridgeError::new(e.status_code(), format!("Current page blocked: {e}")))?;
         if !status.webview_ready {
             return Err(BridgeError::new(
                 409,
                 "Browser WebView2 is not ready yet. Navigate to a localhost URL first.",
             ));
         }
-        let Some(current_url) = status.url.as_deref() else {
+        if status.loading {
             return Err(BridgeError::new(
                 409,
-                "Browser has no active page loaded. Call `navigate <url>` first.",
+                "Browser is currently navigating/loading; retry after loading finishes.",
             ));
-        };
-        validate_cdp_url(current_url, &self.policy)
-            .map_err(|e| BridgeError::new(e.status_code(), format!("Current page blocked: {e}")))
+        }
+        Ok(validated)
+    }
+
+    /// True when the currently committed WebView document passes the URL policy.
+    fn committed_page_allowed(&self, status: &crate::cdp_protocol::BrowserStatusSnapshot) -> bool {
+        match status.committed_url.as_deref() {
+            Some(u) => validate_cdp_url(u, &self.policy).is_ok(),
+            None => !status.open || !status.webview_ready,
+        }
+    }
+
+    /// Never attach post-action effects captured from an external page if an action
+    /// caused navigation away from an allowed localhost page.
+    fn guard_effects(&self, effects: ActionEffects) -> ActionEffects {
+        let status = self.transport.status();
+        if self.committed_page_allowed(&status) {
+            effects
+        } else {
+            ActionEffects {
+                loading: status.loading,
+                ..ActionEffects::default()
+            }
+        }
     }
 
     fn invoke_cdp(&self, method: &str, params_json: &str) -> Result<String, BridgeError> {
@@ -173,14 +206,16 @@ impl BrowserCdpService {
     }
     pub fn handle_status(&self) -> (u16, String) {
         let status = self.transport.status();
+        let policy_allowed = self.committed_page_allowed(&status);
         self.finish_json(json!({
             "ok": true,
             "open": status.open,
             "webviewReady": status.webview_ready,
-            "url": status.url,
-            "title": status.title,
+            "url": if policy_allowed { status.committed_url.as_ref().or(status.url.as_ref()) } else { None },
+            "title": if policy_allowed { status.title.as_str() } else { "" },
             "loading": status.loading,
             "fallback": status.fallback,
+            "policyAllowed": policy_allowed,
             "unreadErrors": status.unread_errors,
             "consoleErrorCount": status.console_error_count,
             "httpErrorCount": status.http_error_count,
@@ -231,16 +266,24 @@ impl BrowserCdpService {
                 self.command_timeout,
             ) {
                 Ok(s) => s,
-                Err(msg) => return BridgeError::new(502, msg).to_json_pair(),
+                Err(msg) => {
+                    let code = open_nav_error_status(&msg, wait_ms);
+                    return BridgeError::new(code, msg).to_json_pair();
+                }
             };
-            let effects = self.transport.collect_effects(cursor, 0, self.command_timeout);
+            if let Err(err) = Self::validate_nav_snapshot(&status, validated_url.as_deref(), wait_ms) {
+                return err.to_json_pair();
+            }
+            let effects = self.guard_effects(self.transport.collect_effects(cursor, 0, self.command_timeout));
+            let policy_allowed = self.committed_page_allowed(&status);
             self.finish_json(json!({
                 "ok": true,
                 "open": status.open,
                 "webviewReady": status.webview_ready,
-                "url": status.url,
-                "title": status.title,
+                "url": if policy_allowed { status.committed_url.clone().or_else(|| status.url.clone()).or(validated_url) } else { validated_url },
+                "title": if policy_allowed { status.title.as_str() } else { "" },
                 "loading": status.loading,
+                "pending": status.loading,
                 "effects": effects,
             }))
         })
@@ -260,17 +303,68 @@ impl BrowserCdpService {
                 self.command_timeout,
             ) {
                 Ok(s) => s,
-                Err(msg) => return BridgeError::new(502, msg).to_json_pair(),
+                Err(msg) => {
+                    let code = open_nav_error_status(&msg, wait_ms);
+                    return BridgeError::new(code, msg).to_json_pair();
+                }
             };
-            let effects = self.transport.collect_effects(cursor, 0, self.command_timeout);
+            if let Err(err) = Self::validate_nav_snapshot(&status, Some(&validated_url), wait_ms) {
+                return err.to_json_pair();
+            }
+            let effects = self.guard_effects(self.transport.collect_effects(cursor, 0, self.command_timeout));
+            let policy_allowed = self.committed_page_allowed(&status);
+            let url_out = if policy_allowed {
+                status.committed_url.clone().or_else(|| status.url.clone()).unwrap_or_else(|| validated_url.clone())
+            } else {
+                validated_url.clone()
+            };
             self.finish_json(json!({
                 "ok": true,
-                "url": status.url.unwrap_or(validated_url),
-                "title": status.title,
+                "open": status.open,
+                "url": url_out,
+                "title": if policy_allowed { status.title.as_str() } else { "" },
                 "loading": status.loading,
+                "pending": status.loading,
                 "effects": effects,
             }))
         })
+    }
+
+    fn validate_nav_snapshot(
+        status: &crate::cdp_protocol::BrowserStatusSnapshot,
+        target_url: Option<&str>,
+        wait_ms: u64,
+    ) -> Result<(), BridgeError> {
+        if !status.open {
+            return Err(BridgeError::new(
+                503,
+                "Browser window is not open (window creation failed or closed during navigation).",
+            ));
+        }
+        if let Some(fallback) = &status.fallback {
+            return Err(BridgeError::new(
+                503,
+                format!("Browser WebView2 is unavailable: {fallback}"),
+            ));
+        }
+        if target_url.is_some() {
+            if wait_ms > 0 {
+                if status.loading || !status.webview_ready || status.committed_url.is_none() {
+                    return Err(BridgeError::new(
+                        504,
+                        format!(
+                            "Navigation did not finish loading within {wait_ms} ms (page is still loading or not ready)."
+                        ),
+                    ));
+                }
+            } else if status.loading && !status.navigation_dispatched {
+                return Err(BridgeError::new(
+                    503,
+                    "Navigation request was not dispatched to WebView2.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn handle_snapshot(&self, req: SnapshotRequest) -> (u16, String) {
@@ -314,7 +408,7 @@ impl BrowserCdpService {
                 Err(msg) => return BridgeError::new(502, msg).to_json_pair(),
             };
             let settle_ms = req.wait_ms.unwrap_or(DEFAULT_ACTION_SETTLE_MS).min(MAX_WAIT_MS);
-            let effects = self.transport.collect_effects(cursor, settle_ms, self.command_timeout);
+            let effects = self.guard_effects(self.transport.collect_effects(cursor, settle_ms, self.command_timeout));
             if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
                 let err_msg = outcome.get("error").and_then(Value::as_str).unwrap_or("Click action failed");
                 return self.finish_json_status(400, json!({ "ok": false, "error": err_msg, "effects": effects }));
@@ -351,7 +445,7 @@ impl BrowserCdpService {
                 Err(msg) => return BridgeError::new(502, msg).to_json_pair(),
             };
             let settle_ms = req.wait_ms.unwrap_or(DEFAULT_ACTION_SETTLE_MS).min(MAX_WAIT_MS);
-            let effects = self.transport.collect_effects(cursor, settle_ms, self.command_timeout);
+            let effects = self.guard_effects(self.transport.collect_effects(cursor, settle_ms, self.command_timeout));
             if outcome.get("ok").and_then(Value::as_bool) == Some(false) {
                 let err_msg = outcome.get("error").and_then(Value::as_str).unwrap_or("Type action failed");
                 return self.finish_json_status(400, json!({ "ok": false, "error": err_msg, "effects": effects }));
@@ -377,6 +471,12 @@ impl BrowserCdpService {
                 return err.to_json_pair();
             }
             let cursor = self.transport.effects_cursor();
+            // `effects_cursor()` drains queued WebView events on the STA thread; a
+            // navigation may have started during that drain. Re-check the latest
+            // committed URL and loading flag immediately before executing the script.
+            if let Err(err) = self.require_ready_allowed_page() {
+                return err.to_json_pair();
+            }
             let params = build_runtime_eval_params(expr, true);
             let raw = match self.invoke_cdp("Runtime.evaluate", &params) {
                 Ok(r) => r,
@@ -384,7 +484,7 @@ impl BrowserCdpService {
             };
             let eval_res = extract_eval_result(&raw);
             let settle_ms = req.wait_ms.unwrap_or(100).min(MAX_WAIT_MS);
-            let effects = self.transport.collect_effects(cursor, settle_ms, self.command_timeout);
+            let effects = self.guard_effects(self.transport.collect_effects(cursor, settle_ms, self.command_timeout));
             match eval_res {
                 Ok(value) => self.finish_json(json!({ "ok": true, "value": value, "effects": effects })),
                 Err(exception) => self.finish_json_status(400, json!({ "ok": false, "error": exception, "effects": effects })),
@@ -393,12 +493,38 @@ impl BrowserCdpService {
     }
 
     pub fn handle_console(&self, limit: Option<usize>, errors_only: bool) -> (u16, String) {
+        // Console entries and HTTP error URLs belong to the loaded document: apply
+        // the same committed-URL policy gate as `eval` so an external page's logs
+        // and failing request URLs can never leak through the bridge.
+        let status = self.transport.status();
+        if status.open {
+            if let Some(committed) = status.committed_url.as_deref() {
+                if let Err(e) = validate_cdp_url(committed, &self.policy) {
+                    return BridgeError::new(e.status_code(), format!("Current page blocked: {e}"))
+                        .to_json_pair();
+                }
+            } else if status.webview_ready && status.fallback.is_none() {
+                // A window is open but no document has committed yet: return empty logs.
+                return self.finish_json(json!({
+                    "ok": true,
+                    "open": status.open,
+                    "url": Value::Null,
+                    "console": [],
+                    "httpErrors": [],
+                }));
+            }
+        }
         let capped_limit = limit.unwrap_or(DEFAULT_CONSOLE_LIMIT).clamp(1, MAX_CONSOLE_LIMIT);
         let logs = self.transport.recent_logs(capped_limit, errors_only);
+        let url = if status.committed_url.as_deref().is_some_and(|u| validate_cdp_url(u, &self.policy).is_ok()) {
+            status.committed_url.clone()
+        } else {
+            None
+        };
         self.finish_json(json!({
             "ok": true,
             "open": logs.open,
-            "url": logs.url,
+            "url": url,
             "console": logs.console,
             "httpErrors": logs.http_errors,
         }))
@@ -458,6 +584,24 @@ impl BrowserCdpService {
         let seq = self.screenshot_seq.fetch_add(1, Ordering::Relaxed);
         format!("browser-{now_ms}-{seq}.png")
     }
+}
+
+fn open_nav_error_status(msg: &str, wait_ms: u64) -> u16 {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not open")
+        || lower.contains("did not open")
+        || lower.contains("failed to open")
+        || lower.contains("window creation failed")
+    {
+        return 503;
+    }
+    if lower.contains("timed out") || lower.contains("did not finish") {
+        return 504;
+    }
+    if wait_ms > 0 && lower.contains("still loading") {
+        return 504;
+    }
+    502
 }
 
 fn read_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {

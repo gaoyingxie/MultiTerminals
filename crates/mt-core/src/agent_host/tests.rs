@@ -713,8 +713,10 @@ fn router_falls_back_to_in_process_when_host_discovery_is_unusable() {
     protocol::write_discovery(data.path(), &record).unwrap();
     let router = super::ChatBackendRouter::with_data_dir(true, data.path().to_path_buf());
     assert!(router.using_remote());
-    let snapshot = router.host_snapshot().expect("fallback snapshot");
-    assert!(snapshot.sessions.is_empty());
+    let error = router
+        .host_snapshot()
+        .expect_err("an incompatible host must not produce a fabricated empty snapshot");
+    assert!(error.contains("incompatible protocol"), "{error}");
     assert!(!router.using_remote());
     assert!(!router.is_remote());
     let spec = crate::chat_process::ChatProcessSpec {

@@ -23,6 +23,43 @@ use super::{HostSnapshot, HotAttachInfo};
 use crate::lock::LockOrRecover;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Classified failure from `AgentHostClient::request_classified` so callers that
+/// forward non-idempotent operations can tell whether the host ever received the
+/// request (and must not be blindly retried after send).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// Failed before any request byte was written (local encode or setup error).
+    NotSent(String),
+    /// Request bytes were written, but the reply did not arrive before the deadline.
+    TimedOut(String),
+    /// Socket write failed (possibly partial) or connection closed while waiting.
+    Disconnected(String),
+    /// Reply framing or shape violated the wire protocol.
+    Protocol(String),
+}
+
+impl RequestFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NotSent(m) | Self::TimedOut(m) | Self::Disconnected(m) | Self::Protocol(m) => m,
+        }
+    }
+
+    pub fn was_not_sent(&self) -> bool {
+        matches!(self, Self::NotSent(_))
+    }
+}
+
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message())
+    }
+}
+
+impl std::error::Error for RequestFailure {}
 
 pub struct AgentHostClient {
     stream: TcpStream,
@@ -76,6 +113,12 @@ impl AgentHostClient {
             }
             _ => return Err("agent host did not answer the hello with ready".to_string()),
         }
+        // Handshake timeouts must not leak into ordinary requests: clear read
+        // timeout on the reader's own duplicated handle too (Windows keeps
+        // SO_RCVTIMEO per handle across try_clone), and apply per-request timeouts.
+        let _ = stream.set_read_timeout(None);
+        let _ = reader.get_ref().set_read_timeout(None);
+        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
         Ok(Self { stream, reader, ready })
     }
 
@@ -84,20 +127,76 @@ impl AgentHostClient {
     }
 
     pub fn request(&mut self, request: Request) -> Result<Response, String> {
+        self.request_with_timeout(request, DEFAULT_REQUEST_TIMEOUT)
+    }
+
+    pub fn request_with_timeout(
+        &mut self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Response, String> {
+        self.request_classified(request, timeout)
+            .map_err(|failure| failure.to_string())
+    }
+
+    pub fn request_classified(
+        &mut self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Response, RequestFailure> {
+        use std::io::Write;
         let rid = request
             .rid()
-            .ok_or_else(|| "hello is not a request".to_string())?;
-        protocol::write_json_line(&mut self.stream, &request)?;
-        let line = protocol::read_line_bounded(&mut self.reader, protocol::MAX_LINE_BYTES)?
-            .ok_or_else(|| "agent host closed the connection".to_string())?;
-        let response: Response = serde_json::from_str(&line)
-            .map_err(|e| format!("invalid agent host reply: {e}"))?;
+            .ok_or_else(|| RequestFailure::NotSent("hello is not a request".to_string()))?;
+        let line = protocol::encode_line(&request).map_err(RequestFailure::NotSent)?;
+        self.stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|e| RequestFailure::NotSent(e.to_string()))?;
+        self.stream
+            .write_all(line.as_bytes())
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| RequestFailure::Disconnected(format!("agent host write failed: {e}")))?;
+
+        let deadline = std::time::Instant::now() + timeout;
+        let mut partial = Vec::new();
+        let reply_line = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(RequestFailure::TimedOut(format!(
+                    "agent host request {rid} timed out after {timeout:?}"
+                )));
+            }
+            // Set the timeout on the exact socket handle `reader` reads from:
+            // `reader` owns a duplicated handle from `try_clone`, which on Windows
+            // keeps its own SO_RCVTIMEO rather than inheriting later sets on `stream`.
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| RequestFailure::Disconnected(e.to_string()))?;
+            match super::server_conn::read_frame(
+                &mut self.reader,
+                &mut partial,
+                protocol::MAX_LINE_BYTES,
+            ) {
+                Ok(super::server_conn::FrameRead::Line(line)) => break line,
+                Ok(super::server_conn::FrameRead::Timeout) => continue,
+                Err(error) => {
+                    return Err(RequestFailure::Disconnected(format!(
+                        "agent host read failed: {error}"
+                    )));
+                }
+            }
+        };
+        let response: Response = serde_json::from_str(&reply_line)
+            .map_err(|e| RequestFailure::Protocol(format!("invalid agent host reply: {e}")))?;
         match &response {
             Response::Reply { rid: got, .. } if *got == rid => Ok(response),
-            Response::Reply { rid: got, .. } => {
-                Err(format!("agent host reply rid {got} does not match {rid}"))
-            }
-            _ => Err("unexpected agent host response type".to_string()),
+            Response::Reply { rid: got, .. } => Err(RequestFailure::Protocol(format!(
+                "agent host reply rid {got} does not match {rid}"
+            ))),
+            _ => Err(RequestFailure::Protocol(
+                "unexpected agent host response type".to_string(),
+            )),
         }
     }
 
@@ -138,9 +237,43 @@ impl RemoteChatBackend {
             rid,
             tab_id: tab.clone(),
             after_seq,
-        })?;
-        self.shared.apply_attach_reply(tab_id, &result);
-        Ok(result)
+        });
+        match result {
+            Ok(result) => {
+                self.shared.apply_attach_reply(tab_id, &result);
+                Ok(result)
+            }
+            Err(error) => {
+                self.shared
+                    .state
+                    .lock_or_recover()
+                    .sessions
+                    .remove(tab_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Best-effort, bounded cleanup of one remote session over the current live
+    /// connection only (no reconnect loop). Never blocks longer than `timeout`.
+    pub(super) fn close_bounded(&self, tab_id: &str, reason: &str, timeout: Duration) {
+        self.shared
+            .state
+            .lock_or_recover()
+            .sessions
+            .remove(tab_id);
+        let Some(conn) = self.shared.alive_conn() else {
+            return;
+        };
+        let rid = self.shared.next_rid();
+        let _ = conn.request(
+            Request::CloseSession {
+                rid,
+                tab_id: tab_id.to_string(),
+                reason: reason.to_string(),
+            },
+            timeout,
+        );
     }
 
     pub fn host_snapshot(&self) -> Result<HostSnapshot, String> {
@@ -224,7 +357,16 @@ impl super::ChatBackend for RemoteChatBackend {
             rid,
             tab_id: attach_tab.clone(),
             after_seq: 0,
-        })?;
+        });
+        let attached = match attached {
+            Ok(attached) => attached,
+            Err(error) => {
+                // OpenSession may already have spawned the process on the host:
+                // never leave it behind when attach fails.
+                self.close_bounded(&tab_id, "open-attach-failed", Duration::from_secs(3));
+                return Err(error);
+            }
+        };
         self.shared.apply_attach_reply(&tab_id, &attached);
         Ok(ChatProcessInfo {
             tab_id,

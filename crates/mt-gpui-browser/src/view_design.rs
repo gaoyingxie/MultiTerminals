@@ -77,6 +77,11 @@ impl BrowserView {
     }
 
     pub(crate) fn handle_ipc_message(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
+        // Pick messages are only honored while Design Mode is actively enabled;
+        // `enable_design_mode` mints the nonce and `disable_design_mode` clears both.
+        if !self.state.design_mode() {
+            return false;
+        }
         let expected = self.state.design_nonce();
         let Ok(msg) = parse_design_ipc_message(raw, expected) else {
             // Silently reject forged, stale, malformed, or oversized IPC messages.
@@ -90,6 +95,9 @@ impl BrowserView {
                 true
             }
             DesignIpcMessage::Picked(mut element) => {
+                if !self.state.design_mode() {
+                    return false;
+                }
                 if element.url.is_empty() {
                     if let Some(url) = self.state.current_url() {
                         element.url = url.to_string();

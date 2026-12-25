@@ -19,6 +19,7 @@ pub use mt_gpui_chat_model::visual;
 
 mod chrome;
 mod composer;
+mod context_ring;
 mod find_bar;
 mod image_preview;
 mod panels;
@@ -30,7 +31,7 @@ mod timeline_row;
 mod turns;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,7 @@ pub use markdown_view::render_blocks;
 pub use state::{
     build_display_rows, build_timeline, estimate_item_height, estimate_text_lines,
     format_timestamp, ApprovalAction, ChatHintBar, ChatMessage, ChatState, ChatViewEvent,
-    ComposerPickerKind, CompletionKeyOutcome, DisplayRow, MessageStatus, Role, SubagentDetail, SubagentTarget,
+    ComposerPickerKind, CompletionKeyOutcome, ContextMeter, DisplayRow, MessageStatus, Role, SubagentDetail, SubagentTarget,
     TimelineItem, TimelineMetrics,
 };
 
@@ -109,6 +110,7 @@ pub struct ChatView {
     commands: Vec<ChatCommand>,
     live_commands: bool,
     pub(super) selection: SelectionQuoteModel,
+    selection_sync_scheduled: bool,
     pub(super) row_text_views: HashMap<usize, Vec<Entity<TextViewState>>>,
     pub(super) row_highlight_sig: HashMap<(usize, usize), u64>,
     cached_questions_rev: u64,
@@ -116,6 +118,13 @@ pub struct ChatView {
     pub(super) timeline_height: Rc<Cell<f32>>,
     pub(super) rail_active: Option<usize>,
     pub(super) rail_hover: Option<usize>,
+    pub(super) row_hover: Option<usize>,
+    pub(super) row_hover_fingerprint: Option<u64>,
+    pub(super) path_exists_cache: paths::PathExistenceCache,
+    pub(super) path_probe_queued: Vec<String>,
+    pub(super) path_probe_inflight: HashSet<String>,
+    pub(super) path_probe_running: bool,
+    pub(super) path_probe_rev: u64,
     pub(super) visible_range: Range<usize>,
     scroll_handler_installed: bool,
     pub(super) draft_tabs: Vec<String>,
@@ -157,12 +166,7 @@ impl ChatView {
             cx.subscribe_in(&composer_input, window, |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
-                    this.state.set_composer_text(text.clone());
-                    this.state.reset_history_cursor();
-                    let files = (!this.file_index.is_empty()).then(|| this.file_index.clone());
-                    let (commands, live) = (this.commands.clone(), this.live_commands);
-                    this.state.refresh_completion(&text, text.len(), files.as_deref(), Some(&commands), live);
-                    this.completion_scroll.scroll_to_item(0); cx.notify();
+                    this.handle_composer_change(text, cx);
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     if this.state.completion().is_some() {
@@ -189,9 +193,7 @@ impl ChatView {
             }),
             cx.subscribe_in(&approval_input, window, |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    let text = input.read(cx).value().to_string();
-                    this.state.set_approval_custom_text(text);
-                    cx.notify();
+                    this.state.set_approval_custom_text(input.read(cx).value().to_string());
                 }
                 InputEvent::PressEnter { shift, .. } if !*shift => this.submit_approval_custom(window, cx),
                 _ => {}
@@ -232,6 +234,7 @@ impl ChatView {
             commands: Vec::new(),
             live_commands: false,
             selection: SelectionQuoteModel::new(),
+            selection_sync_scheduled: false,
             row_text_views: HashMap::new(),
             row_highlight_sig: HashMap::new(),
             cached_questions_rev: 0,
@@ -239,6 +242,13 @@ impl ChatView {
             timeline_height: Rc::new(Cell::new(0.0)),
             rail_active: None,
             rail_hover: None,
+            row_hover: None,
+            row_hover_fingerprint: None,
+            path_exists_cache: paths::PathExistenceCache::default(),
+            path_probe_queued: Vec::new(),
+            path_probe_inflight: HashSet::new(),
+            path_probe_running: false,
+            path_probe_rev: 0,
             visible_range: 0..0,
             scroll_handler_installed: false,
             draft_tabs: vec![String::new()],
@@ -323,16 +333,10 @@ impl ChatView {
     pub fn set_selection_quote(&mut self, text: Option<String>, cx: &mut Context<Self>) { self.state.set_selection_quote(text); cx.notify(); }
 
     pub fn set_context_meter(
-        &mut self,
-        tokens: u64,
-        window: u64,
-        percent: u64,
-        measured: bool,
-        cx: &mut Context<Self>,
+        &mut self, tokens: u64, window: u64, percent: u64, measured: bool,
+        cache_hit_rate: Option<f64>, cx: &mut Context<Self>,
     ) {
-        if self.state.set_context_meter(tokens, window, percent, measured) {
-            cx.notify();
-        }
+        if self.state.set_context_meter(tokens, window, percent, measured, cache_hit_rate) { cx.notify(); }
     }
 
     pub fn set_queue_panel(&mut self, sig: u64, panel: Option<QueuePanelFactory>, cx: &mut Context<Self>) {
@@ -409,6 +413,8 @@ impl ChatView {
         self.session_generation = self.session_generation.wrapping_add(1);
         self.rail_active = None;
         self.rail_hover = None;
+        self.row_hover = None;
+        self.row_hover_fingerprint = None;
     }
 
     fn finish_attach<E>(&mut self, result: Result<(), E>, msg: impl FnOnce(&E) -> String, cx: &mut Context<Self>) -> Result<(), E> {
@@ -421,11 +427,7 @@ impl ChatView {
     }
 
     pub fn attach_image_bytes(
-        &mut self,
-        name: impl Into<String>,
-        mime_hint: Option<&str>,
-        bytes: &[u8],
-        cx: &mut Context<Self>,
+        &mut self, name: impl Into<String>, mime_hint: Option<&str>, bytes: &[u8], cx: &mut Context<Self>,
     ) -> Result<(), AttachmentError> {
         let res = self.state.attach_image_bytes(name, mime_hint, bytes);
         self.finish_attach(res, |e| e.message().to_string(), cx)
@@ -457,9 +459,10 @@ impl ChatView {
         let tabs = if tabs.is_empty() { vec![String::new()] } else { tabs };
         let index = index.min(tabs.len().saturating_sub(1));
         if self.draft_tabs != tabs || self.draft_index != index {
+            let show_tabs = self.draft_tabs.len() > 1 || tabs.len() > 1;
             self.draft_tabs = tabs;
             self.draft_index = index;
-            cx.notify();
+            if show_tabs { cx.notify(); }
         }
     }
 
@@ -562,6 +565,10 @@ impl ChatView {
             .count()
             .saturating_sub(1);
         self.state.patch_messages(prefix_len, tail);
+        // Tail replacement can shift/reuse item indices: never keep a stale hover
+        // pointing at a different message (Rewind/Fork would target the wrong row).
+        self.row_hover = None;
+        self.row_hover_fingerprint = None;
         self.row_text_views.retain(|&ix, _| ix < preserved);
         self.row_highlight_sig.retain(|&(ix, _), _| ix < preserved);
         self.row_text_sig.retain(|&(ix, _), _| ix < preserved);
@@ -642,8 +649,21 @@ impl ChatView {
     }
 
     pub(super) fn sync_timeline_list(&mut self) {
+        // Fold / tool-run / busy structural changes re-index display rows.
+        self.row_hover = None;
+        self.row_hover_fingerprint = None;
         let outcome = self.timeline_scroll.sync_general(&self.state);
         self.apply_scroll_outcome(outcome);
+    }
+
+    pub(super) fn toggle_tool_open(&mut self, id: &str, row: usize, cx: &mut Context<Self>) {
+        self.state.toggle_tool_run(id);
+        let _ = self.timeline_scroll.remeasure_row(row);
+        cx.notify();
+    }
+
+    pub fn collapse_tool_expansions(&mut self, cx: &mut Context<Self>) {
+        if self.state.clear_tool_folds() { self.timeline_scroll.handle().remeasure(); cx.notify(); }
     }
 
     fn apply_scroll_outcome(&mut self, outcome: timeline_scroll::SyncOutcome) {
@@ -705,21 +725,15 @@ impl ChatView {
 
     pub fn append_composer_block(&mut self, block: &str, window: &mut Window, cx: &mut Context<Self>) {
         let existing = self.composer_input.read(cx).value().to_string();
-        let next = if existing.trim().is_empty() {
-            block.to_string()
-        } else if existing.ends_with("\n\n") {
-            format!("{existing}{block}")
-        } else if existing.ends_with('\n') {
-            format!("{existing}\n{block}")
-        } else {
-            format!("{existing}\n\n{block}")
-        };
+        let next = if existing.trim().is_empty() { block.to_string() }
+            else if existing.ends_with("\n\n") { format!("{existing}{block}") }
+            else if existing.ends_with('\n') { format!("{existing}\n{block}") }
+            else { format!("{existing}\n\n{block}") };
         self.set_composer_text(&next, window, cx);
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer_input
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.composer_input.update(cx, |input, cx| input.focus(window, cx));
     }
 
     pub fn quote_selection(&mut self, text: &str, label: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -741,28 +755,48 @@ impl ChatView {
         cx.notify();
     }
 
+    fn handle_composer_change(&mut self, text: String, cx: &mut Context<Self>) {
+        let files = (!self.file_index.is_empty()).then_some(self.file_index.as_slice());
+        let (notify, reset_scroll) = self.state.apply_composer_change(text, files, &self.commands, self.live_commands);
+        if reset_scroll { self.completion_scroll.scroll_to_item(0); }
+        if notify { cx.notify(); }
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.find_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.approval_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     fn schedule_selection_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selection_sync_scheduled { return; }
+        self.selection_sync_scheduled = true;
         let weak = cx.entity().downgrade();
         window.defer(cx, move |_, cx| {
             if let Some(entity) = weak.upgrade() {
-                entity.update(cx, |this, cx| this.sync_selection_from_views(cx));
+                entity.update(cx, |this, cx| {
+                    this.selection_sync_scheduled = false;
+                    this.sync_selection_from_views(cx);
+                });
             }
         });
     }
 
     fn sync_selection_from_views(&mut self, cx: &mut Context<Self>) {
-        let mut rows: Vec<(usize, Vec<Entity<TextViewState>>)> =
-            self.row_text_views.iter().map(|(ix, v)| (*ix, v.clone())).collect();
-        rows.sort_by_key(|(ix, _)| *ix);
+        if self.row_text_views.is_empty() && self.selection.is_empty() && self.state.selection_quote().is_none() { return; }
+        let mut indices: Vec<usize> = self.row_text_views.keys().copied().collect();
+        indices.sort_unstable();
         let mut model = SelectionQuoteModel::new();
-        for (ix, views) in rows {
-            let Some(item) = self.state.timeline().get(ix).cloned() else { continue };
-            let kind = self.selection_kind(&item);
+        for ix in indices {
+            let (Some(item), Some(views)) = (self.state.timeline().get(ix), self.row_text_views.get(&ix)) else { continue };
+            let (kind, ts) = (self.selection_kind(item), item.timestamp_ms);
             let parts: Vec<String> = views.iter().map(|v| v.read_with(cx, |s, _| s.selected_text())).collect();
             let text = compose_row_selection(parts.iter().map(String::as_str));
-            model.set_row(ix, kind, item.timestamp_ms, text.as_deref());
+            model.set_row(ix, kind, ts, text.as_deref());
         }
-        match model.quote() {
+        let next_quote = model.quote();
+        if model == self.selection && self.state.selection_quote() == next_quote.as_ref().map(|q| q.text.as_str()) { return; }
+        match next_quote {
             Some(q) => self.state.set_selection_quote_with_source(Some(q.text), Some(q.source)),
             None => self.state.set_selection_quote(None),
         }
@@ -985,7 +1019,9 @@ impl Render for ChatView {
             .relative().size_full().flex().flex_col()
             .bg(theme.canvas.to_hsla()).text_color(theme.fg.to_hsla())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.handle_key_down(ev, w, cx)))
-            .on_key_up(cx.listener(|this, _: &gpui::KeyUpEvent, w, cx| this.schedule_selection_sync(w, cx)))
+            .on_key_up(cx.listener(|this, _: &gpui::KeyUpEvent, w, cx| {
+                if !this.any_input_focused(w, cx) { this.schedule_selection_sync(w, cx); }
+            }))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, w, cx| this.schedule_selection_sync(w, cx)))
             .children(header)
             .children(find_bar)

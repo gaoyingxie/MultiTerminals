@@ -4,7 +4,7 @@ Repo-specific architecture, dependency boundaries, persistence pairing, lock/qua
 
 ## Workflow
 
-- Before finishing, run `npm run verify` (pure-Node tests + typecheck). For Rust changes also run `cargo check --workspace --all-targets --locked` and the relevant `cargo test`.
+- Before finishing, run `npm run verify` (Node tests + typecheck + `cargo check --workspace --all-targets --locked`). For Rust changes also run the relevant `cargo test` (and full `cargo test --workspace --locked` before release).
 - To repackage while reusing existing release binaries, run `node scripts/package-gpui.mjs --skip-build`; installer verification is `npm run test:install`.
 - Any test or temporary probe that starts the real app must set `MT_HEADLESS=1` and a private `MT_USER_DATA_DIR`. Never kill a running dev instance.
 - Automation/worker verification is headless-only: use `cargo test`, `npm test`, or `MT_HEADLESS=1` smoke (`mt-gpui-app --smoke`, `mt-gpui-bots-smoke`). Never run visible-window scripts (`scripts/gpui-e2e-screenshots.ps1`, `scripts/gpui-e2e-interaction.ps1`, `scripts/gpui-perf.ps1`) from automation; they require the explicit manual `-AllowVisibleWindow` opt-in.

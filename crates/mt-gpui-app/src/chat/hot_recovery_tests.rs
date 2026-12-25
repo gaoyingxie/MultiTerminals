@@ -1099,3 +1099,104 @@ fn hot_checkpoint_messages_diff_from_fresh_view_snapshot_with_usage() {
         0
     );
 }
+
+#[test]
+fn level3a_pi_watermark_base_history_combines_with_post_spawn_events_without_duplicates() {
+    use mt_core::agent_host::PreSpawnWatermark;
+    use mt_gpui_chat::view::state::{MessageStatus, Role};
+
+    let root = TempRoot::new("pi-level3a-base");
+    let conv = "550e8400-e29b-41d4-a716-446655440099";
+    let pi_path = root.path.join(format!("1700000000000_{conv}.jsonl"));
+    let header = json!({"type": "session", "version": 3, "id": conv, "cwd": "C:/work"}).to_string();
+    let u1 = json!({
+        "type": "message", "id": "e1", "parentId": null, "timestamp": "2026-11-25T01:00:00.000Z",
+        "message": {"role": "user", "content": "base user question"}
+    })
+    .to_string();
+    let a1 = json!({
+        "type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-11-25T01:00:05.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "base assistant answer"}]}
+    })
+    .to_string();
+    // Written after spawn; not covered by `bytes`.
+    let post_line = json!({
+        "type": "message", "id": "e3", "parentId": "e2",
+        "message": {"role": "user", "content": "post spawn user prompt"}
+    })
+    .to_string();
+    let prefix = format!("{header}\n{u1}\n{a1}\n");
+    std::fs::write(&pi_path, format!("{prefix}{post_line}\n")).unwrap();
+
+    let wm = PreSpawnWatermark {
+        path: Some(pi_path.to_string_lossy().into_owned()),
+        bytes: prefix.len() as u64,
+        entries: Some(3),
+    };
+
+    // Case 1: session idle at recovery -> base history loaded, settled, then live replay appends once.
+    let summary = LiveSessionSummary {
+        tab_id: "tab-pi-base".into(),
+        instance_id: "inst-pi".into(),
+        live: true,
+        working: false,
+        latest_seq: 5,
+        oldest_available_seq: 1,
+        pre_spawn_watermark: Some(wm.clone()),
+        ..Default::default()
+    };
+    let plan = hot_checkpoint::HotRecoveryPlan {
+        level: HotRecoveryLevel::Level3aFullReplay,
+        host_epoch: 7,
+        summary,
+        checkpoint: None,
+        attach_after_seq: 0,
+    };
+    let mut state = ChatSessionState::new("tab-pi-base", AgentKind::Pi, "C:/work");
+    hot_checkpoint::apply_base_state(&mut state, AgentKind::Pi, &plan, Some(conv));
+    assert!(state.started);
+    assert!(!state.busy);
+    assert_eq!(state.messages.iter().filter(|m| m.text == "base user question").count(), 1);
+    assert_eq!(state.messages.iter().filter(|m| m.text == "base assistant answer").count(), 1);
+    assert!(state.messages.iter().all(|m| m.status != MessageStatus::Streaming && m.tool.as_ref().is_none_or(|t| !t.running)));
+
+    // Post-watermark host events (a new user prompt and its reply) apply after base history.
+    state.apply_record(&json!({
+        "type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": "post spawn user prompt"}]}
+    }));
+    state.apply_record(&json!({"type": "message_start", "message": {"role": "assistant"}}));
+    state.apply_record(&json!({
+        "type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "post spawn reply"}
+    }));
+    state.apply_record(&json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "post spawn reply"}]}}));
+    state.apply_record(&json!({"type": "agent_settled", "aborted": false}));
+
+    assert!(!state.busy);
+    assert_eq!(state.messages.iter().filter(|m| m.text == "base user question").count(), 1, "{:?}", state.messages);
+    assert_eq!(state.messages.iter().filter(|m| m.text == "base assistant answer").count(), 1, "{:?}", state.messages);
+    assert_eq!(state.messages.iter().filter(|m| m.role == Role::User && m.text == "post spawn user prompt").count(), 1, "{:?}", state.messages);
+    assert_eq!(state.messages.iter().filter(|m| m.role == Role::Assistant && m.text.contains("post spawn reply")).count(), 1, "{:?}", state.messages);
+    assert!(state.messages.iter().all(|m| m.status != MessageStatus::Streaming));
+
+    // Case 2: host reports the session still working -> busy is preserved, base rows stay settled.
+    let working_plan = hot_checkpoint::HotRecoveryPlan {
+        level: HotRecoveryLevel::Level3aFullReplay,
+        host_epoch: 7,
+        summary: LiveSessionSummary { working: true, ..plan.summary.clone() },
+        checkpoint: None,
+        attach_after_seq: 0,
+    };
+    let mut busy_state = ChatSessionState::new("tab-pi-base-busy", AgentKind::Pi, "C:/work");
+    hot_checkpoint::apply_base_state(&mut busy_state, AgentKind::Pi, &working_plan, Some(conv));
+    assert!(busy_state.started && busy_state.busy);
+    assert_eq!(busy_state.messages.iter().filter(|m| m.text == "base user question").count(), 1);
+    // Base history itself must not carry leftover Streaming rows even when the live session is busy.
+    assert!(busy_state.messages.iter().all(|m| m.status != MessageStatus::Streaming));
+    busy_state.apply_record(&json!({
+        "type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "live tail"}
+    }));
+    assert_eq!(busy_state.messages.last().map(|m| m.text.as_str()), Some("live tail"));
+    busy_state.apply_record(&json!({"type": "agent_settled", "aborted": false}));
+    assert!(!busy_state.busy);
+    assert!(busy_state.messages.iter().all(|m| m.status != MessageStatus::Streaming));
+}

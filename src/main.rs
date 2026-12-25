@@ -13,6 +13,8 @@ fn main() {
     // Stay ahead of GPUI / D3D11 / DirectWrite initialization: --agent-host is
     // the headless background host that shares this binary under a renamed copy.
     if args.iter().any(|arg| arg == "--agent-host") {
+        // Route /v1/browser/* on the host's orchestration HTTP server to the UI window process.
+        mt_gpui_app::install_browser_host_proxy(&args);
         std::process::exit(mt_core::agent_host::run_from_args(&args));
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {

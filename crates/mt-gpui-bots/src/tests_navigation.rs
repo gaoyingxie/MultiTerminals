@@ -1136,3 +1136,54 @@ fn completed_task_stays_in_history_and_only_appears_in_sidebar_and_tabs_while_ac
         .all(|s| s.id != "orch-wrk-done"));
     assert!(state.bot_tab_sessions().iter().all(|s| s.id != "orch-wrk-done"));
 }
+
+#[test]
+fn external_main_reset_snapshot_closes_old_main_and_opens_new_main_once() {
+    let (backend, mut state) = loaded();
+    let old_main = state
+        .selected_bot()
+        .unwrap()
+        .main_session_id_resolved()
+        .expect("old Main")
+        .to_string();
+    let _ = state.take_events();
+
+    // Simulates `mt-bot main reset` / plugin changed refresh: no UI
+    // ResetMainSession outcome, only a fresh snapshot arrives.
+    let new_main = backend.session_reset_main("bot_alpha").unwrap();
+    state.apply_snapshot_at(backend.snapshot(), NOW + 10);
+
+    let events = state.take_events();
+    let close_at = events
+        .iter()
+        .position(|e| matches!(e, BotsViewEvent::CloseBotChat { session_id } if session_id == &old_main))
+        .unwrap_or_else(|| panic!("old Main chat must close on external reset: {events:?}"));
+    let open_at = events
+        .iter()
+        .position(|e| matches!(e, BotsViewEvent::OpenBotChat { bot_id, session_id } if bot_id == "bot_alpha" && session_id == &new_main.id))
+        .unwrap_or_else(|| panic!("new Main chat must open on external reset: {events:?}"));
+    assert!(close_at < open_at, "close old Main before opening new Main: {events:?}");
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, BotsViewEvent::CloseBotChat { session_id } if session_id == &old_main)).count(),
+        1,
+        "old Main close emitted once: {events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| matches!(e, BotsViewEvent::OpenBotChat { session_id, .. } if session_id == &new_main.id)).count(),
+        1,
+        "new Main open emitted once: {events:?}"
+    );
+
+    let bot = state.selected_bot().unwrap();
+    assert_eq!(bot.main_session_id_resolved(), Some(new_main.id.as_str()));
+    assert_eq!(bot.active_session_id.as_deref(), Some(new_main.id.as_str()));
+    let proj = state.selected_bot_projection(NOW + 10).unwrap();
+    let sidebar: Vec<&str> = proj
+        .sidebar_threads
+        .iter()
+        .map(|t| t.session.id.as_str())
+        .collect();
+    assert_eq!(sidebar, vec![new_main.id.as_str()]);
+    let history = state.bot_history_entries("bot_alpha", NOW + 10);
+    assert!(history.iter().any(|e| e.thread_id == old_main && e.archived));
+}

@@ -773,3 +773,117 @@ fn http_thread_close_deletes_chat_and_finished_task_archives_live_task_and_rejec
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reset_main_with_task_child_clears_stale_archived_active_and_resolves_stable_main_id() {
+    let dir = temp_dir("reset-main-task-child");
+    let svc = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+    let bot = svc
+        .create_bot(BotCreateInput {
+            name: "MultiTerminalManger".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let old_main_id = bot.main_session_id.clone().expect("main id");
+    let old_main_conv = "conv-old-main".to_string();
+    svc.session_update_conversation(&bot.id, &old_main_id, &old_main_conv)
+        .unwrap();
+    svc.sync_worker_session(
+        &bot.id,
+        &mt_host::host_spi::BotWorkerSessionSync {
+            worker_id: "wrk-old-task".into(),
+            tab_id: "orch-wrk-old-task".into(),
+            session_id: "conv-task".into(),
+            parent_session_id: old_main_conv.clone(),
+            title: "修复 MultiTerminals GPUI 聊天页".into(),
+            agent: "pi".into(),
+            status: "running".into(),
+            cwd: "C:/repo".into(),
+            worktree_path: None,
+        },
+    );
+
+    // First reset archives the old Main and installs Main B.
+    let main_b = svc.session_reset_main(&bot.id).unwrap();
+    assert_ne!(main_b.id, old_main_id);
+    // Simulate a legacy persisted state: archived old Main keeps the plain
+    // "Main" title, sorts before the new Main, and a stale active pointer still
+    // references it (e.g. after a prior reset race or old app version).
+    {
+        let mut inner = svc.inner.lock_or_recover();
+        let rec = inner.bots.iter_mut().find(|b| b.id == bot.id).unwrap();
+        if let Some(pos) = rec.sessions.iter().position(|s| s.id == old_main_id) {
+            let mut old = rec.sessions.remove(pos);
+            old.title = "Main".into();
+            rec.sessions.insert(0, old);
+        }
+        rec.main_session_id = None;
+        rec.active_session_id = Some(old_main_id.clone());
+        svc.persist_registry_locked(&inner).unwrap();
+    }
+    let legacy = svc.get_bot(&bot.id).unwrap();
+    assert_eq!(legacy.main_session_id_resolved(), Some(main_b.id.as_str()));
+    assert_eq!(legacy.main_session().map(|s| s.id.as_str()), Some(main_b.id.as_str()));
+
+    // Second reset must archive Main B and make the fresh Main C active even
+    // though active_session_id pointed at the already-archived old Main.
+    let main_c = svc.session_reset_main(&bot.id).unwrap();
+    let after = svc.get_bot(&bot.id).unwrap();
+    assert_eq!(after.main_session_id.as_deref(), Some(main_c.id.as_str()));
+    assert_eq!(
+        after.active_session_id.as_deref(),
+        Some(main_c.id.as_str()),
+        "reset must activate the fresh Main, not keep a stale archived Main active"
+    );
+    let old_a = after.sessions.iter().find(|s| s.id == old_main_id).unwrap();
+    assert!(old_a.archived);
+    let task = after
+        .sessions
+        .iter()
+        .find(|s| s.worker_id.as_deref() == Some("wrk-old-task"))
+        .expect("task child preserved");
+    assert!(!task.archived);
+    assert_eq!(task.title, "修复 MultiTerminals GPUI 聊天页");
+    assert_eq!(task.parent_session_id.as_deref(), Some(old_main_conv.as_str()));
+
+    let (main_id, active_id, active_threads) = svc.session_list(&bot.id, false).unwrap();
+    assert_eq!(main_id.as_deref(), Some(main_c.id.as_str()));
+    assert_eq!(active_id.as_deref(), Some(main_c.id.as_str()));
+    assert!(active_threads.iter().any(|s| s.id == main_c.id));
+    assert!(active_threads.iter().any(|s| s.worker_id.as_deref() == Some("wrk-old-task")));
+    assert!(!active_threads.iter().any(|s| s.id == old_main_id));
+    assert!(!active_threads.iter().any(|s| s.id == main_b.id));
+    let (_, _, all_threads) = svc.session_list(&bot.id, true).unwrap();
+    assert!(all_threads.iter().any(|s| s.id == old_main_id && s.archived));
+
+    // A stable pointer stored as a conversation alias still resolves to the
+    // thread record id, and survives reload consistently.
+    {
+        let mut inner = svc.inner.lock_or_recover();
+        let rec = inner.bots.iter_mut().find(|b| b.id == bot.id).unwrap();
+        let new_main = rec.sessions.iter_mut().find(|s| s.id == main_c.id).unwrap();
+        new_main.session_id = "conv-new-main".into();
+        rec.main_session_id = Some("conv-new-main".into());
+        svc.persist_registry_locked(&inner).unwrap();
+    }
+    let in_mem = svc.get_bot(&bot.id).unwrap();
+    assert_eq!(in_mem.main_session_id_resolved(), Some(main_c.id.as_str()));
+    assert_eq!(in_mem.main_session().map(|s| s.id.as_str()), Some(main_c.id.as_str()));
+    let (listed_main, _, _) = svc.session_list(&bot.id, false).unwrap();
+    assert_eq!(listed_main.as_deref(), Some(main_c.id.as_str()));
+
+    drop(svc);
+    let reloaded = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+    let reloaded_bot = reloaded.get_bot(&bot.id).unwrap();
+    assert_eq!(reloaded_bot.main_session_id.as_deref(), Some(main_c.id.as_str()));
+    assert_eq!(reloaded_bot.main_session_id_resolved(), Some(main_c.id.as_str()));
+    assert_eq!(reloaded_bot.active_session_id.as_deref(), Some(main_c.id.as_str()));
+    let (reloaded_main, _, reloaded_active) = reloaded.session_list(&bot.id, false).unwrap();
+    assert_eq!(reloaded_main.as_deref(), Some(main_c.id.as_str()));
+    assert!(!reloaded_active.iter().any(|s| s.id == old_main_id));
+    let (_, _, reloaded_all) = reloaded.session_list(&bot.id, true).unwrap();
+    assert!(reloaded_all.iter().any(|s| s.id == old_main_id && s.archived));
+    assert!(reloaded_all.iter().any(|s| s.worker_id.as_deref() == Some("wrk-old-task")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

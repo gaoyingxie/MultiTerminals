@@ -85,7 +85,7 @@ pub struct ChatUsage {
     #[serde(rename = "cacheRead")] pub cache_read: f64,
     #[serde(rename = "cacheWrite")] pub cache_write: f64,
     #[serde(skip_serializing_if = "Option::is_none")] pub tps: Option<f64>,
-    #[serde(rename = "cacheHitRate", skip_serializing_if = "Option::is_none")] pub cache_hit_rate: Option<f64>,
+    #[serde(default, rename = "cacheHitRate", skip_serializing_if = "Option::is_none")] pub cache_hit_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")] pub estimated: Option<bool>,
 }
 
@@ -114,7 +114,17 @@ pub struct ChatTraceEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatBackgroundTask {
     pub id: String, pub description: String, pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub model: Option<String>,
     #[serde(rename = "startedAt")] pub started_at: f64,
+}
+impl ChatBackgroundTask {
+    /// Readable stand-in for Claude's raw task_type words; Pi's kinds (`scout`, `worker`, …) pass through.
+    pub fn kind_label(&self) -> &str { match self.kind.as_str() { "local_agent" => "agent", "local_bash" => "shell", other => other } }
+    /// Short trailing label for the strip button: the model when known, otherwise the task kind.
+    pub fn badge(&self) -> String {
+        let Some(model) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { return self.kind_label().to_string(); };
+        model.strip_suffix("[1m]").unwrap_or(model).to_string()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -237,6 +247,23 @@ mod tests {
         let image: ChatImage =
             serde_json::from_value(json!({"data": "aGk=", "mimeType": "image/png"})).unwrap();
         assert_eq!(image, ChatImage::new("aGk=", "image/png"));
+    }
+
+    #[test]
+    fn background_task_badge_prefers_model_then_readable_kind() {
+        let task = |kind: &str, model: Option<&str>| ChatBackgroundTask {
+            id: "t".into(), description: "d".into(), kind: kind.into(),
+            model: model.map(str::to_string), started_at: 0.0,
+        };
+        assert_eq!(task("local_agent", None).badge(), "agent");
+        assert_eq!(task("local_bash", None).badge(), "shell");
+        assert_eq!(task("worker", None).badge(), "worker");
+        assert_eq!(task("local_agent", Some(" claude-sonnet-4-6[1m] ")).badge(), "claude-sonnet-4-6");
+        assert_eq!(task("local_bash", Some("  ")).badge(), "shell");
+        let decoded: ChatBackgroundTask = serde_json::from_value(json!({
+            "id": "t", "description": "d", "kind": "agent", "startedAt": 1.0
+        })).unwrap();
+        assert_eq!(decoded.model, None);
     }
 
     #[test]

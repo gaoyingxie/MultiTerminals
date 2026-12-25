@@ -13,9 +13,9 @@ use mt_gpui_theme::GraphiteTheme;
 use mt_gpui_ui::{h_stack, v_stack, Button, Callout, Tone};
 
 use super::attachment::{ImageAttachment, TextAttachment};
+use super::context_ring::context_ring;
 use super::chrome::{
-    composer_picker_chip, icon_button, label, mono_readout, quote_card, reply_quote_column, ICON_MD,
-    ICON_SM,
+    composer_picker_chip, icon_button, label, quote_card, reply_quote_column, ICON_MD, ICON_SM,
 };
 use crate::model::quote::parse_quotes;
 use super::{ChatView, ChatViewEvent, ComposerPickerKind};
@@ -185,8 +185,7 @@ impl ChatView {
             .flex_none().whitespace_nowrap()
             .text_size(px(theme.type_scale.small)).text_color(fg_faint)
             .when(self.state.is_read_only(), |r| r.child("Archived · read-only"))
-            .when_some(self.state.context_meter().map(str::to_string), |r, s| r.child(mono_readout(&theme, s)))
-            .when_some(self.state.tps(), |r, tps| r.child(mono_readout(&theme, format!("{tps:.0} tps"))))
+            .when_some(self.state.context_meter(), |r, meter| r.child(context_ring(theme, meter, self.state.tps(), zoom)))
             .child(send_btn);
         card = card.child(
             h_stack(6.).justify_between().min_h(px(26.0 * zoom)).child(foot_left).child(foot_right),

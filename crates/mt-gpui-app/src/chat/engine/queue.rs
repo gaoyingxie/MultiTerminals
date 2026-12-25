@@ -92,7 +92,7 @@ impl ChatSessionState {
                 let user_line = build_send_payload_with_images(AgentKind::Claude, &text, images);
                 self.finish_streaming(MessageStatus::Complete);
                 self.finish_reasoning(MessageStatus::Complete);
-                self.echo_user_with_images(&text, images);
+                self.echo_steer_user_with_images(&text, images);
                 vec![Effect::SendLine(interrupt_line), Effect::SendLine(user_line)]
             }
             AgentKind::Codex => {
@@ -271,9 +271,12 @@ impl ChatSessionState {
         self.pending_codex_compact = false;
         self.approval = None;
         self.finish_streaming(MessageStatus::Complete);
+        self.settle_running();
+        if self.hint_bar.as_ref().is_some_and(super::commands::is_busy_switch_hint) { self.hint_bar = None; }
         self.finish_turn_clock();
         self.exited = Some(code);
         self.background_tasks.clear();
+        self.background_task_models.clear();
         self.pending_send_now = None;
         self.pending_codex_turn = None;
         self.current_codex_turn_id = None;
@@ -295,7 +298,12 @@ impl ChatSessionState {
     pub fn on_open_error(&mut self, error: &str) {
         self.started = false;
         self.busy = false;
+        self.compacting = false;
+        self.pending_codex_compact = false;
+        self.settle_running();
+        if self.hint_bar.as_ref().is_some_and(super::commands::is_busy_switch_hint) { self.hint_bar = None; }
         self.background_tasks.clear();
+        self.background_task_models.clear();
         self.pending_send = None;
         self.pending_codex_turn = None;
         self.clear_user_echo_tracking();

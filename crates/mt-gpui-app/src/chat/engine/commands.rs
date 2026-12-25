@@ -72,6 +72,16 @@ pub fn compact_start_notice(agent: AgentKind, instructions: Option<&str>) -> &'s
     }
 }
 
+const BUSY_SWITCH_HINT_PREFIX: &str = "Wait for this turn to finish before switching ";
+
+/// True only for the transient hint produced by `wait_busy` (no action button),
+/// never for actionable notices such as permission-denied "Switch to Auto".
+pub(super) fn is_busy_switch_hint(hint: &mt_gpui_chat::view::ChatHintBar) -> bool {
+    hint.action_label.is_none()
+        && hint.action_id.is_none()
+        && hint.text.starts_with(BUSY_SWITCH_HINT_PREFIX)
+}
+
 pub fn parse_own_command(text: &str) -> Option<OwnCommand> {
     let rest = text.trim().strip_prefix('/')?;
     let (name, arg) = match rest.split_once(char::is_whitespace) {
@@ -101,6 +111,117 @@ pub struct DeliveryStatus {
     pub open: Vec<SendAttempt>,
     pub held: Vec<HeldRow>,
     pub pause: Option<QueuePause>,
+}
+
+/// Keep valid row clocks from live state when a replay row lacks its own stamp/duration.
+/// Matching is by stable `id` first (ordered queue on duplicate ids), then by
+/// monotone `(role, text)` alignment inside anchor brackets — never by raw array
+/// position, so shifted or repeated prompts (e.g. two `"继续"` rows) cannot
+/// inherit another turn's clock. Existing non-`None` fields are never overwritten.
+pub(crate) fn preserve_turn_metadata(
+    rows: &mut [mt_gpui_chat::view::ChatMessage],
+    existing: &[mt_gpui_chat::view::ChatMessage],
+) {
+    use std::collections::{HashMap, VecDeque};
+
+    if rows.is_empty() || existing.is_empty() { return; }
+    fn clean_id(id: &Option<String>) -> Option<&str> {
+        id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    let mut id_map: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, old) in existing.iter().enumerate() {
+        if let Some(id) = clean_id(&old.id) { id_map.entry(id).or_default().push_back(j); }
+    }
+    let mut consumed = vec![false; existing.len()];
+    let mut matched: Vec<Option<usize>> = vec![None; rows.len()];
+    for (i, row) in rows.iter().enumerate() {
+        let Some(id) = clean_id(&row.id) else { continue; };
+        if let Some(queue) = id_map.get_mut(id) {
+            while let Some(j) = queue.pop_front() {
+                if !consumed[j] {
+                    consumed[j] = true;
+                    matched[i] = Some(j);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Unique (role, text) pairs anchor the two sequences; a longest strictly
+    // increasing subsequence over `existing` indices keeps anchors monotone.
+    let mut row_counts: HashMap<(Role, &str), usize> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if matched[i].is_none() { *row_counts.entry((row.role, row.text.as_str())).or_insert(0) += 1; }
+    }
+    let mut old_positions: HashMap<(Role, &str), Vec<usize>> = HashMap::new();
+    for (j, old) in existing.iter().enumerate() {
+        if !consumed[j] { old_positions.entry((old.role, old.text.as_str())).or_default().push(j); }
+    }
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if matched[i].is_some() { continue; }
+        let key = (row.role, row.text.as_str());
+        if row_counts.get(&key) == Some(&1) {
+            if let Some(pos) = old_positions.get(&key).filter(|p| p.len() == 1) {
+                candidates.push((i, pos[0]));
+            }
+        }
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; candidates.len()];
+    for idx in 0..candidates.len() {
+        let value = candidates[idx].1;
+        let pos = tails.partition_point(|&t| candidates[t].1 < value);
+        if pos > 0 { prev[idx] = Some(tails[pos - 1]); }
+        if pos == tails.len() { tails.push(idx); } else { tails[pos] = idx; }
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(tails.len());
+    let mut cursor_anchor = tails.last().copied();
+    while let Some(idx) = cursor_anchor {
+        anchors.push(candidates[idx]);
+        cursor_anchor = prev[idx];
+    }
+    anchors.reverse();
+    for &(ri, oi) in &anchors {
+        if ri < matched.len() && oi < existing.len() && !consumed[oi] {
+            consumed[oi] = true;
+            matched[ri] = Some(oi);
+        }
+    }
+
+    let mut bounds: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(anchors.len() + 2);
+    bounds.push((None, None));
+    for &(ri, oi) in &anchors { bounds.push((Some(ri), Some(oi))); }
+    bounds.push((Some(rows.len()), Some(existing.len())));
+
+    for window in bounds.windows(2) {
+        let row_start = window[0].0.map_or(0, |v| v.saturating_add(1));
+        let row_end = window[1].0.unwrap_or(rows.len()).min(rows.len());
+        let old_start = window[0].1.map_or(0, |v| v.saturating_add(1));
+        let old_end = window[1].1.unwrap_or(existing.len()).min(existing.len());
+        let mut cursor = old_start;
+        if row_start >= row_end || old_start >= old_end { continue; }
+        for i in row_start..row_end {
+            if matched[i].is_some() { continue; }
+            let row = &rows[i];
+            let found = (cursor..old_end).find(|&j| {
+                !consumed[j] && existing[j].role == row.role && existing[j].text == row.text
+            });
+            if let Some(j) = found {
+                consumed[j] = true;
+                matched[i] = Some(j);
+                cursor = j + 1;
+            }
+        }
+    }
+
+    for (i, row) in rows.iter_mut().enumerate() {
+        let Some(j) = matched[i] else { continue; };
+        let old = &existing[j];
+        if row.timestamp_ms.is_none() { row.timestamp_ms = old.timestamp_ms; }
+        if row.duration_ms.is_none() { row.duration_ms = old.duration_ms; }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -153,6 +274,80 @@ pub fn load_conversation_history_messages(agent: AgentKind, cwd: &str, conversat
     }
 }
 
+fn pi_sessions_root() -> std::path::PathBuf {
+    for (key, suffix) in [("PI_CODING_AGENT_SESSION_DIR", None), ("PI_CODING_AGENT_DIR", Some("sessions"))] {
+        if let Ok(dir) = std::env::var(key) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let base = std::path::PathBuf::from(trimmed);
+                return match suffix { Some(sub) => base.join(sub), None => base };
+            }
+        }
+    }
+    std::path::PathBuf::from(mt_core::paths::home_dir()).join(".pi").join("agent").join("sessions")
+}
+
+/// True when a file stem encodes a session id different from `conversation_id`
+/// (e.g. `<uuid>.jsonl`, Pi `<epoch>_<uuid>.jsonl`, Codex `rollout-...-<uuid>.jsonl`).
+fn stem_names_other_session(stem: &str, conversation_id: &str) -> bool {
+    if conversation_id.is_empty() { return false; }
+    if stem == conversation_id || stem.ends_with(&format!("_{conversation_id}")) { return false; }
+    let uuid_tail = stem.len().checked_sub(36).and_then(|i| stem.get(i..));
+    uuid_tail.is_some_and(|tail| mt_core::agent_session::is_agent_session_id(tail) && tail != conversation_id)
+}
+
+/// Locate the native JSONL transcript for a pre-spawn watermark: use
+/// `watermark.path` only after verifying it is an existing `.jsonl` file that
+/// does not belong to another session id; otherwise fall back to standard
+/// session storage locations keyed by `conversation_id`.
+fn resolve_watermark_transcript(agent: AgentKind, conversation_id: &str, raw_path: Option<&str>) -> Option<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    if let Some(raw) = raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(raw);
+        if candidate.is_file() {
+            if let Ok(canonical) = candidate.canonicalize() {
+                let is_jsonl = canonical.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+                let stem = canonical.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                if is_jsonl && !stem_names_other_session(stem, conversation_id) {
+                    return Some(canonical);
+                }
+            }
+        }
+    }
+    let conv = conversation_id.trim();
+    if conv.is_empty() { return None; }
+    match agent {
+        AgentKind::Claude => {
+            if !mt_core::agent_session::is_agent_session_id(conv) { return None; }
+            let projects = PathBuf::from(mt_core::paths::home_dir()).join(".claude").join("projects");
+            for dir in std::fs::read_dir(projects).ok()?.flatten() {
+                let p = dir.path().join(format!("{conv}.jsonl"));
+                if p.is_file() { return Some(p); }
+            }
+            None
+        }
+        AgentKind::Codex => {
+            let home = mt_core::paths::home_dir();
+            let codex_home = mt_core::codex_session::codex_home(&home);
+            mt_core::codex_session::transcript_path_for(&codex_home, conv).filter(|p| p.is_file())
+        }
+        AgentKind::Pi => {
+            if !mt_core::pi_session::is_session_id(conv) { return None; }
+            let suffix = format!("_{conv}.jsonl");
+            for dir in std::fs::read_dir(pi_sessions_root()).ok()?.flatten() {
+                if !dir.path().is_dir() { continue; }
+                let Ok(files) = std::fs::read_dir(dir.path()) else { continue; };
+                for entry in files.flatten() {
+                    if entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file() {
+                        return Some(entry.path());
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
 /// Level 3a base: read only the pre-spawn native transcript prefix recorded in
 /// `PreSpawnWatermark`, so replaying host `seq = 1..N` cannot duplicate history.
 pub fn load_history_before_watermark(
@@ -160,17 +355,16 @@ pub fn load_history_before_watermark(
     conversation_id: &str,
     watermark: Option<&mt_core::agent_host::PreSpawnWatermark>,
 ) -> LoadedHistory {
-    let _ = conversation_id;
     let Some(watermark) = watermark else {
         return LoadedHistory::default();
     };
     if watermark.bytes == 0 {
         return LoadedHistory::default();
     }
-    let Some(path) = watermark.path.as_deref() else {
+    let Some(path) = resolve_watermark_transcript(agent, conversation_id, watermark.path.as_deref()) else {
         return LoadedHistory::default();
     };
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return LoadedHistory::default();
     };
     use std::io::Read;
@@ -178,10 +372,26 @@ pub fn load_history_before_watermark(
     if file.take(watermark.bytes).read_to_end(&mut bytes).is_err() {
         return LoadedHistory::default();
     }
-    let text = String::from_utf8_lossy(&bytes);
+    // Cut at the last complete line boundary so a half-written trailing record or
+    // a multi-byte UTF-8 character sliced mid-sequence never reaches the parser.
+    let Some(last_newline) = bytes.iter().rposition(|b| *b == b'\n') else {
+        return LoadedHistory::default();
+    };
+    bytes.truncate(last_newline + 1);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if agent == AgentKind::Pi {
+        if let Some(max_lines) = watermark.entries {
+            let mut kept = String::new();
+            for (index, line) in text.split_inclusive('\n').enumerate() {
+                if index as u64 >= max_lines { break; }
+                kept.push_str(line);
+            }
+            text = kept;
+        }
+    }
     let messages = match agent {
         AgentKind::Claude | AgentKind::Codex => replay_messages(agent.command(), &text),
-        AgentKind::Pi => Vec::new(),
+        AgentKind::Pi => replay_messages("pi", &text),
     };
     let usage = match agent {
         AgentKind::Claude => mt_gpui_chat::model::claude::claude_transcript_usage(&text),
@@ -364,7 +574,17 @@ impl ChatSessionState {
     pub fn permission_options(&self) -> Vec<ChatPermission> { permission_options(self.agent.command()) }
     fn wait_busy(&mut self, what: &str) -> bool {
         if self.busy || self.approval.is_some() {
-            self.add_system(format!("Wait for this turn to finish before switching {what}."));
+            // Never clobber an actionable hint (e.g. "Switch to Auto") with the
+            // transient busy notice.
+            let current_is_actionable = self.hint_bar.as_ref()
+                .is_some_and(|hint| hint.action_id.is_some() || hint.action_label.is_some());
+            if !current_is_actionable {
+                self.hint_bar = Some(mt_gpui_chat::view::ChatHintBar {
+                    text: format!("{BUSY_SWITCH_HINT_PREFIX}{what}."),
+                    action_label: None,
+                    action_id: None,
+                });
+            }
             true
         } else { false }
     }
@@ -794,6 +1014,7 @@ impl ChatSessionState {
         let rows: Vec<UsageRow> = self.messages.iter().map(|m| UsageRow::text(&m.text)).collect();
         (context_usage(&rows, self.model.as_deref().unwrap_or(""), self.current_model_context_window()), false)
     }
+    pub fn cache_hit_rate(&self) -> Option<f64> { self.usage.as_ref().and_then(|u| u.cache_hit_rate) }
     pub fn context_meter_label(&self) -> String {
         let (u, m) = self.context_meter();
         meter_label(u, m)
@@ -920,6 +1141,7 @@ impl ChatSessionState {
     }
     pub fn restore_transcript(&mut self, transcript: &str) -> usize {
         let mut rows = replay_messages(self.agent.command(), transcript);
+        preserve_turn_metadata(&mut rows, &self.messages);
         self.fill_row_models(&mut rows);
         let usage = match self.agent {
             AgentKind::Claude => mt_gpui_chat::model::claude::claude_transcript_usage_with_window(transcript, self.current_model_context_window()),
@@ -928,14 +1150,25 @@ impl ChatSessionState {
         };
         if let Some(u) = usage { self.set_usage(u); }
         let count = rows.len();
-        if count > 0 { self.messages = rows; self.clear_user_echo_tracking(); self.remember_user_messages(); }
+        if count > 0 {
+            self.messages = rows;
+            if !self.busy { self.settle_running(); self.live_turn_started_ms = None; }
+            self.clear_user_echo_tracking();
+            self.remember_user_messages();
+        }
         count
     }
     pub fn restore_pi_messages(&mut self, messages: &[Value]) -> usize {
         let mut rows = replay_pi_messages(messages);
+        preserve_turn_metadata(&mut rows, &self.messages);
         self.fill_row_models(&mut rows);
         let count = rows.len();
-        if count > 0 { self.messages = rows; self.clear_user_echo_tracking(); self.remember_user_messages(); }
+        if count > 0 {
+            self.messages = rows;
+            if !self.busy { self.settle_running(); self.live_turn_started_ms = None; }
+            self.clear_user_echo_tracking();
+            self.remember_user_messages();
+        }
         count
     }
     pub fn apply_loaded_history(&mut self, rows: Vec<mt_gpui_chat::view::ChatMessage>) -> usize {
@@ -944,9 +1177,17 @@ impl ChatSessionState {
     pub fn apply_loaded_history_data(&mut self, mut loaded: LoadedHistory) -> usize {
         let count = loaded.messages.len();
         if count == 0 || self.messages.iter().any(|m| m.role != Role::System) { return 0; }
+        for row in &mut loaded.messages {
+            if row.status == mt_gpui_chat::view::state::MessageStatus::Streaming {
+                row.status = mt_gpui_chat::view::state::MessageStatus::Complete;
+            }
+            if let Some(tool) = row.tool.as_mut() { tool.running = false; }
+        }
         self.fill_row_models(&mut loaded.messages);
+        preserve_turn_metadata(&mut loaded.messages, &self.messages);
         let trailing_system = std::mem::take(&mut self.messages);
         self.messages = loaded.messages;
+        if !self.busy { self.settle_running(); self.live_turn_started_ms = None; }
         self.clear_user_echo_tracking();
         self.remember_user_messages();
         self.messages.extend(trailing_system);

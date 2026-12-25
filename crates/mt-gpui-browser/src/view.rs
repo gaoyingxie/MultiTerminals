@@ -15,8 +15,8 @@ use mt_host::lock::LockOrRecover;
 use crate::design_mode::PickedElement;
 use crate::host::clear_host_global;
 use crate::model::{
-    classify_browser_shortcut, should_sync_address_bar, AttachRequest, AttachState, BrowserShortcut,
-    BrowserState, BrowserTheme, ConsoleLevel, DEFAULT_TITLE,
+    classify_browser_shortcut, should_sync_address_bar_state, AttachRequest, AttachState,
+    BrowserShortcut, BrowserState, BrowserTheme, ConsoleLevel, DEFAULT_TITLE,
 };
 use crate::panels;
 use crate::policy;
@@ -55,6 +55,7 @@ pub(crate) enum BackendEvent {
         request_id: u64,
         error: String,
     },
+    BrowserShortcut(BrowserShortcut),
 }
 
 /// Root view of the standalone local browser window.
@@ -70,6 +71,7 @@ pub struct BrowserView {
     pub(crate) win_hooks: Option<WindowsHooks>,
     pub(crate) pending_capture: Option<(u64, PickedElement)>,
     pub(crate) next_capture_id: u64,
+    window_visible: bool,
 }
 
 fn wry_theme(theme: BrowserTheme) -> wry::Theme {
@@ -118,14 +120,38 @@ impl BrowserView {
             |this: &mut BrowserView, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.state.set_address_input(input.read(cx).value().to_string()),
                 InputEvent::PressEnter { .. } => { let raw = input.read(cx).value().to_string(); this.navigate_input(window, cx, &raw); }
+                InputEvent::Blur => {
+                    this.state.clear_address_input_dirty();
+                    this.sync_address_bar(window, cx, true);
+                }
                 _ => {}
             },
         );
+        // Also catch focus-out when focus moves to another GPUI element or the page.
+        let focus_out_sub = {
+            let focus_handle = address_input.read(cx).focus_handle(cx);
+            let weak = cx.weak_entity();
+            window.on_focus_out(&focus_handle, cx, move |_event, window, cx| {
+                if let Some(view) = weak.upgrade() {
+                    view.update(cx, |this, cx| {
+                        this.state.clear_address_input_dirty();
+                        this.sync_address_bar(window, cx, true);
+                    });
+                }
+            })
+        };
+        let visibility_sub = cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+            this.window_visible = visibility.is_visible();
+            if let Some(webview) = &this.webview {
+                webview.update(cx, |wv, _| if visibility.is_visible() { wv.show(); } else { wv.hide(); });
+            }
+        });
 
         let mut view = Self {
             state: BrowserState::new(theme),
             address_input,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, focus_out_sub, visibility_sub],
+            window_visible: window.is_visible(),
             events: Arc::new(Mutex::new(Vec::new())),
             webview: None,
             attach: AttachState::default(),
@@ -201,6 +227,7 @@ impl BrowserView {
         let mut title_changed = false;
         let mut in_place_nav: Option<String> = None;
         let mut crash_reason: Option<String> = None;
+        let mut shortcut: Option<BrowserShortcut> = None;
 
         for event in drained {
             match event {
@@ -251,7 +278,17 @@ impl BrowserView {
                         changed = true;
                     }
                 }
+                BackendEvent::BrowserShortcut(action) => {
+                    if shortcut.is_none() {
+                        shortcut = Some(action);
+                    }
+                }
             }
+        }
+
+        if let Some(action) = shortcut {
+            self.handle_browser_shortcut(action, window, cx);
+            return;
         }
 
         if let Some(reason) = crash_reason {
@@ -320,9 +357,12 @@ impl BrowserView {
         let _ = webview.set_theme(wry_theme(self.state.theme()));
         #[cfg(target_os = "windows")]
         { self.win_hooks = Some(WindowsHooks::attach(&webview, self.events.clone())); }
+        let mut webview = webview;
+        if !self.window_visible { webview.hide(); }
         self.webview = Some(cx.new(|_| webview));
         self.web_context = context;
         self.state.clear_fallback();
+        self.state.mark_navigation_dispatched();
         if let Some(latest) = self.attach.finish().filter(|u| u != initial_url) {
             if let Some(wv) = &self.webview { wv.update(cx, |wv, _| wv.load_url(&latest)); }
         }
@@ -344,9 +384,12 @@ impl BrowserView {
     }
 
     fn sync_address_bar(&self, window: &mut Window, cx: &mut Context<Self>, force: bool) {
-        if !should_sync_address_bar(self.address_input.read(cx).focus_handle(cx).is_focused(window), force) { return; }
+        let focused = self.address_input.read(cx).focus_handle(cx).is_focused(window);
+        if !should_sync_address_bar_state(focused, self.state.address_input_dirty(), force) { return; }
         let value = self.state.address_input().to_string();
-        self.address_input.update(cx, |input, cx| input.set_value(value, window, cx));
+        if self.address_input.read(cx).value().as_str() != value.as_str() {
+            self.address_input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
     }
 
     fn update_window_title(&self, window: &mut Window) {
@@ -359,14 +402,22 @@ impl BrowserView {
             cx.notify();
             return;
         };
+        self.state.clear_address_input_dirty();
         self.sync_address_bar(window, cx, true);
         self.load_or_attach(window, cx, &url);
+        // Return focus away from the address bar to the page so PageFinished and
+        // redirect URLs are not blocked by lingering focus (and typing goes to page).
+        window.blur(cx);
+        if let Some(webview) = &self.webview {
+            webview.update(cx, |wv, _| { let _ = wv.focus(); });
+        }
     }
 
     fn load_or_attach(&mut self, window: &mut Window, cx: &mut Context<Self>, url: &str) {
         if let Some(webview) = &self.webview {
             let target = url.to_string();
             webview.update(cx, |wv, _| wv.load_url(&target));
+            self.state.mark_navigation_dispatched();
         } else if self.attach.request(url) == AttachRequest::Schedule {
             cx.defer_in(window, |this, window, cx| this.attach_webview(window, cx));
         }
@@ -422,6 +473,17 @@ impl BrowserView {
         clear_host_global(cx);
         window.remove_window();
     }
+
+    pub(crate) fn handle_browser_shortcut(&mut self, action: BrowserShortcut, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            BrowserShortcut::ExitDesignMode => self.exit_design_mode(cx),
+            BrowserShortcut::FocusAddressBar => self.address_input.update(cx, |i, cx| i.focus(window, cx)),
+            BrowserShortcut::Reload => self.reload(window, cx),
+            BrowserShortcut::GoBack => self.go_back(window, cx),
+            BrowserShortcut::GoForward => self.go_forward(window, cx),
+            BrowserShortcut::CloseWindow => self.close_window(window, cx),
+        }
+    }
 }
 
 impl Render for BrowserView {
@@ -443,14 +505,7 @@ impl Render for BrowserView {
                     &ev.keystroke.key, m.control || m.platform, m.alt, m.shift, this.state.design_mode(),
                 ) else { return; };
                 cx.stop_propagation();
-                match action {
-                    BrowserShortcut::ExitDesignMode => this.exit_design_mode(cx),
-                    BrowserShortcut::FocusAddressBar => this.address_input.update(cx, |i, cx| i.focus(window, cx)),
-                    BrowserShortcut::Reload => this.reload(window, cx),
-                    BrowserShortcut::GoBack => this.go_back(window, cx),
-                    BrowserShortcut::GoForward => this.go_forward(window, cx),
-                    BrowserShortcut::CloseWindow => this.close_window(window, cx),
-                }
+                this.handle_browser_shortcut(action, window, cx);
             }))
             .child(toolbar::render_title_bar(self, graph))
             .child(toolbar::render_toolbar(self, graph, cx));

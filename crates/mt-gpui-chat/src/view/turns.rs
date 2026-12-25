@@ -1,9 +1,10 @@
 //! Turn status lines derived from the chat transcript.
 //!
-//! A turn opens on a user row and ends before the next one. Row timestamps
-//! bound its duration, while an agent-reported `duration_ms` on the user row
-//! wins. Outcomes ride the transcript as notices: a stop notice interrupts,
-//! an error row fails.
+//! A turn opens on a non-steer user row and ends before the next non-steer user
+//! row; mid-turn steer user rows stay inside the turn that opened them. Row
+//! timestamps bound its duration, while an agent-reported `duration_ms` on the
+//! user row wins. Outcomes ride the transcript as notices: a stop notice
+//! interrupts, an error row fails. A turn is `Working` only while `live` is set.
 
 use gpui::prelude::*;
 use gpui::{px, AnyElement};
@@ -41,6 +42,10 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
+
+/// Fixed header height shared by all turn phases so label/dot changes update in
+/// place without changing the measured row height.
+pub(super) const TURN_STATUS_HEIGHT: f32 = 16.0;
 
 /// `12s` / `1m 9s` / `1h 5m 3s` — whole seconds, floored.
 pub fn format_duration(ms: i64) -> String {
@@ -80,17 +85,33 @@ fn is_stop_notice(message: &ChatMessage) -> bool {
     message.role == Role::System && message.text.trim_start().starts_with("Stopped this turn")
 }
 
-/// One turn's status, or `None` when `user_index` is not a user row.
+#[cfg(test)]
+fn is_steer_user(message: &ChatMessage) -> bool {
+    message.role == Role::User && message.steer
+}
+
+fn is_turn_opener(message: &ChatMessage) -> bool {
+    message.role == Role::User && !message.steer
+}
+
+/// One turn's status, or `None` when `user_index` is not inside a turn's user segment.
+/// Passing a steer user row resolves to the non-steer user row that opened its turn.
 pub fn turn_status_at(messages: &[ChatMessage], user_index: usize, now: i64, live: bool) -> Option<TurnStatus> {
-    let user = messages.get(user_index)?;
-    if user.role != Role::User { return None; }
-    let end = messages[user_index + 1..]
+    let at = messages.get(user_index)?;
+    if at.role != Role::User { return None; }
+    let anchor = if at.steer {
+        (0..user_index).rev().find(|&i| is_turn_opener(&messages[i]))?
+    } else {
+        user_index
+    };
+    let user = &messages[anchor];
+    let end = messages[anchor + 1..]
         .iter()
-        .position(|message| message.role == Role::User)
-        .map_or(messages.len(), |offset| user_index + 1 + offset);
-    let segment = &messages[user_index..end];
+        .position(|message| is_turn_opener(message))
+        .map_or(messages.len(), |offset| anchor + 1 + offset);
+    let segment = &messages[anchor..end];
     let is_last = end == messages.len();
-    let working = segment.iter().any(is_active) || (is_last && live);
+    let working = live && (is_last || segment.iter().any(is_active));
     let failed = segment.iter().any(is_failure_notice);
     let interrupted = segment.iter().any(is_stop_notice);
     let phase = if failed {
@@ -102,28 +123,36 @@ pub fn turn_status_at(messages: &[ChatMessage], user_index: usize, now: i64, liv
     } else {
         TurnPhase::Done
     };
-    let started_at = user
+    let duration = user.duration_ms.filter(|ms| *ms >= 0);
+    let started = user
         .timestamp_ms
         .filter(|t| *t > 0)
-        .or_else(|| segment.iter().find_map(|m| m.timestamp_ms.filter(|t| *t > 0)))
-        .unwrap_or(now);
+        .or_else(|| segment.iter().find_map(|m| m.timestamp_ms.filter(|t| *t > 0)));
+    let last_stamp = segment
+        .iter()
+        .rev()
+        .find_map(|m| m.timestamp_ms.filter(|t| *t > 0));
+    if started.is_none() && last_stamp.is_none() && duration.is_none() {
+        return None;
+    }
+    let started_at = started.or(last_stamp).unwrap_or(now);
     let ended_at = if working {
         now
-    } else if let Some(ms) = user.duration_ms {
-        started_at.saturating_add(ms.max(0))
+    } else if let Some(ms) = duration {
+        started_at.saturating_add(ms)
     } else {
-        let last = segment.last().and_then(|m| m.timestamp_ms).unwrap_or(started_at);
-        started_at.max(last)
+        let ended = last_stamp?;
+        ended.max(started_at)
     };
-    Some(TurnStatus { user_message_index: user_index, started_at, ended_at, phase })
+    Some(TurnStatus { user_message_index: anchor, started_at, ended_at, phase })
 }
 
-/// One status per user row, in row order.
+/// One status per turn opener (non-steer user row), in row order.
 pub fn turn_statuses(messages: &[ChatMessage], now: i64, live: bool) -> Vec<TurnStatus> {
     messages
         .iter()
         .enumerate()
-        .filter(|(_, message)| message.role == Role::User)
+        .filter(|(_, message)| is_turn_opener(message))
         .filter_map(|(index, _)| turn_status_at(messages, index, now, live))
         .collect()
 }
@@ -141,7 +170,9 @@ impl ChatView {
             TurnPhase::Failed | TurnPhase::Interrupted => theme.danger.to_hsla(),
             TurnPhase::Working | TurnPhase::Done => theme.fg_faint.to_hsla(),
         };
-        let mut line = h_stack(5.0 * zoom).items_center().mt(px(2.0 * zoom));
+        let mut line = h_stack(5.0 * zoom)
+            .h(px(TURN_STATUS_HEIGHT * zoom))
+            .items_center();
         if status.phase == TurnPhase::Working {
             line = line.child(StatusDot::tone(&theme, Tone::Accent).size(6.0));
         }
@@ -153,6 +184,7 @@ impl ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::timeline::ChatToolState;
 
     fn user(text: &str) -> ChatMessage {
         ChatMessage::new(Role::User, text)
@@ -187,17 +219,20 @@ mod tests {
 
     #[test]
     fn statuses_cover_working_done_duration_interrupted_failed_and_missing_stamps() {
-        // Working while streaming, even without `live`.
+        // Streaming rows only mean Working while the session is live.
         let working = vec![
             user("q").with_timestamp_ms(1_000),
             ChatMessage::new(Role::Assistant, "…").with_timestamp_ms(2_000).with_status(MessageStatus::Streaming),
         ];
-        let statuses = turn_statuses(&working, 4_000, false);
+        let statuses = turn_statuses(&working, 4_000, true);
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].user_message_index, 0);
         assert_eq!(statuses[0].phase, TurnPhase::Working);
         assert_eq!((statuses[0].started_at, statuses[0].ended_at), (1_000, 4_000));
         assert_eq!(turn_status_label(&statuses[0]), "Working for 3s");
+        let idle_statuses = turn_statuses(&working, 4_000, false);
+        assert_eq!(idle_statuses[0].phase, TurnPhase::Done);
+        assert!(!has_working_turn(&working, 4_000, false));
 
         // `live` keeps the newest turn working before the first delta arrives.
         let waiting = vec![user("q").with_timestamp_ms(1_000)];
@@ -224,11 +259,12 @@ mod tests {
         assert_eq!(statuses[0].ended_at, 4_500);
         assert_eq!(turn_status_label(&statuses[0]), "Worked for 3s");
 
-        // Missing stamps fall back to now and still produce a label.
+        // Missing stamps and no reported duration hide the status instead of faking <1s.
         let unstamped = vec![user("q"), assistant("a", 0)];
-        let statuses = turn_statuses(&unstamped, 5_000, false);
-        assert_eq!((statuses[0].started_at, statuses[0].ended_at), (5_000, 5_000));
-        assert_eq!(turn_status_label(&statuses[0]), "Worked for <1s");
+        assert!(turn_statuses(&unstamped, 5_000, false).is_empty());
+        let duration_only = vec![user("q").with_duration_ms(4_200)];
+        let statuses = turn_statuses(&duration_only, 9_000, false);
+        assert_eq!(turn_status_label(&statuses[0]), "Worked for 4s");
         let started_later = vec![
             user("q"),
             assistant("a", 2_000),
@@ -278,5 +314,73 @@ mod tests {
         assert_eq!(statuses[0].duration_ms(), 2_000);
         assert_eq!(statuses[1].user_message_index, 2);
         assert_eq!(statuses[1].duration_ms(), 2_000);
+    }
+
+    #[test]
+    fn live_false_never_reports_working_for_leftover_streaming_or_running_tools() {
+        let mut running_tool = ChatToolState::new("t1", "bash");
+        running_tool.running = true;
+        let messages = vec![
+            user("q").with_timestamp_ms(1_000),
+            ChatMessage::new(Role::Reasoning, "thinking").with_timestamp_ms(2_000).with_status(MessageStatus::Streaming),
+            ChatMessage::new(Role::Tool, "Tool: bash").with_timestamp_ms(3_000).with_status(MessageStatus::Streaming).with_tool(running_tool),
+            ChatMessage::new(Role::Assistant, "partial").with_timestamp_ms(4_000).with_status(MessageStatus::Streaming),
+        ];
+        let status = turn_status_at(&messages, 0, 10_000, false).expect("turn status");
+        assert_ne!(status.phase, TurnPhase::Working);
+        assert_eq!(status.phase, TurnPhase::Done);
+        assert!(!has_working_turn(&messages, 10_000, false));
+
+        // Non-last segment with leftover streaming must not turn Working when idle either.
+        let mut two = messages.clone();
+        two.push(user("second").with_timestamp_ms(20_000).with_duration_ms(1_000));
+        assert!(!has_working_turn(&two, 30_000, false));
+        for status in turn_statuses(&two, 30_000, false) {
+            assert_ne!(status.phase, TurnPhase::Working);
+        }
+
+        // While live, the very same rows do count as Working.
+        assert_eq!(turn_status_at(&messages, 0, 10_000, true).map(|s| s.phase), Some(TurnPhase::Working));
+        assert!(has_working_turn(&messages, 10_000, true));
+    }
+
+    #[test]
+    fn steer_user_rows_stay_inside_their_turn_without_premature_done() {
+        let steer_row = user("steer now").with_timestamp_ms(3_000).with_steer(true);
+        assert!(is_steer_user(&steer_row));
+        let live_messages = vec![
+            user("first").with_timestamp_ms(1_000),
+            assistant("partial", 2_000),
+            steer_row,
+            ChatMessage::new(Role::Assistant, "more").with_timestamp_ms(4_000).with_status(MessageStatus::Streaming),
+        ];
+        let statuses = turn_statuses(&live_messages, 6_000, true);
+        assert_eq!(statuses.len(), 1, "steer must not split into extra turn statuses: {statuses:?}");
+        assert_eq!(statuses[0].user_message_index, 0);
+        assert_eq!(statuses[0].phase, TurnPhase::Working);
+        assert_eq!(turn_status_label(&statuses[0]), "Working for 5s");
+        assert!(!turn_status_label(&statuses[0]).starts_with("Worked for"));
+
+        // Resolving a steer row index (as display rows do at turn end) anchors to the opener.
+        let via_steer = turn_status_at(&live_messages, 2, 6_000, true).expect("steer resolves to opener turn");
+        assert_eq!(via_steer.user_message_index, 0);
+        assert_eq!(via_steer.phase, TurnPhase::Working);
+
+        // Once the turn settles, one Done status appears for the opener and none on the steer row.
+        let mut done_messages = live_messages.clone();
+        for row in &mut done_messages {
+            if row.status == MessageStatus::Streaming { row.status = MessageStatus::Complete; }
+        }
+        done_messages[0].duration_ms = Some(5_000);
+        let done_statuses = turn_statuses(&done_messages, 20_000, false);
+        assert_eq!(done_statuses.len(), 1);
+        assert_eq!(done_statuses[0].user_message_index, 0);
+        assert_eq!(done_statuses[0].phase, TurnPhase::Done);
+        assert_eq!(done_statuses[0].duration_ms(), 5_000);
+        assert_eq!(turn_status_label(&done_statuses[0]), "Worked for 5s");
+        let steer_end = turn_status_at(&done_messages, 2, 20_000, false).expect("steer maps to opener");
+        assert_eq!(steer_end.user_message_index, 0);
+        assert_eq!(steer_end.duration_ms(), 5_000);
+        assert!(!has_working_turn(&done_messages, 20_000, false));
     }
 }

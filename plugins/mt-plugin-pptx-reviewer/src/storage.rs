@@ -215,4 +215,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn late_save_for_previous_file_never_overwrites_current_file_ledger() {
+        let dir = temp_dir("late-save-isolation");
+        let key_a = "abs:d:/decks/a.pptx";
+        let key_b = "abs:d:/decks/b.pptx";
+
+        // File A open: user leaves a comment; user switches to B before A's save lands.
+        save_comments_in(&dir, key_b, &[json!({ "id": "b1", "text": "B ledger" })]).expect("save B");
+        // Late save from page A arrives after B is open: writes strictly to A's `fileKey` ledger.
+        save_comments_in(&dir, key_a, &[json!({ "id": "a1", "text": "Late A comment" })])
+            .expect("late save A");
+
+        let loaded_a = load_comments_in(&dir, key_a).expect("load A");
+        let loaded_b = load_comments_in(&dir, key_b).expect("load B");
+        assert_eq!(loaded_a.comments.len(), 1);
+        assert_eq!(loaded_a.comments[0]["text"], "Late A comment");
+        assert_eq!(loaded_b.comments.len(), 1);
+        assert_eq!(loaded_b.comments[0]["text"], "B ledger");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

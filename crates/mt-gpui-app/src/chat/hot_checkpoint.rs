@@ -303,6 +303,9 @@ pub(crate) fn apply_base_state(
             state.started = true;
         }
         HotRecoveryLevel::Level3aFullReplay => {
+            // Base history lands before seq `1..=latest_seq` replay events and
+            // before `busy` is set, so loading cannot overwrite live replay rows
+            // and `settle_running` inside loading only touches stored history.
             if let Some(watermark) = plan.summary.pre_spawn_watermark.as_ref() {
                 let loaded = super::engine::load_history_before_watermark(
                     agent,

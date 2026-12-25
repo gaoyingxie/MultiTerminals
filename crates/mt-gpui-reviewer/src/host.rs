@@ -31,6 +31,32 @@ struct ReviewerHost {
 
 impl Global for ReviewerHost {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenRouting {
+    DeliverNow,
+    QueuePending,
+    StartNewWindow,
+}
+
+/// Pure routing decision for an `open_or_focus` request given live-window and
+/// in-flight creation state.
+fn route_open_request(window_alive: bool, opening: bool) -> OpenRouting {
+    if window_alive {
+        OpenRouting::DeliverNow
+    } else if opening {
+        OpenRouting::QueuePending
+    } else {
+        OpenRouting::StartNewWindow
+    }
+}
+
+/// Whether the standalone reviewer claims an open request — true both when the
+/// window is already alive and while its asynchronous window creation is in
+/// flight (`host.opening`), so callers never fall back to mounting a docked panel.
+pub(crate) fn is_open_state(window_alive: bool, opening: bool) -> bool {
+    window_alive || opening
+}
+
 /// Open the Presentation Reviewer window for `path`, or reuse/focus it if already open.
 pub fn open_or_focus(path: PathBuf, theme: ReviewerTheme, cx: &mut App) {
     if let Some((handle, view)) = existing(cx) {
@@ -41,9 +67,15 @@ pub fn open_or_focus(path: PathBuf, theme: ReviewerTheme, cx: &mut App) {
     }
 
     let host = cx.default_global::<ReviewerHost>();
-    if host.opening {
-        host.pending_open = Some((path, theme));
-        return;
+    match route_open_request(false, host.opening) {
+        OpenRouting::QueuePending => {
+            // Window creation is already running: record the newest target path so
+            // the freshly created window loads it instead of dropping the request.
+            host.pending_open = Some((path, theme));
+            return;
+        }
+        OpenRouting::DeliverNow => return,
+        OpenRouting::StartNewWindow => {}
     }
     host.window = None;
     host.view = None;
@@ -127,9 +159,14 @@ pub fn close(cx: &mut App) {
     clear_host_window(host);
 }
 
-/// Whether the single Presentation Reviewer window is currently open.
+/// Whether the single Presentation Reviewer window is currently open or is
+/// asynchronously being opened (pop-out in progress).
 pub fn is_open(cx: &App) -> bool {
-    existing(cx).is_some()
+    let window_alive = existing(cx).is_some();
+    let opening = cx
+        .try_global::<ReviewerHost>()
+        .is_some_and(|host| host.opening);
+    is_open_state(window_alive, opening)
 }
 
 /// Path of the currently open presentation, if the reviewer window is alive.
@@ -240,4 +277,38 @@ fn reviewer_window_options(cx: &mut App) -> WindowOptions {
             )))
             .min_size(size(px(760.), px(520.))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pop_out_opening_state_claims_open_requests_and_routes_latest_path() {
+        let theme = ReviewerTheme::Dark;
+        // Initially nothing open.
+        assert!(!is_open_state(false, false));
+        assert_eq!(route_open_request(false, false), OpenRouting::StartNewWindow);
+
+        // Pop out clicked: window not yet created (`window_alive == false`), `opening == true`.
+        assert!(is_open_state(false, true));
+        assert_eq!(route_open_request(false, true), OpenRouting::QueuePending);
+
+        // Simulate pending_open replacement: A then B before window finishes -> latest wins.
+        let mut pending_open: Option<(PathBuf, ReviewerTheme)> = None;
+        if route_open_request(false, true) == OpenRouting::QueuePending {
+            pending_open = Some((PathBuf::from(r"D:\decks\a.pptx"), theme));
+        }
+        if route_open_request(false, true) == OpenRouting::QueuePending {
+            pending_open = Some((PathBuf::from(r"D:\decks\b.pptx"), theme));
+        }
+        assert_eq!(
+            pending_open.take(),
+            Some((PathBuf::from(r"D:\decks\b.pptx"), theme))
+        );
+
+        // Once creation finishes, is_open stays true and further opens deliver to the window.
+        assert!(is_open_state(true, false));
+        assert_eq!(route_open_request(true, false), OpenRouting::DeliverNow);
+    }
 }

@@ -9,22 +9,16 @@ test('buildVisualsGuidance returns compact inline visual prompt and ignores blan
   assert.match(guidance, /^## Inline HTML Visuals\n/)
   assert.ok(guidance.includes(dir), 'guidance should embed the actual visuals directory')
   assert.match(guidance, /MT_CHAT_VISUALS_DIR/)
-  assert.match(guidance, /\$env:MT_CHAT_VISUALS_DIR/)
-  assert.match(guidance, /512 KB/)
-  assert.match(guidance, /cdn\.jsdelivr\.net/)
-  assert.match(guidance, /unpkg\.com/)
-  assert.match(guidance, /cdnjs\.cloudflare\.com/)
-  assert.match(guidance, /esm\.sh/)
-  assert.match(guidance, /fonts\.googleapis\.com/)
-  assert.match(guidance, /fonts\.gstatic\.com/)
+  assert.match(guidance, /512KB/)
+  assert.match(guidance, /approved CDNs/)
+  assert.match(guidance, /fetch\/XHR\/WS\/media/)
   assert.match(guidance, /100vh/)
   assert.match(guidance, /--background/)
-  assert.match(guidance, /--chart-1/)
-  assert.match(guidance, /--chart-5/)
+  assert.match(guidance, /--chart-1\.\.5/)
   assert.match(guidance, /:root/)
-  assert.match(guidance, /::visual\{file="latency-by-region-7c1e\.html" title="Latency by region"\}/)
+  assert.match(guidance, /::visual\{file="report\.html" title="Report"\}/)
   assert.ok(
-    guidance.length <= 1250,
+    guidance.length <= 450,
     `visuals guidance should stay compact (got ${guidance.length} chars)`,
   )
 

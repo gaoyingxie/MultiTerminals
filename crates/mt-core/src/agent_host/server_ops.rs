@@ -195,8 +195,9 @@ pub(super) fn serve_requests(
                     "liveSessions": live,
                     "pendingApprovals": pending,
                 });
-                let line = encode_line(&Response::ok(rid, result)).unwrap_or_default();
-                let _ = conn.send_wait(&line);
+                if let Ok(line) = encode_line(&Response::ok(rid, result)) {
+                    flush_control_reply(conn, &line);
+                }
                 if !active {
                     shared.shutdown.store(true, Ordering::SeqCst);
                     return;
@@ -210,10 +211,9 @@ pub(super) fn serve_requests(
                     continue;
                 }
                 shared.shutdown_orchestration();
-                shared.close_all_sessions("shutdown-all");
-                let line = encode_line(&Response::ok(rid, json!({ "shuttingDown": true })))
-                    .unwrap_or_default();
-                let _ = conn.send_wait(&line);
+                shared.close_all_sessions("shutdown-all");                if let Ok(line) = encode_line(&Response::ok(rid, json!({ "shuttingDown": true }))) {
+                    flush_control_reply(conn, &line);
+                }
                 shared.shutdown.store(true, Ordering::SeqCst);
                 return;
             }
@@ -297,14 +297,31 @@ pub(super) fn serve_requests(
                     "activeTurns": active,
                     "pendingApprovals": pending,
                 });
-                let line = encode_line(&Response::ok(rid, result)).unwrap_or_default();
-                let _ = conn.send_wait(&line);
+                if let Ok(line) = encode_line(&Response::ok(rid, result)) {
+                    flush_control_reply(conn, &line);
+                }
                 if idle {
                     shared.shutdown.store(true, Ordering::SeqCst);
                     return;
                 }
             }
         }
+    }
+}
+
+/// Wait briefly for a control reply to flush without tearing down a healthy
+/// connection when the writer thread is only temporarily behind. Connections
+/// whose writer thread died are already marked closed and skipped.
+fn flush_control_reply(conn: &ConnHandle, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    if let Err(error) = conn.send_wait(line) {
+        crate::log::log(
+            "agent-host",
+            "control reply flush did not complete",
+            Some(&error),
+        );
     }
 }
 
@@ -348,6 +365,7 @@ fn open_session(
     shared: &Arc<HostShared>,
     envelope: &LaunchEnvelope,
 ) -> Result<(Arc<SessionHost>, bool), String> {
+    let _open_work = shared.open_work_guard();
     let _open_guard = shared.open_lock.lock_or_recover();
     let tab_id = envelope.spec.tab_id.clone();
     if let Some(existing) = get_session(shared, &tab_id) {

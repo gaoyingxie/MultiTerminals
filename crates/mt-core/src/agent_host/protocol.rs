@@ -22,7 +22,10 @@ use super::session_buf::{PreSpawnWatermark, SessionItem};
 pub const PROTOCOL_VERSION: u32 = 2;
 pub const MIN_COMPATIBLE_PROTOCOL: u32 = 2;
 pub const DISCOVERY_FILE: &str = "agent-host.json";
-pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// 64 MiB fits a 20 MB raw image (~26.7 MB base64) plus JSON envelope with room
+/// to spare. `read_line_bounded` still buffers incrementally (never pre-allocates
+/// this cap) and aborts the connection on an oversized frame, so memory stays bounded.
+pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

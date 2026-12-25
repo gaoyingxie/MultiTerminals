@@ -502,7 +502,7 @@ impl HeadlessIntegrationDriver {
                 bot_is_main: slot.bot_is_main,
             })
             .collect();
-        match plan_tab_close(&descriptors, index) {
+        match plan_tab_close(&descriptors, index, false) {
             TabClosePlan::NotFound | TabClosePlan::BlockedMain => false,
             TabClosePlan::ResetLastSlot { side_indices } => {
                 for side_idx in side_indices.into_iter().rev() {
@@ -2495,3 +2495,5 @@ fn e2e_13_bots_memory_history_undo_refreshes_host_state() {
     driver.bots.run_sync(&driver.bots_backend, again, NOW_MS);
     assert!(driver.bots.notice.as_deref().unwrap_or("").to_lowercase().contains("already"));
 }
+#[path = "bot_reset_e2e_tests.rs"]
+mod bot_reset_e2e_tests;

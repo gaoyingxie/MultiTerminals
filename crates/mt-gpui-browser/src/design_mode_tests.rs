@@ -238,6 +238,57 @@ fn enable_script_embeds_nonce_and_uses_closed_shadow_dom() {
     assert!(script.contains("inShadowDom: isInShadowDom(el)"));
 }
 
+#[test]
+fn enable_script_binds_same_origin_iframes_with_teardown_and_is_trusted_gating() {
+    let script = build_enable_script("0123456789abcdef0123456789abcdef");
+
+    // 1. Same-origin iframe window listeners + cross-origin try/catch + cleanup.
+    assert!(script.contains("function attachToWindow(win)"));
+    assert!(script.contains("win.addEventListener(LISTENERS[i][0], LISTENERS[i][1], true)"));
+    assert!(script.contains("w.removeEventListener(LISTENERS[j][0], LISTENERS[j][1], true)"));
+    assert!(script.contains("win.document"));
+    assert!(script.contains("frameEl.contentWindow"));
+    assert!(script.contains("catch (_e)"));
+    assert!(script.contains("new MutationObserver("));
+    assert!(script.contains("observer.observe(doc"));
+    assert!(script.contains("observer.disconnect()"));
+    assert!(script.contains("frameEl.addEventListener('load'"));
+    assert!(script.contains("item.el.removeEventListener('load'"));
+
+    // 2. Selector generation and consumer round-trip through iframe boundaries.
+    assert!(script.contains("frameChain.join(' >>> ') + ' >>> ' + localChain"));
+    assert!(script.contains("function querySelectorByChain("));
+    assert!(script.contains("String(selector).split(' >>> ')"));
+
+    // 3. Anti-forgery: native references captured and click requires Event.isTrusted.
+    assert!(script.contains("var postMessageNative ="));
+    assert!(script.contains("ipcHost.postMessage.bind(ipcHost)"));
+    assert!(script.contains("var jsonStringify = JSON.stringify;"));
+    assert!(script.contains("if (!ev || ev.isTrusted !== true)"));
+    assert!(script.contains("ev.isTrusted === true"));
+
+    // Pointerdown also confirms trusted gestures only.
+    assert!(script.contains("function onPointerDown(ev)"));
+}
+
+#[test]
+fn design_mode_nonce_requires_active_state_and_disable_clears_it() {
+    use crate::model::{BrowserState, BrowserTheme};
+    let mut state = BrowserState::new(BrowserTheme::Dark);
+    let nonce = state.enable_design_mode();
+    let raw = sample_pick_json(&nonce);
+    assert!(state.design_mode());
+    assert!(parse_design_ipc_message(&raw, state.design_nonce()).is_ok());
+    // Disabling design mode clears both active flag and nonce -> IPC parser returns Inactive.
+    state.disable_design_mode();
+    assert!(!state.design_mode());
+    assert_eq!(state.design_nonce(), None);
+    assert_eq!(
+        parse_design_ipc_message(&raw, state.design_nonce()),
+        Err(DesignIpcError::Inactive)
+    );
+}
+
 
 #[test]
 fn browser_state_rotates_nonce_and_resets_design_mode_on_crash_or_exit() {

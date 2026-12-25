@@ -7,6 +7,8 @@ pub mod snapshot;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod merge_tests;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +21,11 @@ pub use snapshot::{
     load_review_snapshot, load_single_file_diff, load_worker_review_snapshot,
     load_worker_single_file_diff,
 };
+
+/// Marker substring in `worktree_clean` refusal errors that mean the worktree has
+/// uncommitted changes or unmerged new commits (safe to retry with `force=true` only
+/// after explicit user confirmation). Path/active-worker errors never use this marker.
+pub const WORKTREE_CLEAN_UNSAFE_ERR_MARKER: &str = "WORKTREE_CLEAN_UNSAFE_TO_DELETE";
 
 /// What repository/worktree is being reviewed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

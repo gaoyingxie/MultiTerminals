@@ -10,6 +10,15 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.9
+
+（2026-12-25）Chat UX & telemetry polish, typing hot-path performance, harness context diet & prompt-cache protection, and Bots/automation reliability fixes.
+
+- **Chat UX & Telemetry**：悬停操作条改为无框固定留白槽位（0 遮挡、0 页面跳动）；`Worked for` 耗时置顶显示；独立已完成工具卡默认折叠为单行摘要；路径操作菜单加宽至 310px 并防右缘溢出；Context 用量悬停卡重绘为遥测卡片（264px 进度条 + 已用/Max + Output Speed + 三端 Cache Hit 命中率）。
+- **Typing & Main-Thread Performance**：落地打字卡顿 5 大热路径优化——解耦普通击键与整页 `ChatView`/`GroupsView` 重绘、消除每键 `file_index`/`commands` 深拷贝、跳过聚焦输入框的 `key_up` 选区扫描、去重流式 `persist_ledger` 同步写盘、普通终端输出不再无条件重绘顶层 `AppView`。
+- **Harness Context Diet & Prompt Cache**：消除 Bot Automation/Group/PPT 单轮双份 preamble 注入；`pi-bot.ts` 改为会话级快照冻结以保护 Prefix Cache；精简普通 Chat 常驻 prompt 并将 Browser 提示改为按需注入；压缩 Rust Bot preamble 并统一 `MEMORY.md` 8,000 字符行截断护栏；补齐文本附件（256 KiB）、worker summary（2,400 字符）与 PPTX 批注（32,000 字符）总预算护栏。
+- **Bots & Automation Reliability**：修复 Main reset 后残留旧 Main 会话与侧栏重复显示归档 Main；修复 Automation socket 克隆 `reader` 遗留 5s 读超时导致的 `WSAETIMEDOUT (10060)`；修复 host 模式未通过 UI bridge 转发 `/v1/bots/*` 导致的 `mt-bot` 404。
+
 ## 1.0.8
 
 （2026-12-24）Turn status clock, chat path links, Presentation Reviewer entry, Bots/tabs/sidebar polish, and UI performance fixes.

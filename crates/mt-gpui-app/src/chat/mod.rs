@@ -11,6 +11,7 @@ pub mod parity;
 pub mod session_rules;
 mod resume;
 pub(crate) mod hot_checkpoint;
+mod session_liveness;
 mod workspace_actions;
 pub(crate) use workspace_actions::load_agent_models_cached;
 mod workspace_events;
@@ -25,7 +26,8 @@ mod hot_recovery_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, OnceLock};
 
 use gpui::prelude::*;
 use gpui::{
@@ -80,10 +82,47 @@ use parity::{fork_target_spec, parse_own_command, resolve_fork_point, OwnCommand
 
 // ----------------------------------------------------------------- backend init
 static BACKEND_INIT: Once = Once::new();
+/// Single effective backend decision for this process: the actual result of
+/// `init_backend` (true only when remote orchestration and host SPI are bound
+/// to the agent host). `ChatWorkspace`, `host_spi` hooks and `AppView` all read
+/// this value so they can never disagree.
+static EFFECTIVE_HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHARED_CHAT_BACKEND: OnceLock<Arc<dyn ChatBackend>> = OnceLock::new();
 
-/// Initialize the process-wide `mt-core` services the chat workspace needs.
-/// Mirrors the Tauri shell startup order; called once, never in smoke mode.
-pub fn init_backend(agent_host_active: bool) {
+/// Shared backend handle for process-level callers that are not one specific
+/// `ChatWorkspace` (workflow step sessions, stateless liveness probes).
+pub(crate) fn shared_chat_backend() -> Arc<dyn ChatBackend> {
+    SHARED_CHAT_BACKEND
+        .get_or_init(|| Arc::new(ChatBackendRouter::new(mt_core::agent_host::launch_active())))
+        .clone()
+}
+
+pub(crate) fn effective_host_active() -> bool {
+    EFFECTIVE_HOST_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Single launch decision used by the UI shell: when `mode_is_live`, run
+/// `init_host_backend` (`init_backend`) once and return ONLY its effective
+/// result. Both `ChatWorkspace` and `AppView.agent_host_active` must be
+/// constructed from this one boolean. Pure with respect to globals besides
+/// the injected `init_host_backend` call.
+pub(crate) fn resolve_effective_host(
+    requested: bool,
+    mode_is_live: bool,
+    init_host_backend: impl FnOnce(bool) -> bool,
+) -> bool {
+    if mode_is_live {
+        init_host_backend(requested)
+    } else {
+        false
+    }
+}
+
+/// Initialize the process-wide `mt-core` services the chat workspace needs and
+/// return the *effective* agent-host flag (`true` only when the remote
+/// orchestration service and all `host_spi` hooks are bound to the host).
+/// Subsequent calls ignore their argument and return the recorded decision.
+pub fn init_backend(agent_host_active: bool) -> bool {
     BACKEND_INIT.call_once(|| {
         let data_dir = mt_core::paths::user_data_dir();
         mt_core::paste::prune();
@@ -101,6 +140,8 @@ pub fn init_backend(agent_host_active: bool) {
             mt_core::log::log("gpui", "agent host backend unavailable; using in-process fallback", None);
         }
         mt_core::agent_host::set_launch_active(effective_host);
+        EFFECTIVE_HOST_ACTIVE.store(effective_host, Ordering::SeqCst);
+        let _ = SHARED_CHAT_BACKEND.set(Arc::new(ChatBackendRouter::new(effective_host)));
         let agent_host_active = effective_host;
         mt_core::chat_process::init_host_spi();
         let close_dir = data_dir.clone();
@@ -168,6 +209,7 @@ pub fn init_backend(agent_host_active: bool) {
         mt_core::host_spi::register_step_session_host(Arc::new(GpuiStepSessionHost { app }));
         mt_core::log::log("gpui", "chat backend initialized", None);
     });
+    effective_host_active()
 }
 
 struct GpuiShellBridge;
@@ -321,14 +363,28 @@ impl mt_core::host_spi::StepSessionHost for GpuiStepSessionHost {
             resume: launch.resume,
         };
         let spec = mt_core::orchestration::build_worker_spec(&worker_launch)?;
+        if effective_host_active() {
+            // Host mode: launch the step session inside the agent host rather
+            // than leaking a local child process into the UI process.
+            let backend = shared_chat_backend();
+            return backend
+                .open(spec.into_spec(), Arc::new(|_| {}))
+                .map(|_| ());
+        }
         mt_core::chat_process::open_workflow_step_validated(spec).map(|_| ())
     }
 
     fn send_step_prompt(&self, tab_id: &str, agent: &str, text: &str) -> Result<(), String> {
+        if effective_host_active() {
+            return mt_core::host_spi::send_prompt(tab_id, agent, text);
+        }
         mt_core::chat_process::send_prompt(tab_id, agent, text)
     }
 
     fn stop_step_session(&self, tab_id: &str, reason: &str) -> Result<(), String> {
+        if effective_host_active() {
+            return shared_chat_backend().close(tab_id, reason);
+        }
         mt_core::chat_process::close_and_wait(tab_id, reason)
     }
 
@@ -616,6 +672,7 @@ struct SessionSlot {
     instance_id: Option<String>,
     /// True when this slot is attached to a live remote agent-host session.
     hot_live: bool,
+    last_persisted_ledger: Option<serde_json::Value>,
 }
 
 /// Events the chat workspace surfaces to the shell for OS actions.
@@ -844,7 +901,7 @@ fn workflow_step_live_tab(request: &WorkflowStepChatOpen) -> bool {
         .as_deref()
         .map(str::trim)
         .filter(|tab| !tab.is_empty())
-        .is_some_and(mt_core::chat_process::is_running)
+        .is_some_and(session_liveness::shared_backend_tab_running)
 }
 
 pub(crate) fn workflow_resume_spec(
@@ -870,8 +927,16 @@ pub(crate) fn workflow_resume_spec(
 }
 
 /// Build the pure state and optional resume spec for one workflow step chat.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn workflow_step_launch(
     request: &WorkflowStepChatOpen,
+) -> (String, AgentKind, ChatSessionState, Option<ChatProcessSpec>) {
+    workflow_step_launch_with_live(request, workflow_step_live_tab(request))
+}
+
+pub(crate) fn workflow_step_launch_with_live(
+    request: &WorkflowStepChatOpen,
+    live: bool,
 ) -> (String, AgentKind, ChatSessionState, Option<ChatProcessSpec>) {
     let tab_id = request
         .active_tab_id
@@ -922,7 +987,8 @@ pub(crate) fn workflow_step_launch(
         .as_deref()
         .map(str::trim)
         .filter(|tab| !tab.is_empty())
-        .filter(|tab| mt_core::chat_process::is_running(tab));
+        .filter(|_| live)
+        .map(str::to_string);
     let session_id = request
         .session_id
         .clone()
@@ -1042,7 +1108,9 @@ pub struct ChatWorkspace {
     bot_thread_activities: Vec<BotThreadActivityEvent>,
     bots_view: Option<gpui::WeakEntity<BotsView>>,
     backend: Arc<dyn ChatBackend>,
+    agent_host_enabled: bool,
     host_snapshot: HostSnapshot,
+    host_snapshot_checked_at: Option<std::time::Instant>,
     hot_data_dir: std::path::PathBuf,
 }
 
@@ -1328,7 +1396,9 @@ impl ChatWorkspace {
             bot_thread_activities: Vec::new(),
             bots_view: None,
             backend,
+            agent_host_enabled,
             host_snapshot: HostSnapshot::default(),
+            host_snapshot_checked_at: None,
             hot_data_dir: hot_checkpoint::default_data_dir(),
         };
         workspace.add_session(window, cx, false, 0);
@@ -1482,6 +1552,7 @@ impl ChatWorkspace {
             id: "bg-audit".to_string(),
             description: "Audit chat scroll profile".to_string(),
             kind: "agent".to_string(),
+            model: None,
             started_at: 1_797_000_000_000.0,
         }];
         if let Some(dock) = task_snapshot(

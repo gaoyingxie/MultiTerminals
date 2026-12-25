@@ -134,7 +134,9 @@ pub(super) fn truncate_tail(text: &str, max_chars: usize) -> String {
     format!("…(truncated)…\n{tail}")
 }
 
-/// Format one or more coalesced worker updates into a concise coordinator wake message.
+pub const MAX_WAKE_SUMMARY_CHARS: usize = 2_400;
+fn truncate_summary(text: &str, max_chars: usize) -> String { if text.chars().count() <= max_chars { text.to_string() } else { format!("{}... [truncated]", text.chars().take(max_chars).collect::<String>()) } }
+
 pub fn format_wake_prompt(items: &[WakeItem], running: usize, waiting: usize) -> String {
     let mut out = String::new();
     if items.len() == 1 {
@@ -178,8 +180,45 @@ fn append_wake_item(out: &mut String, item: &WakeItem, index: Option<usize>) {
                 _ => "completed",
             };
             out.push_str(&format!("{p}Worker `{}` (\"{}\", agent={}) {verb}.\n", item.worker_id, item.worker_title, item.agent));
-            if !item.text.is_empty() { out.push_str(&format!("Summary:\n{}\n", item.text)); }
+            if !item.text.is_empty() { out.push_str(&format!("Summary:\n{}\n", truncate_summary(&item.text, MAX_WAKE_SUMMARY_CHARS))); }
             if !item.artifacts.is_empty() { out.push_str(&format!("Artifacts: {}\n", item.artifacts.join(", "))); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn done_item(text: String) -> WakeItem {
+        WakeItem {
+            worker_id: "w1".into(),
+            worker_title: "Worker".into(),
+            agent: "pi".into(),
+            kind: WakeKind::Done,
+            status: WorkerStatus::Completed,
+            text,
+            options: Vec::new(),
+            artifacts: Vec::new(),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn wake_prompt_truncates_oversized_done_summary_with_notice() {
+        let long = "x".repeat(MAX_WAKE_SUMMARY_CHARS + 500);
+        let prompt = format_wake_prompt(&[done_item(long)], 0, 0);
+        assert!(prompt.contains("... [truncated]"));
+        let start = prompt.find("Summary:\n").expect("summary") + "Summary:\n".len();
+        let end = prompt.find("\n\n(Remaining active workers:").expect("footer");
+        let body = &prompt[start..end];
+        assert_eq!(body, format!("{}... [truncated]", "x".repeat(MAX_WAKE_SUMMARY_CHARS)));
+
+        let exact = format_wake_prompt(&[done_item("y".repeat(MAX_WAKE_SUMMARY_CHARS))], 0, 0);
+        assert!(!exact.contains("... [truncated]"));
+
+        let unicode = format_wake_prompt(&[done_item("é".repeat(MAX_WAKE_SUMMARY_CHARS + 3))], 0, 0);
+        assert!(unicode.contains("... [truncated]"));
+        assert!(unicode.contains(&"é".repeat(MAX_WAKE_SUMMARY_CHARS)));
     }
 }

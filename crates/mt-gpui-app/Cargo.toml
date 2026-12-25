@@ -1,6 +1,6 @@
 [package]
 name = "mt-gpui-app"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2021"
 publish = false
 description = "MultiTerminals' GPUI application shell (Phase 1 skeleton)"

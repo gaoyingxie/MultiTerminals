@@ -252,6 +252,9 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
+            // Inside bracketed paste an embedded ESC could close `ESC[201~` early or
+            // emit arbitrary CSI sequences; never forward one inside the wrapper.
+            '\x1b' if bracketed => {}
             '\r' => {
                 normalized.push('\r');
                 if chars.peek() == Some(&'\n') {
@@ -714,6 +717,21 @@ mod tests {
             b"\x1b[200~a\rb\rc\x1b[201~".to_vec()
         );
         assert_eq!(encode_paste("a\nb", false), b"a\rb".to_vec());
+    }
+
+    #[test]
+    fn bracketed_paste_strips_embedded_esc_but_non_bracketed_keeps_it() {
+        let hostile = "x\x1b[201~\necho PWNED\n\x1b[200~y";
+        let out = encode_paste(hostile, true);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.starts_with("\x1b[200~"), "{text:?}");
+        assert!(text.ends_with("\x1b[201~"), "{text:?}");
+        assert_eq!(text.matches("\x1b[200~").count(), 1);
+        assert_eq!(text.matches("\x1b[201~").count(), 1);
+        assert_eq!(text.bytes().filter(|&b| b == 0x1b).count(), 2);
+
+        // Raw (non-bracketed) paste keeps legacy control forwarding untouched.
+        assert_eq!(encode_paste("a\x1bb", false), b"a\x1bb".to_vec());
     }
 
     #[test]

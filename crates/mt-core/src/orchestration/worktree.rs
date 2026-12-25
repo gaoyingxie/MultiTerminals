@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use mt_host::git_worktree::{
     branch_exists, clean_path_buf, create_worktree, current_branch, git_stdout, is_path_within,
     list_worktrees, prune_worktrees, remove_worktree, repo_root as git_repo_root, run_git,
-    strip_windows_verbatim_prefix, RemoveOptions, WorktreeSpec,
+    strip_windows_verbatim_prefix, verify_worktree_removal_target, RemoveOptions, WorktreeSpec,
 };
 use mt_host::loopback_http::{HttpErr, Request};
 use serde_json::Value;
@@ -54,10 +54,18 @@ impl OrchestrationService {
             return self.registry.lock_or_recover().workers.get(worker_id).cloned()
                 .ok_or_else(|| format!("unknown worker: {worker_id}"));
         }
+        let worktrees_root = &self.worktrees_dir;
+        let repo_root = PathBuf::from(&wt.repo_root);
+        verify_worktree_removal_target(worktrees_root, &repo_root, Path::new(&wt.path))?;
         if !wt.merged && !force {
             return Err("worktree has not been merged yet; confirm cleanup with force=true to discard its branch".into());
         }
-        git_cleanup_worktree_raw(&wt.repo_root, &wt.path, &wt.branch)?;
+        if !force {
+            ensure_worktree_has_no_unsaved_work(worker_id, &wt)?;
+        }
+        // Re-verify containment immediately before deletion so a path swap cannot slip through.
+        git_cleanup_worktree_in_root(&wt.repo_root, &wt.path, &wt.branch, worktrees_root)?;
+        let _ = run_git(&repo_root, &["update-ref", "-d", &merged_branch_ref_name(worker_id)]);
         self.update_worktree_flag(worker_id, |w| w.cleaned = true)
     }
     pub(super) fn handle_cleanup(&self, caller: &Caller, req: &Request) -> Result<Value, HttpErr> {
@@ -249,6 +257,14 @@ impl OrchestrationService {
     pub(crate) fn mark_worktree_merged(&self, worker_id: &str) -> Result<WorkerRecord, String> {
         self.update_worktree_flag(worker_id, |w| w.merged = true)
     }
+
+    /// Record the branch tip that was merged so `worktree_clean(force=false)` only
+    /// flags commits created *after* the merge (works for squash and cherry-pick too).
+    pub(crate) fn record_worktree_merge_ref(&self, worker_id: &str, branch_head: &str) {
+        if let Ok((_, wt)) = self.read_worker_worktree(worker_id, None) {
+            record_merged_branch_tip(Path::new(&wt.repo_root), worker_id, branch_head);
+        }
+    }
 }
 
 pub(super) fn cleanup_opt_worktree(wt: &Option<WorkerWorktree>) {
@@ -276,12 +292,102 @@ pub(super) fn git_create_worktree(
 }
 
 pub(super) fn git_cleanup_worktree_raw(repo_root: &str, worktree_path: &str, branch: &str) -> Result<(), String> {
+    let wt_path = Path::new(worktree_path);
+    if worktree_path.trim().is_empty() || !wt_path.is_absolute() {
+        return Err(format!("refusing to clean worktree with non-absolute path '{worktree_path}'"));
+    }
+    let repo_canon = clean_path_buf(Path::new(repo_root));
+    let wt_canon = clean_path_buf(wt_path);
+    if norm_path_key(&repo_canon) == norm_path_key(&wt_canon) {
+        return Err(format!("refusing to clean main repository directory '{worktree_path}'"));
+    }
+    if wt_path.parent().and_then(Path::file_name).is_none() {
+        return Err(format!("refusing to clean worktree at filesystem root '{worktree_path}'"));
+    }
     let opts = RemoveOptions {
         force: true,
         delete_branch: true,
         allowed_branch_prefixes: vec!["mt-worker/".into()],
     };
-    remove_worktree(Path::new(repo_root), Path::new(worktree_path), Some(branch), &opts)
+    remove_worktree(Path::new(repo_root), wt_path, Some(branch), &opts)
+}
+
+fn git_cleanup_worktree_in_root(
+    repo_root: &str,
+    worktree_path: &str,
+    branch: &str,
+    worktrees_root: &Path,
+) -> Result<(), String> {
+    verify_worktree_removal_target(worktrees_root, Path::new(repo_root), Path::new(worktree_path))?;
+    git_cleanup_worktree_raw(repo_root, worktree_path, branch)
+}
+
+/// Ref `refs/mt/worktree-merged/<worker>` records the branch tip that was merged,
+/// so `worktree_clean(force=false)` can tell post-merge commits apart from a squash/cherry-pick.
+pub(super) fn record_merged_branch_tip(repo_root: &Path, worker_id: &str, branch_head: &str) {
+    if branch_head.trim().is_empty() {
+        return;
+    }
+    let ref_name = merged_branch_ref_name(worker_id);
+    let _ = run_git(repo_root, &["update-ref", &ref_name, branch_head]);
+}
+
+fn merged_branch_ref_name(worker_id: &str) -> String {
+    let safe: String = worker_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    format!("refs/mt/worktree-merged/{safe}")
+}
+
+fn unsafe_clean_err(reason: &str) -> String {
+    format!(
+        "{}: {reason}",
+        crate::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER
+    )
+}
+
+fn ensure_worktree_has_no_unsaved_work(worker_id: &str, wt: &WorkerWorktree) -> Result<(), String> {
+    let wt_path = Path::new(&wt.path);
+    let repo_root = Path::new(&wt.repo_root);
+    if wt_path.exists() {
+        let status = git_stdout(wt_path, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+        if !status.trim().is_empty() {
+            return Err(unsafe_clean_err(
+                "worktree has uncommitted changes or untracked files that force cleanup would permanently delete",
+            ));
+        }
+    }
+    let branch = wt.branch.trim();
+    if branch.is_empty() || !branch_exists(repo_root, branch) {
+        return Ok(());
+    }
+    let ref_name = merged_branch_ref_name(worker_id);
+    if let Ok(recorded) = git_stdout(repo_root, &["rev-parse", "--verify", "--quiet", &ref_name]) {
+        let recorded = recorded.trim();
+        if !recorded.is_empty() {
+            let count = git_stdout(repo_root, &["rev-list", "--count", &format!("{recorded}..{branch}")])?;
+            if count.trim().parse::<usize>().unwrap_or(1) > 0 {
+                return Err(unsafe_clean_err(
+                    "worker branch has new commits made after it was merged that are not in the main repository yet",
+                ));
+            }
+            return Ok(());
+        }
+    }
+    if run_git(repo_root, &["merge-base", "--is-ancestor", branch, "HEAD"])
+        .is_ok_and(|o| o.status.success())
+    {
+        return Ok(());
+    }
+    if let Ok(cherry) = git_stdout(repo_root, &["cherry", "HEAD", branch]) {
+        if !cherry.lines().any(|line| line.starts_with('+')) {
+            return Ok(());
+        }
+    }
+    Err(unsafe_clean_err(
+        "worker branch has commits that are not merged into the main repository HEAD",
+    ))
 }
 
 fn git_worktree_diff(worker_id: &str, wt: &WorkerWorktree) -> Result<WorktreeDiffSnapshot, String> {
@@ -301,7 +407,7 @@ fn git_worktree_diff(worker_id: &str, wt: &WorkerWorktree) -> Result<WorktreeDif
             changed_files.push(p.to_string());
         }
     };
-    if let Ok(names) = git_stdout(wt_path, &["diff", "--name-only", &wt.base_commit]) {
+    if let Ok(names) = git_stdout(wt_path, &["-c", "diff.mnemonicPrefix=false", "diff", "--name-only", &wt.base_commit]) {
         names.lines().for_each(&mut push_unique);
     }
     let mut untracked = Vec::new();
@@ -311,12 +417,12 @@ fn git_worktree_diff(worker_id: &str, wt: &WorkerWorktree) -> Result<WorktreeDif
             untracked.push(line.to_string());
         }
     }
-    let mut stat = git_stdout(wt_path, &["diff", "--stat", &wt.base_commit]).unwrap_or_default().trim_end().to_string();
+    let mut stat = git_stdout(wt_path, &["-c", "diff.mnemonicPrefix=false", "diff", "--stat", &wt.base_commit]).unwrap_or_default().trim_end().to_string();
     if !untracked.is_empty() {
         if !stat.is_empty() { stat.push('\n'); }
         stat.push_str(&format!("Untracked files ({}): {}", untracked.len(), untracked.join(", ")));
     }
-    let mut diff = git_stdout(wt_path, &["diff", &wt.base_commit]).unwrap_or_default();
+    let mut diff = git_stdout(wt_path, &["-c", "diff.mnemonicPrefix=false", "diff", &wt.base_commit]).unwrap_or_default();
     for file in &untracked {
         if diff.len() >= MAX_WORKTREE_DIFF_BYTES { break; }
         if let Ok(preview) = crate::review::snapshot::read_untracked_bounded(&wt_path.join(file)) {
@@ -386,7 +492,7 @@ fn git_worktree_merge(
     if merge_out.status.success() {
         return Ok((true, "merge-no-ff".into(), format!("Merged {} ({ahead} commit(s)) into current branch.", wt.branch), Vec::new()));
     }
-    let conflicts: Vec<String> = git_stdout(repo_root, &["diff", "--name-only", "--diff-filter=U"])
+    let conflicts: Vec<String> = git_stdout(repo_root, &["-c", "diff.mnemonicPrefix=false", "diff", "--name-only", "--diff-filter=U"])
         .unwrap_or_default().lines().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect();
     let _ = run_git(repo_root, &["merge", "--abort"]);
     let stderr = String::from_utf8_lossy(&merge_out.stderr).trim().to_string();
@@ -460,4 +566,121 @@ fn remove_candidate_worktree(repo_root: Option<&Path>, path: &Path, include_dirt
         }
     }
     fs::remove_dir_all(path).map_err(|e| format!("failed to remove worktree directory {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod worktree_clean_tests {
+    use std::fs;
+
+    use super::*;
+    use crate::review::merge_tests::{
+        finish_worker, git_ok, init_repo, merge_req, spawn_worker, start_service, temp_dir,
+    };
+    use crate::review::{merge_worktree_with_service, MergeStrategy};
+
+    fn branch_present(repo: &Path, branch: &str) -> bool {
+        branch_exists(repo, branch)
+    }
+
+    #[test]
+    fn worktree_clean_force_false_refuses_dirty_and_post_merge_commits() {
+        let repo = init_repo("c2-dirty");
+        let (svc, data) = start_service(&repo, "c2-dirty-data");
+
+        // Worker 1: merged cleanly, then worktree gains uncommitted files.
+        let (w1, wt1, tab1) = spawn_worker(&svc, "dirty after merge");
+        fs::write(wt1.join("w1.txt"), "one\n").unwrap();
+        git_ok(&wt1, &["add", "w1.txt"]);
+        git_ok(&wt1, &["commit", "-m", "w1 change"]);
+        finish_worker(&svc, &tab1);
+        let out1 = merge_worktree_with_service(&svc, &merge_req(&w1, MergeStrategy::MergeNoFf, false)).unwrap();
+        assert!(matches!(out1, crate::review::MergeOutcome::Merged { .. }), "w1 merge failed: {out1:?}");
+        let branch1 = svc.list_all_workers().into_iter().find(|w| w.id == w1).unwrap()
+            .worktree.unwrap().branch;
+
+        fs::write(wt1.join("dirty_after.txt"), "uncommitted new file\n").unwrap();
+        let err1 = svc.worktree_clean(&w1, false).expect_err("dirty merged worktree must not be force-deleted with force=false");
+        assert!(err1.contains(crate::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER), "expected marker: {err1}");
+        assert!(wt1.exists() && branch_present(&repo, &branch1), "nothing deleted on refused clean");
+        // Explicit force=true after confirmation still works.
+        svc.worktree_clean(&w1, true).unwrap();
+        assert!(!wt1.exists() && !branch_present(&repo, &branch1));
+
+        // Worker 2: merged cleanly, then new commits appear on worker branch.
+        let (w2, wt2, tab2) = spawn_worker(&svc, "new commits after merge");
+        fs::write(wt2.join("w2.txt"), "two\n").unwrap();
+        git_ok(&wt2, &["add", "w2.txt"]);
+        git_ok(&wt2, &["commit", "-m", "w2 change"]);
+        finish_worker(&svc, &tab2);
+        let out2 = merge_worktree_with_service(&svc, &merge_req(&w2, MergeStrategy::MergeNoFf, false)).unwrap();
+        assert!(matches!(out2, crate::review::MergeOutcome::Merged { .. }), "w2 merge failed: {out2:?}");
+        let branch2 = svc.list_all_workers().into_iter().find(|w| w.id == w2).unwrap()
+            .worktree.unwrap().branch;
+
+        fs::write(wt2.join("post_merge_commit.txt"), "new work\n").unwrap();
+        git_ok(&wt2, &["add", "post_merge_commit.txt"]);
+        git_ok(&wt2, &["commit", "-m", "new commit after merge"]);
+
+        let err2 = svc.worktree_clean(&w2, false).expect_err("post-merge commits must not be silently deleted with force=false");
+        assert!(err2.contains(crate::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER), "expected marker: {err2}");
+        assert!(branch_present(&repo, &branch2) && wt2.join("post_merge_commit.txt").exists());
+        svc.worktree_clean(&w2, true).unwrap();
+        assert!(!wt2.exists() && !branch_present(&repo, &branch2));
+
+        svc.shutdown();
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn worktree_clean_enforces_worktrees_dir_containment_and_active_guard() {
+        let repo = init_repo("c8-contain");
+        let (svc, data) = start_service(&repo, "c8-contain-data");
+        let (wid, wt, tab) = spawn_worker(&svc, "containment worker");
+        finish_worker(&svc, &tab);
+
+        let outside = temp_dir("outside-precious");
+        fs::write(outside.join("keep.txt"), "do not delete\n").unwrap();
+        let branch = svc.list_all_workers().into_iter().find(|w| w.id == wid).unwrap()
+            .worktree.as_ref().unwrap().branch.clone();
+
+        let tamper_path = |new_path: &Path| {
+            let mut reg = svc.registry.lock_or_recover();
+            reg.workers.get_mut(&wid).unwrap().worktree.as_mut().unwrap().path =
+                new_path.to_string_lossy().to_string();
+        };
+
+        // Outside worktrees_dir.
+        tamper_path(&outside);
+        assert!(svc.worktree_clean(&wid, true).is_err(), "outside path must be refused");
+        assert!(outside.join("keep.txt").exists());
+        assert!(branch_present(&repo, &branch));
+
+        // Main repository itself.
+        tamper_path(&repo);
+        assert!(svc.worktree_clean(&wid, true).is_err(), "repo_root path must be refused");
+        assert!(repo.join("base.txt").exists());
+        assert!(branch_present(&repo, &branch));
+
+        // worktrees_dir root itself.
+        tamper_path(&svc.worktrees_dir);
+        assert!(svc.worktree_clean(&wid, true).is_err(), "worktrees root itself must be refused");
+        assert!(svc.worktrees_dir.exists());
+
+        // Restore real path, then mark worker active: both force=false and force=true refused.
+        tamper_path(&wt);
+        {
+            let mut reg = svc.registry.lock_or_recover();
+            reg.workers.get_mut(&wid).unwrap().status = super::super::types::WorkerStatus::Running;
+        }
+        let active_err = svc.worktree_clean(&wid, true).expect_err("active worker cannot be force-cleaned");
+        assert!(active_err.contains("active"), "error should mention active worker: {active_err}");
+        assert!(wt.exists());
+        assert!(svc.worktree_clean(&wid, false).is_err());
+
+        svc.shutdown();
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

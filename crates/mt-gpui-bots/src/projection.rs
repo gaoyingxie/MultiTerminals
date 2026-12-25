@@ -541,9 +541,7 @@ fn project_thread(
     live_workers: &[BotWorker],
     thread_activity: &BTreeMap<String, ThreadActivity>,
 ) -> ProjectedBotThread {
-    let is_main = is_main_id(main_id, session)
-        || bot.is_main_session(&session.id)
-        || bot.is_main_session(&session.session_id);
+    let is_main = !session.archived && (is_main_id(main_id, session) || bot.is_main_session(&session.id) || bot.is_main_session(&session.session_id));
     let worker_status = session.worker_status.clone().or_else(|| {
         (session.source == BotSessionSource::Task)
             .then(|| matching_worker_for_session(session, live_workers).map(|w| w.status.clone()))
@@ -911,5 +909,58 @@ mod tests {
             assert!(row.is_history, "history remains traceable for {hidden}");
             assert_eq!(row.dot, ThreadDotKind::Failed);
         }
+    }
+
+    #[test]
+    fn reset_main_with_archived_same_title_and_task_child_projects_single_active_main() {
+        let mut state = BotsUiState::new(fixture_snapshot());
+        let new_main_id;
+        let old_main_id = "bsess_old_main".to_string();
+        let task_id = "orch-wrk-task-child".to_string();
+        {
+            let bot = state.snapshot.bots.iter_mut().find(|b| b.id == "bot_alpha").unwrap();
+            let mut old = make_session("bsess_old_main", "Main", BotSessionSource::Chat, true, None, None, 90);
+            old.created_at = 10;
+            old.updated_at = 90;
+            let mut new = make_session("bsess_new_main", "Main", BotSessionSource::Chat, false, None, None, 100);
+            new.created_at = 100;
+            new_main_id = new.id.clone();
+            let mut task = make_session(
+                &task_id,
+                "修复 MultiTerminals GPUI 聊天页",
+                BotSessionSource::Task,
+                false,
+                Some("wrk-task-child"),
+                Some("running"),
+                80,
+            );
+            task.created_at = 80;
+            task.parent_session_id = Some("sess-bsess_old_main".into());
+            bot.sessions = vec![old, new, task];
+            bot.main_session_id = Some(new_main_id.clone());
+            bot.active_session_id = Some(new_main_id.clone());
+        }
+        let bot = state.selected_bot().unwrap().clone();
+        assert_eq!(bot.main_session_id_resolved(), Some(new_main_id.as_str()));
+        assert_eq!(bot.main_session().map(|s| s.id.as_str()), Some(new_main_id.as_str()));
+        let proj = BotThreadProjection::for_bot(&state, "bot_alpha", 1000).unwrap();
+        let sidebar: Vec<&str> = proj.sidebar_threads.iter().map(|t| t.session.id.as_str()).collect();
+        let tabs: Vec<&str> = proj.tab_threads.iter().map(|t| t.session.id.as_str()).collect();
+        assert_eq!(sidebar, vec![new_main_id.as_str(), task_id.as_str()]);
+        assert_eq!(tabs, vec![new_main_id.as_str(), task_id.as_str()]);
+        assert_eq!(proj.active_session_id.as_deref(), Some(new_main_id.as_str()));
+        assert!(proj.sidebar_threads[0].is_main);
+        assert_eq!(proj.sidebar_threads[1].display_title, "修复 MultiTerminals GPUI 聊天页");
+        assert!(proj.tab_threads.iter().all(|t| t.session.id != old_main_id));
+        let archived = proj
+            .all_visible
+            .iter()
+            .find(|t| t.session.id == old_main_id)
+            .expect("archived old Main stays in history source");
+        assert!(archived.session.archived);
+        assert!(archived.is_history);
+        assert!(!archived.is_main);
+        let history = state.bot_history_entries("bot_alpha", 1000);
+        assert!(history.iter().any(|e| e.thread_id == old_main_id && e.archived));
     }
 }

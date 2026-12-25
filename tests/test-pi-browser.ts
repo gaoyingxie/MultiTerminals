@@ -18,11 +18,24 @@ import piBrowser, { buildBrowserGuidance } from '../extensions/pi-browser.ts'
 
 {
   const prevCmd = process.env.MT_BROWSER_CMD
+  const prevOpen = process.env.MT_BROWSER_OPEN
   const prevBot = process.env.MT_BOT_ID
   try {
     process.env.MT_BROWSER_CMD = 'node "mt-browser.mjs"'
     delete process.env.MT_BOT_ID
-    let registered: ((event: { systemPrompt: string }) => { systemPrompt: string } | undefined) | null = null
+    delete process.env.MT_BROWSER_OPEN
+
+    // Closed browser: extension registers no prompt and costs zero prompt tax.
+    let closedRegistered = false
+    piBrowser({
+      on() {
+        closedRegistered = true
+      },
+    })
+    assert.equal(closedRegistered, false)
+
+    process.env.MT_BROWSER_OPEN = '1'
+    let registered: ((event: { systemPrompt: string }, ctx?: unknown) => { systemPrompt: string } | undefined) | null = null
     piBrowser({
       on(event: string, fn: (e: { systemPrompt: string }) => { systemPrompt: string } | undefined) {
         if (event === 'before_agent_start') registered = fn
@@ -37,6 +50,8 @@ import piBrowser, { buildBrowserGuidance } from '../extensions/pi-browser.ts'
   } finally {
     if (prevCmd === undefined) delete process.env.MT_BROWSER_CMD
     else process.env.MT_BROWSER_CMD = prevCmd
+    if (prevOpen === undefined) delete process.env.MT_BROWSER_OPEN
+    else process.env.MT_BROWSER_OPEN = prevOpen
     if (prevBot === undefined) delete process.env.MT_BOT_ID
     else process.env.MT_BOT_ID = prevBot
   }

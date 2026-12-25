@@ -27,6 +27,9 @@ pub struct MergePanelState {
     pub outcome: Option<MergeOutcome>,
     pub error: Option<String>,
     pub clean_notice: Option<String>,
+    /// Reason reported by the backend when non-forced cleanup found uncommitted or
+    /// unmerged work; non-`None` renders an inline confirmation bar before `force=true`.
+    pub clean_force_confirm: Option<String>,
 }
 
 impl Default for MergePanelState {
@@ -41,6 +44,7 @@ impl Default for MergePanelState {
             outcome: None,
             error: None,
             clean_notice: None,
+            clean_force_confirm: None,
         }
     }
 }
@@ -371,6 +375,81 @@ pub(super) fn render_merge_panel(
     box_el.into_any_element()
 }
 
+/// Render an inline warning confirmation bar before a forced worktree cleanup.
+pub(super) fn render_clean_force_confirm_banner(
+    theme: &GraphiteTheme,
+    reason: &str,
+    busy: bool,
+    cx: &mut Context<ReviewView>,
+) -> AnyElement {
+    let clean_detail = reason
+        .split(mt_core::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER)
+        .nth(1)
+        .map(str::trim)
+        .unwrap_or(reason)
+        .trim_start_matches(':')
+        .trim()
+        .to_string();
+    h_stack(10.)
+        .flex_none()
+        .justify_between()
+        .flex_wrap()
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(theme.warn.with_alpha(0.45).to_hsla())
+        .bg(theme.warn.with_alpha(0.10).to_hsla())
+        .child(
+            v_stack(2.)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(theme.type_scale.small))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.warn.to_hsla())
+                        .child(
+                            "Worktree has uncommitted changes or unmerged new commits. Force cleanup will permanently delete this content.",
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.type_scale.micro))
+                        .text_color(theme.fg_dim.to_hsla())
+                        .child(clean_detail),
+                ),
+        )
+        .child(
+            h_stack(6.)
+                .flex_none()
+                .child(
+                    Button::new(*theme, "review-clean-confirm-cancel", "Cancel")
+                        .ghost()
+                        .xs()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.cancel_clean_confirmation(cx);
+                        })),
+                )
+                .child(
+                    Button::new(
+                        *theme,
+                        "review-clean-confirm-force",
+                        if busy { "Cleaning…" } else { "Force clean worktree" },
+                    )
+                    .primary()
+                    .xs()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.confirm_force_clean_worktree(cx);
+                    })),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Render an explicit error panel when the user invokes Merge while the review snapshot is unavailable.
 pub(super) fn render_merge_unavailable_panel(
     theme: &GraphiteTheme,
@@ -421,7 +500,7 @@ pub(super) fn render_merge_unavailable_panel(
         .into_any_element()
 }
 
-fn render_merge_error_box(theme: &GraphiteTheme, err: &str) -> AnyElement {
+pub(super) fn render_merge_error_box(theme: &GraphiteTheme, err: &str) -> AnyElement {
     v_stack(4.)
         .px(px(10.))
         .py(px(8.))

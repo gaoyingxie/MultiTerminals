@@ -10,8 +10,14 @@ use mt_host::crypto_rand::{constant_time_eq, random_hex};
 use mt_plugin_pptx_reviewer::normalize_path_key;
 use serde_json::{json, Value};
 
-/// Maximum incoming WebView IPC message size (4 MiB, aligned with the comment ledger cap).
-pub const MAX_IPC_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum incoming WebView IPC message size (8 MiB: twice the 4 MiB comment
+/// ledger cap so a full 4 MiB ledger plus JSON envelope always fits).
+pub const MAX_IPC_BYTES: usize = 8 * 1024 * 1024;
+
+/// Bytes of the envelope head inspected for `token` and `id` when a payload
+/// exceeds `MAX_IPC_BYTES`, so an authenticated sender gets an immediate error
+/// reply instead of hanging until the 30 s bridge timeout.
+const OVERSIZE_HEAD_SCAN_BYTES: usize = 64 * 1024;
 
 /// Allowed editor-to-host RPC method names.
 pub const ALLOWED_RPC_METHODS: [&str; 5] = [
@@ -163,15 +169,76 @@ pub enum ParsedIpc {
     DropSilent,
 }
 
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Extract a top-level JSON string field from the leading bytes of an envelope
+/// by streaming a single `String` value after `"key":` (handles escapes/UTF-8).
+fn extract_head_field(head: &[u8], key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0usize;
+    while from < head.len() {
+        let rel = find_subslice(&head[from..], needle.as_bytes())?;
+        let mut pos = from + rel + needle.len();
+        while head.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        if head.get(pos) == Some(&b':') {
+            pos += 1;
+            while head.get(pos).is_some_and(|b| b.is_ascii_whitespace()) {
+                pos += 1;
+            }
+            let tail = head.get(pos..)?;
+            let max_len = tail.len().min(4096);
+            let mut de = serde_json::Deserializer::from_slice(&tail[..max_len]);
+            return serde::Deserialize::deserialize(&mut de).ok();
+        }
+        from += rel + needle.len();
+    }
+    None
+}
+
+/// For an oversized payload whose head carries the matching session `token` and a
+/// valid request `id`, return the id so the caller can reject immediately rather
+/// than dropping the message and forcing a 30 s client timeout.
+fn oversized_ipc_request_id(raw: &str, expected_token: &str) -> Option<String> {
+    let mut end = OVERSIZE_HEAD_SCAN_BYTES.min(raw.len());
+    while !raw.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let head = raw[..end].as_bytes();
+    let token: String = extract_head_field(head, "token")?;
+    if !verify_token(&token, expected_token) {
+        return None;
+    }
+    let id: String = extract_head_field(head, "id")?;
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Validate and parse one incoming WebView IPC payload against `expected_token`.
 pub fn parse_ipc_message(raw: &str, expected_token: &str) -> ParsedIpc {
     if expected_token.is_empty() {
         return ParsedIpc::DropSilent;
     }
     if raw.len() > MAX_IPC_BYTES {
-        // Attempt lightweight token + id extraction only if feasible; oversized payloads
-        // cannot be trusted to parse in full, so reject if we can't verify the token safely.
-        return ParsedIpc::DropSilent;
+        return match oversized_ipc_request_id(raw, expected_token) {
+            Some(id) => ParsedIpc::Rejected {
+                id,
+                message: format!(
+                    "Reviewer request exceeds the maximum message size of {} MiB",
+                    MAX_IPC_BYTES / (1024 * 1024)
+                ),
+            },
+            None => ParsedIpc::DropSilent,
+        };
     }
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(raw) else {
         return ParsedIpc::DropSilent;
@@ -265,6 +332,68 @@ pub struct DocumentSnapshot {
     pub modified: Option<SystemTime>,
 }
 
+/// Grace period during which `saveComments` from a just-replaced editor page
+/// (old session token) is still accepted after switching to another file.
+pub const RETIRED_TOKEN_TTL_SECS: u64 = 30;
+const MAX_RETIRED_TOKENS: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct RetiredSession {
+    pub token: String,
+    pub path: PathBuf,
+    pub expires_at: std::time::Instant,
+}
+
+/// Bounded, expiring registry of recently replaced `(token, path)` sessions.
+///
+/// Only `saveComments` is accepted from a retired token, and it is dispatched with
+/// the retired file's `path` so a late or `pagehide` save from file A always writes
+/// to A's ledger and can never run against B's open context.
+#[derive(Debug, Default, Clone)]
+pub struct RetiredTokenRegistry {
+    sessions: Vec<RetiredSession>,
+}
+
+impl RetiredTokenRegistry {
+    pub fn retire(&mut self, token: &str, path: PathBuf, now: std::time::Instant) {
+        if token.is_empty() {
+            return;
+        }
+        self.sessions
+            .retain(|s| s.expires_at > now && s.token != token);
+        self.sessions.push(RetiredSession {
+            token: token.to_string(),
+            path,
+            expires_at: now + std::time::Duration::from_secs(RETIRED_TOKEN_TTL_SECS),
+        });
+        while self.sessions.len() > MAX_RETIRED_TOKENS {
+            self.sessions.remove(0);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.sessions.clear();
+    }
+
+    pub fn parse_save_from_retired(
+        &self,
+        raw: &str,
+        now: std::time::Instant,
+    ) -> Option<(String, PathBuf, Value)> {
+        for session in self.sessions.iter().rev() {
+            if session.expires_at <= now || session.token.is_empty() {
+                continue;
+            }
+            if let ParsedIpc::Valid { id, name, input } = parse_ipc_message(raw, &session.token) {
+                if name == "saveComments" {
+                    return Some((id, session.path.clone(), input));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Pure single-instance decision when [`open_or_focus`] is invoked on a live window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenDecision {
@@ -324,6 +453,14 @@ impl ReviewerState {
         build_editor_url(&self.token, self.theme, self.version)
     }
 
+    /// Whether opening `next_path` replaces the loaded file (swaps token + document)
+    /// rather than reusing the current page. Single source of truth for `plan_open`
+    /// and for pre-open save flushing.
+    pub fn would_replace(&self, next_path: &Path) -> bool {
+        let next_key = normalize_path_key(&next_path.to_string_lossy());
+        !(next_key == self.path_key && self.load_error.is_none())
+    }
+
     /// Decide whether opening `next_path` reuses the existing loaded deck or replaces it.
     pub fn plan_open(
         &mut self,
@@ -332,7 +469,7 @@ impl ReviewerState {
         next_token: impl FnOnce() -> String,
     ) -> OpenDecision {
         let next_key = normalize_path_key(&next_path.to_string_lossy());
-        if next_key == self.path_key && self.load_error.is_none() {
+        if !self.would_replace(next_path) {
             let theme_changed = self.theme != next_theme;
             self.theme = next_theme;
             return OpenDecision::Reuse { theme_changed };
@@ -436,9 +573,56 @@ mod tests {
             }
         );
 
-        // Over 4 MiB rejected safely without panicking.
+        // Oversized garbage without an authenticating envelope is dropped silently.
         let huge = "x".repeat(MAX_IPC_BYTES + 1);
         assert_eq!(parse_ipc_message(&huge, &tok), ParsedIpc::DropSilent);
+    }
+
+    #[test]
+    fn save_comments_above_old_4mib_cap_parses_and_extreme_oversize_rejects_with_id() {
+        let tok = generate_token();
+
+        // 4 MiB + 1 KiB of comment data fits comfortably under the 8 MiB IPC cap.
+        let big_text = "x".repeat(4 * 1024 * 1024 + 1024);
+        let valid_big = json!({
+            "token": tok,
+            "id": "req-big-ok",
+            "name": "saveComments",
+            "input": { "fileKey": "d:/repo::a.pptx", "comments": [{ "id": "c1", "text": big_text }] }
+        })
+        .to_string();
+        assert!(valid_big.len() > 4 * 1024 * 1024 && valid_big.len() < MAX_IPC_BYTES);
+        match parse_ipc_message(&valid_big, &tok) {
+            ParsedIpc::Valid { id, name, input } => {
+                assert_eq!(id, "req-big-ok");
+                assert_eq!(name, "saveComments");
+                assert_eq!(
+                    input["comments"][0]["text"].as_str().map(str::len),
+                    Some(4 * 1024 * 1024 + 1024)
+                );
+            }
+            other => panic!("expected Valid for >4 MiB saveComments, got {other:?}"),
+        }
+
+        // Bridge puts token and id first, so even an extreme >8 MiB payload gets an
+        // immediate Rejected reply correlated to `id` (never DropSilent -> 30 s timeout).
+        let envelope_head = format!(
+            "{{\"token\":\"{tok}\",\"id\":\"req-too-big\",\"name\":\"saveComments\",\"input\":{{\"comments\":[{{\"text\":\""
+        );
+        let extreme = format!("{envelope_head}{} }}", "y".repeat(MAX_IPC_BYTES + 4096));
+        assert!(extreme.len() > MAX_IPC_BYTES);
+        match parse_ipc_message(&extreme, &tok) {
+            ParsedIpc::Rejected { id, message } => {
+                assert_eq!(id, "req-too-big");
+                assert!(message.to_lowercase().contains("size"), "{message}");
+            }
+            other => panic!("expected Rejected for extreme oversize IPC, got {other:?}"),
+        }
+
+        // Same oversized body but forged/wrong token is still dropped silently.
+        let forged = format!("{{\"token\":\"wrong\",\"id\":\"req-evil\",\"name\":\"saveComments\",\"input\":\"" );
+        let forged = format!("{forged}{}", "z".repeat(MAX_IPC_BYTES + 100));
+        assert_eq!(parse_ipc_message(&forged, &tok), ParsedIpc::DropSilent);
     }
 
     #[test]
@@ -477,5 +661,67 @@ mod tests {
             }
         );
         assert_eq!(state.record_reload(1024, None), 2);
+    }
+
+    #[test]
+    fn retired_tokens_accept_only_old_save_comments_for_old_path_within_ttl() {
+        let t0 = std::time::Instant::now();
+        let mut registry = RetiredTokenRegistry::default();
+        let path_a = PathBuf::from(r"D:\decks\a.pptx");
+        let path_b = PathBuf::from(r"D:\decks\b.pptx");
+        let path_c = PathBuf::from(r"D:\decks\c.pptx");
+        let msg_a = json!({
+            "token": "tok-a",
+            "id": "save-a1",
+            "name": "saveComments",
+            "input": { "fileKey": "abs:d:/decks/a.pptx", "comments": [{ "id": "c1" }] }
+        })
+        .to_string();
+
+        // Before A is retired, the new file's token rejects A's late save.
+        assert_eq!(parse_ipc_message(&msg_a, "tok-b"), ParsedIpc::DropSilent);
+        registry.retire("tok-a", path_a.clone(), t0);
+
+        // After A -> B, A's `saveComments` lands with A's path (for `open_path`) and A's fileKey.
+        let (id, open_path, input) = registry
+            .parse_save_from_retired(&msg_a, t0 + std::time::Duration::from_secs(5))
+            .expect("retired save accepted");
+        assert_eq!(id, "save-a1");
+        assert_eq!(open_path, path_a);
+        assert_eq!(input["fileKey"], "abs:d:/decks/a.pptx");
+
+        // Non-save RPCs from a retired page are never accepted.
+        let send_from_old = json!({
+            "token": "tok-a", "id": "send-old", "name": "sendReview", "input": {}
+        })
+        .to_string();
+        assert!(registry
+            .parse_save_from_retired(&send_from_old, t0 + std::time::Duration::from_secs(5))
+            .is_none());
+
+        // Rapid A -> B -> C: both A and B remain savable, each bound to its own path.
+        registry.retire("tok-b", path_b.clone(), t0 + std::time::Duration::from_secs(6));
+        let msg_b = json!({
+            "token": "tok-b", "id": "save-b1", "name": "saveComments",
+            "input": { "fileKey": "abs:d:/decks/b.pptx", "comments": [] }
+        })
+        .to_string();
+        let now = t0 + std::time::Duration::from_secs(10);
+        assert_eq!(
+            registry.parse_save_from_retired(&msg_b, now).map(|(_, p, _)| p),
+            Some(path_b)
+        );
+        assert_eq!(
+            registry.parse_save_from_retired(&msg_a, now).map(|(_, p, _)| p),
+            Some(path_a.clone())
+        );
+        registry.retire("tok-c", path_c, now);
+        assert_eq!(registry.parse_save_from_retired(&msg_a, now).map(|(_, p, _)| p), Some(path_a));
+
+        // After the grace window expires, A's token is no longer accepted.
+        let expired_at = now + std::time::Duration::from_secs(RETIRED_TOKEN_TTL_SECS + 1);
+        assert!(registry.parse_save_from_retired(&msg_a, expired_at).is_none());
+        registry.clear();
+        assert!(registry.parse_save_from_retired(&msg_a, now).is_none());
     }
 }

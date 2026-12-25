@@ -15,7 +15,7 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     div, px, size, AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, Entity,
-    FontWeight, Global, IntoElement, Render, WeakEntity, Window, WindowBounds, WindowOptions,
+    FontWeight, Global, IntoElement, Render, Subscription, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::Sizable;
@@ -52,6 +52,8 @@ pub struct VisualPreviewView {
     ipc_queue: Rc<RefCell<Vec<String>>>,
     webview_error: Option<String>,
     runtime_error: Option<String>,
+    window_visible: bool,
+    _visibility_subscription: Option<Subscription>,
 }
 
 /// Open the single preview window, or update/replace its document in place.
@@ -260,6 +262,8 @@ impl VisualPreviewView {
             ipc_queue,
             webview_error: None,
             runtime_error: None,
+            window_visible: window.is_visible(),
+            _visibility_subscription: None,
         };
 
         // Drop the native WebView before the parent window is destroyed so
@@ -272,6 +276,12 @@ impl VisualPreviewView {
             }
             true
         });
+        view._visibility_subscription = Some(cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+            this.window_visible = visibility.is_visible();
+            if let Some(webview) = &this.webview {
+                webview.update(cx, |wv, _| if visibility.is_visible() { wv.show(); } else { wv.hide(); });
+            }
+        }));
 
         if let Some(document) = view.state.document() {
             let url = document.url.clone();
@@ -313,7 +323,8 @@ impl VisualPreviewView {
             .with_url(url);
 
         match WebView::build(builder, window, cx) {
-            Ok(webview) => {
+            Ok(mut webview) => {
+                if !self.window_visible { webview.hide(); }
                 self.webview = Some(cx.new(|_| webview));
                 self.webview_error = None;
                 self.runtime_error = None;

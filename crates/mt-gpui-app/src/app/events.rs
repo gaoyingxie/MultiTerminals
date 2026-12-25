@@ -34,6 +34,55 @@ use crate::workspace::{add_project, sidebar_groups};
 use super::plugin_surface::PluginSurface;
 use super::*;
 
+/// Set of in-flight background operation keys used to ignore duplicate clicks.
+#[derive(Debug, Default)]
+pub(crate) struct PendingActionSet {
+    keys: std::collections::HashSet<String>,
+}
+
+impl PendingActionSet {
+    pub fn try_begin(&mut self, key: &str) -> bool {
+        if self.keys.contains(key) {
+            return false;
+        }
+        self.keys.insert(key.to_string());
+        true
+    }
+
+    pub fn finish(&mut self, key: &str) {
+        self.keys.remove(key);
+    }
+
+    #[cfg(test)]
+    pub fn is_pending(&self, key: &str) -> bool {
+        self.keys.contains(key)
+    }
+}
+
+/// Shared resume gate for review feedback and conflict feedback: only blocks
+/// automatic dispatch when the worker is known-finished and the caller has not
+/// confirmed waking it up.
+pub(crate) fn review_resume_needs_confirmation(worker_active: Option<bool>, confirmed_resume: bool) -> bool {
+    !confirmed_resume && worker_active == Some(false)
+}
+
+/// Pure decision + parameter builder for sending conflict feedback to a worker.
+/// Returns `None` when resume confirmation is required first (caller must not
+/// send anything yet); otherwise `(prompt, comment_count, clear_comments=false)`.
+pub(crate) fn conflict_feedback_dispatch_plan(
+    worker_id: &str,
+    conflicts: &[String],
+    target_branch: Option<&str>,
+    worker_active: Option<bool>,
+    confirmed_resume: bool,
+) -> Option<(String, usize, bool)> {
+    if review_resume_needs_confirmation(worker_active, confirmed_resume) {
+        return None;
+    }
+    let prompt = mt_core::review::format_conflict_prompt(worker_id, conflicts, target_branch);
+    Some((prompt, conflicts.len(), false))
+}
+
 fn format_file_label(path: &str, line: Option<i64>, column: Option<i64>) -> String {
     match (line, column) {
         (Some(l), Some(c)) => format!("{path}:{l}:{c}"),
@@ -64,6 +113,42 @@ impl AppView {
             let _ = sender.send(AppMessage::OrchOutcome(Box::new(f())));
         }));
         true
+    }
+
+    /// Run a blocking orchestration RPC on `cx.background_executor()` and apply
+    /// its result back on the foreground view via a `WeakEntity`. Duplicate
+    /// clicks sharing `key` are ignored until the in-flight task finishes.
+    fn run_orch_ui_task<T, F, U>(
+        &mut self,
+        key: String,
+        working_status: Option<String>,
+        run: F,
+        apply: U,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        U: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        if !self.orch_pending_actions.try_begin(&key) {
+            self.status = "Orchestration action is already in progress…".to_string();
+            cx.notify();
+            return;
+        }
+        if let Some(msg) = working_status {
+            self.status = msg;
+        }
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { run() });
+        cx.spawn(async move |this, cx| {
+            let out = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.orch_pending_actions.finish(&key);
+                apply(view, out, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_worker_review(&mut self, worker_id: &str, cx: &mut Context<Self>) {
@@ -227,7 +312,7 @@ impl AppView {
                     .read(cx)
                     .worker(worker_id)
                     .map(|w| w.status.is_active());
-                if !confirmed_resume && worker_active == Some(false) {
+                if review_resume_needs_confirmation(worker_active, confirmed_resume) {
                     self.review
                         .update(cx, |view, cx| view.require_resume_confirmation(cx));
                     return;
@@ -280,12 +365,86 @@ impl AppView {
         target_branch: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let prompt = mt_core::review::format_conflict_prompt(
-            &worker_id,
-            &conflicts,
-            target_branch.as_deref(),
+        self.request_or_dispatch_conflict_feedback(
+            PendingConflictFeedback { target, worker_id, conflicts, target_branch },
+            false,
+            cx,
         );
-        self.dispatch_worker_feedback(target, worker_id, prompt, conflicts.len(), false, cx);
+    }
+
+    pub(super) fn confirm_pending_conflict_feedback(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_conflict_feedback.take() else { return; };
+        self.request_or_dispatch_conflict_feedback(pending, true, cx);
+    }
+
+    fn request_or_dispatch_conflict_feedback(
+        &mut self,
+        pending: PendingConflictFeedback,
+        confirmed_resume: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let worker_active = self
+            .orch
+            .read(cx)
+            .worker(&pending.worker_id)
+            .map(|w| w.status.is_active());
+        if let Some(plan) = conflict_feedback_dispatch_plan(
+            &pending.worker_id,
+            &pending.conflicts,
+            pending.target_branch.as_deref(),
+            worker_active,
+            confirmed_resume,
+        ) {
+            self.pending_conflict_feedback = None;
+            let (prompt, count, clear_comments) = plan;
+            self.dispatch_worker_feedback(
+                pending.target,
+                pending.worker_id,
+                prompt,
+                count,
+                clear_comments,
+                cx,
+            );
+            return;
+        }
+        self.prompt_for_conflict_resume_confirmation(pending, cx);
+    }
+
+    fn prompt_for_conflict_resume_confirmation(
+        &mut self,
+        pending: PendingConflictFeedback,
+        cx: &mut Context<Self>,
+    ) {
+        // `request_send_conflicts` set `sending_feedback = true`. Clear that
+        // flag and the inline resume bar (its confirm button dispatches
+        // `SendFeedback` for inline comments, which also requires non-empty
+        // comments); ask via the shell's modal instead, which confirms back
+        // into conflict dispatch.
+        self.review.update(cx, |view, cx| {
+            view.require_resume_confirmation(cx);
+            for _ in 0..2 {
+                if !view.state().pending_resume_feedback {
+                    break;
+                }
+                view.dismiss_inline_panel(cx);
+            }
+        });
+        let count = pending.conflicts.len();
+        self.status = format!(
+            "Worker {} has finished; confirm to wake it for conflict feedback",
+            pending.worker_id
+        );
+        self.confirm_dialog = Some(ConfirmDialog {
+            title: "Resume finished worker?".to_string(),
+            note: format!(
+                "Worker {} has finished. Sending conflict feedback will wake it up again and use tokens. Send {count} conflict item(s) to it now?",
+                pending.worker_id
+            ),
+            confirm_label: "Send & Resume".to_string(),
+            action: ConfirmAction::SendConflictFeedback,
+        });
+        self.pending_conflict_feedback = Some(pending);
+        cx.notify();
     }
 
     fn dispatch_worker_feedback(
@@ -535,11 +694,14 @@ impl AppView {
             }
             AppMessage::OrchUpdate(update) => {
                 self.orch.update(cx, |ui, cx| {
-                    ui.apply_host_update(&update);
+                    ui.apply_host_update_live(&update, cx);
                     cx.notify();
                 });
             }
             AppMessage::OrchOutcome(outcome) => {
+                if let OrchOutcome::Resume { worker_id, .. } = &*outcome {
+                    self.orch_pending_actions.finish(&format!("resume:{worker_id}"));
+                }
                 self.orch.update(cx, |ui, _| match *outcome {
                     OrchOutcome::Stop { result } => ui.apply_stop_result(result),
                     OrchOutcome::StopAll { stopped } => ui.apply_stop_all_result(stopped),
@@ -647,7 +809,7 @@ impl AppView {
                             }
                         });
                         if should_sync {
-                            self.orch.update(cx, |ui, cx| ui.sync(cx));
+                            self.orch.update(cx, |ui, cx| ui.request_refresh(cx));
                         }
                     }
                     Err(err) => {
@@ -889,35 +1051,86 @@ impl AppView {
             OrchestrationUiAction::OpenSummary { session_id } => self.status = format!("Workers summary for {session_id}"),
             OrchestrationUiAction::OpenWorktreePath { path, .. } => self.open_path_status(&path),
             OrchestrationUiAction::StopWorker { worker_id } => {
-                let result = mt_core::orchestration::stop_worker(&worker_id);
-                self.status = match &result {
-                    Ok(w) => format!("Stopped {}", w.title),
-                    Err(e) => format!("Stop worker failed: {e}"),
-                };
-                self.orch.update(cx, |ui, _| ui.apply_stop_result(result));
+                let key = format!("stop:{worker_id}");
+                self.run_orch_ui_task(
+                    key,
+                    Some(format!("Stopping worker {worker_id}…")),
+                    move || mt_core::orchestration::stop_worker(&worker_id),
+                    |view, result, cx| {
+                        view.status = match &result {
+                            Ok(w) => format!("Stopped {}", w.title),
+                            Err(e) => format!("Stop worker failed: {e}"),
+                        };
+                        view.orch.update(cx, |ui, cx| {
+                            ui.apply_stop_result(result);
+                            ui.request_refresh(cx);
+                        });
+                    },
+                    cx,
+                );
             }
             OrchestrationUiAction::StopAll { parent_session_id } => {
-                let stopped = mt_core::orchestration::stop_all(&parent_session_id);
-                self.status = format!("Stopped {} worker(s)", stopped.len());
-                self.orch.update(cx, |ui, _| ui.apply_stop_all_result(stopped));
+                let key = format!("stop_all:{parent_session_id}");
+                self.run_orch_ui_task(
+                    key,
+                    Some("Stopping all workers…".to_string()),
+                    move || mt_core::orchestration::stop_all(&parent_session_id),
+                    |view, stopped, cx| {
+                        view.status = format!("Stopped {} worker(s)", stopped.len());
+                        view.orch.update(cx, |ui, cx| {
+                            ui.apply_stop_all_result(stopped);
+                            ui.request_refresh(cx);
+                        });
+                    },
+                    cx,
+                );
             }
             OrchestrationUiAction::CloseGroup { worker_ids, .. } => {
-                let closed = mt_core::orchestration::close_workers(&worker_ids);
-                self.orch.update(cx, |ui, cx| ui.sync(cx));
-                self.sync_bot_workers(cx);
-                self.status = format!("Closed {closed} worker(s)");
+                self.run_orch_ui_task(
+                    "close_group".to_string(),
+                    Some("Closing workers…".to_string()),
+                    move || mt_core::orchestration::close_workers(&worker_ids),
+                    |view, closed, cx| {
+                        view.status = format!("Closed {closed} worker(s)");
+                        view.orch.update(cx, |ui, cx| ui.request_refresh(cx));
+                        view.sync_bot_workers(cx);
+                    },
+                    cx,
+                );
             }
             OrchestrationUiAction::ResumeWorker { worker_id } => {
-                let ok = self.spawn_orch_outcome(move || {
-                    let result = mt_core::orchestration::resume_worker(&worker_id, None);
-                    OrchOutcome::Resume { worker_id, result }
-                });
-                self.status = if ok { "Resuming worker…" } else { "Resume failed: background runtime is unavailable" }.to_string();
+                let key = format!("resume:{worker_id}");
+                if !self.orch_pending_actions.try_begin(&key) {
+                    self.status = format!("Resume already in progress for worker {worker_id}");
+                } else {
+                    let call_id = worker_id.clone();
+                    let ok = self.spawn_orch_outcome(move || {
+                        let result = mt_core::orchestration::resume_worker(&call_id, None);
+                        OrchOutcome::Resume { worker_id: call_id, result }
+                    });
+                    self.status = if ok {
+                        "Resuming worker…".to_string()
+                    } else {
+                        self.orch_pending_actions.finish(&key);
+                        "Resume failed: background runtime is unavailable".to_string()
+                    };
+                }
             }
             OrchestrationUiAction::ResetCircuitBreaker { parent_session_id } => {
-                let changed = mt_core::orchestration::reset_circuit_breaker(&parent_session_id);
-                self.orch.update(cx, |ui, _| ui.apply_breaker_reset(&parent_session_id, changed));
-                self.status = "Reset orchestration circuit breaker".to_string();
+                let key = format!("breaker:{parent_session_id}");
+                self.run_orch_ui_task(
+                    key,
+                    Some("Resetting circuit breaker…".to_string()),
+                    move || {
+                        let changed = mt_core::orchestration::reset_circuit_breaker(&parent_session_id);
+                        (parent_session_id, changed)
+                    },
+                    |view, (parent_session_id, changed), cx| {
+                        view.orch.update(cx, |ui, _| ui.apply_breaker_reset(&parent_session_id, changed));
+                        view.status = "Reset orchestration circuit breaker".to_string();
+                    },
+                    cx,
+                );
             }
             OrchestrationUiAction::DecideGate { task_id, approved, note } => {
                 self.spawn_orch_outcome(move || OrchOutcome::Gate {
@@ -944,15 +1157,35 @@ impl AppView {
                 } else if !self.chat.update(cx, |c, cx| c.send_prompt_to_session(&parent_session_id, &formatted_prompt, cx)) {
                     self.pending_orch_prompts.push((parent_session_id.clone(), formatted_prompt));
                 }
-                let _ = mt_core::orchestration::dismiss_notices(&parent_session_id);
-                self.orch.update(cx, |ui, _| ui.confirm_notice_sent(&parent_session_id));
-                self.status = "Sent orchestration result to chat".to_string();
+                self.run_orch_ui_task(
+                    format!("dismiss:{parent_session_id}"),
+                    None,
+                    move || {
+                        let _ = mt_core::orchestration::dismiss_notices(&parent_session_id);
+                        parent_session_id
+                    },
+                    |view, parent_session_id, cx| {
+                        view.orch.update(cx, |ui, _| ui.confirm_notice_sent(&parent_session_id));
+                        view.status = "Sent orchestration result to chat".to_string();
+                    },
+                    cx,
+                );
             }
             OrchestrationUiAction::DismissNotices { parent_session_id } => {
-                let _ = mt_core::orchestration::dismiss_notices(&parent_session_id);
-                self.orch.update(cx, |ui, _| ui.confirm_notice_sent(&parent_session_id));
+                self.run_orch_ui_task(
+                    format!("dismiss:{parent_session_id}"),
+                    None,
+                    move || {
+                        let _ = mt_core::orchestration::dismiss_notices(&parent_session_id);
+                        parent_session_id
+                    },
+                    |view, parent_session_id, cx| {
+                        view.orch.update(cx, |ui, _| ui.confirm_notice_sent(&parent_session_id));
+                    },
+                    cx,
+                );
             }
-            OrchestrationUiAction::Refresh => self.orch.update(cx, |ui, cx| ui.sync(cx)),
+            OrchestrationUiAction::Refresh => self.orch.update(cx, |ui, cx| ui.request_refresh(cx)),
         }
         cx.notify();
     }
@@ -965,7 +1198,7 @@ impl AppView {
                     self.pending_bot_chat = None;
                 }
                 self.pending_bot_wakes.retain(|(_, sid)| sid != &session_id);
-                self.close_chat_session_tab(&session_id, cx);
+                self.close_bots_chat_session(&session_id, cx);
             }
             BotsViewEvent::OpenBotChat { bot_id, session_id } => {
                 self.attention.mark_read(&AttentionKey::bot(bot_id.clone()));
@@ -1024,14 +1257,35 @@ impl AppView {
             BotsViewEvent::WorkerAction { worker_id, action, .. } => self.handle_bot_worker_action(&worker_id, &action, cx),
             BotsViewEvent::OpenWorker { worker_id } => {
                 self.orch.update(cx, |ui, cx| {
-                    ui.sync(cx);
+                    ui.request_refresh(cx);
                     ui.fire_action(OrchestrationUiAction::OpenWorker { worker_id }, cx);
                 });
             }
-            BotsViewEvent::SnapshotUpdated => {}
+            BotsViewEvent::SnapshotUpdated => self.warm_bot_soul_cache(None, cx),
         }
         self.drain_bot_thread_notices(cx);
         cx.notify();
+    }
+
+    /// Preload bot `SOUL.md` persona descriptions off the UI thread into
+    /// `BotsUiState`'s shared soul cache. `chat_persona` itself only reads memory
+    /// so it never blocks on disk IO during render or event handling.
+    pub(super) fn warm_bot_soul_cache(&mut self, bot_id: Option<&str>, cx: &mut Context<Self>) {
+        let Some(bots) = self.plugins.bots.cloned() else { return };
+        let (cache, batch) = bots.read(cx).state().reserve_soul_prefetch(bot_id);
+        if batch.is_empty() {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move {
+            for (bot_id, soul_path) in batch {
+                mt_gpui_bots::BotsUiState::fill_shared_soul_file(&cache, &bot_id, &soul_path);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |_view, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn drain_bot_thread_notices(&mut self, cx: &mut Context<Self>) {
@@ -1234,20 +1488,14 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         for (id, last_title, last_status) in titles {
-            if let Some(status) = last_status {
-                self.feed_session_program_status(&id, status, cx);
-            }
-            if !last_title.trim().is_empty() {
-                self.feed_session_title(&id, &last_title, cx);
-            }
+            if let Some(status) = last_status { self.feed_session_program_status(&id, status, cx); }
+            if !last_title.trim().is_empty() { let _ = self.feed_session_title(&id, &last_title, cx); }
         }
     }
 
     fn feed_session_program_status(
-        &mut self,
-        session_id: &str,
-        converted: mt_gpui_terminal::agent_state::ProgramStatus,
-        cx: &mut Context<Self>,
+        &mut self, session_id: &str,
+        converted: mt_gpui_terminal::agent_state::ProgramStatus, cx: &mut Context<Self>,
     ) {
         if let Some(view) = self.terminals.get(session_id).map(|t| t.view.clone()) {
             view.update(cx, |v, cx| v.note_program_status(converted, cx));
@@ -1258,34 +1506,37 @@ impl AppView {
         }
     }
 
-    fn feed_session_title(&mut self, session_id: &str, raw_title: &str, cx: &mut Context<Self>) {
+    fn update_live_title(&mut self, session_id: &str, title: String) -> bool {
+        if self.live_titles.get(session_id).map(String::as_str) == Some(title.as_str()) { return false; }
+        self.live_titles.insert(session_id.to_string(), title);
+        true
+    }
+
+    fn feed_session_title(&mut self, session_id: &str, raw_title: &str, cx: &mut Context<Self>) -> bool {
         let trimmed = raw_title.trim();
-        if trimmed.is_empty() { return; }
+        if trimmed.is_empty() { return false; }
         if let Some(view) = self.terminals.get(session_id).map(|t| t.view.clone()) {
             view.update(cx, |v, cx| v.note_external_title(trimmed, cx));
             let display = view.read(cx).agent_status().label.unwrap_or_else(|| trimmed.to_string());
-            self.live_titles.insert(session_id.to_string(), display.clone());
+            let mut changed = self.update_live_title(session_id, display.clone());
             if let Some(tab) = self.terminals.get_mut(session_id) {
-                tab.title = Some(display);
+                if tab.title.as_deref() != Some(display.as_str()) { tab.title = Some(display); changed = true; }
             }
-            return;
+            return changed;
         }
+        let strip = || {
+            let s = mt_gpui_terminal::agent_state::strip_state_prefix(trimmed);
+            (!s.is_empty() && !mt_gpui_terminal::agent_state::is_shell_title(&s, None)).then_some(s)
+        };
         if let Some((prev, next)) = self.update_background_tracker(session_id, |t| t.note_title(trimmed, false)) {
-            if let Some(clean) = next.label.clone() {
-                self.live_titles.insert(session_id.to_string(), clean);
-            } else if !mt_gpui_terminal::agent_state::is_shell_title(trimmed, None) {
-                let stripped = mt_gpui_terminal::agent_state::strip_state_prefix(trimmed);
-                if !stripped.is_empty() {
-                    self.live_titles.insert(session_id.to_string(), stripped);
-                }
-            }
+            let next_title = next.label.clone().or_else(|| {
+                (!mt_gpui_terminal::agent_state::is_shell_title(trimmed, None)).then(strip).flatten()
+            });
+            let changed = next_title.is_some_and(|t| self.update_live_title(session_id, t));
             self.deliver_terminal_agent_signals(session_id, prev.as_ref(), &next, cx);
-        } else {
-            let stripped = mt_gpui_terminal::agent_state::strip_state_prefix(trimmed);
-            if !stripped.is_empty() && !mt_gpui_terminal::agent_state::is_shell_title(&stripped, None) {
-                self.live_titles.insert(session_id.to_string(), stripped);
-            }
+            return changed;
         }
+        strip().is_some_and(|t| self.update_live_title(session_id, t))
     }
 
     fn update_background_tracker<F>(
@@ -1356,11 +1607,9 @@ impl AppView {
                         self.deliver_terminal_agent_signals(&payload.id, prev.as_ref(), &next, cx);
                     }
                 }
-                if let Some(title) = payload.last_title {
-                    self.feed_session_title(&payload.id, &title, cx);
-                }
+                let title_changed = payload.last_title.is_some_and(|title| self.feed_session_title(&payload.id, &title, cx));
                 self.pty_client.ack(&payload.id, chars);
-                cx.notify();
+                if title_changed { cx.notify(); }
             }
             PtyEvent::Exit(payload) => {
                 self.background_agent_trackers.remove(&payload.id);
@@ -1508,12 +1757,13 @@ impl AppView {
     }
 
     fn build_bot_launch(
-        &self,
+        &mut self,
         bots: &Entity<BotsView>,
         ctx: &mt_gpui_bots::BotThreadContext,
         initial_prompt: Option<String>,
         cx: &mut Context<Self>,
     ) -> BotChatLaunch {
+        self.warm_bot_soul_cache(Some(&ctx.bot_id), cx);
         let persona = bots.read(cx).chat_persona(&ctx.bot_id).map(|p| mt_gpui_chat::view::ChatPersona {
             name: p.name,
             role: p.role,

@@ -181,19 +181,62 @@ pub fn execute_sta_task(task: GpuiBrowserTask, cx: &mut App) {
         } => {
             let theme = preferred_theme(cx);
             open_or_focus(url.clone(), theme, cx);
-            let deadline = Instant::now() + Duration::from_millis(wait_ms.max(100));
+            // Hard internal budget stays below the default command_timeout (8s) even
+            // when the caller explicitly passes `wait_ms == 0`.
+            let budget_ms = if wait_ms == 0 { 3_000 } else { wait_ms.clamp(100, 5_000) };
+            let deadline = Instant::now() + Duration::from_millis(budget_ms);
             cx.spawn(async move |cx| {
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
                     let done = cx.update(|cx| {
                         drain_existing_events(cx);
                         let status = snapshot_status(cx);
-                        let ready = status.open
-                            && (url.is_none() || (status.webview_ready && !status.loading));
-                        if ready || status.fallback.is_some() || Instant::now() >= deadline {
+                        if let Some(fb) = &status.fallback {
+                            let _ = reply.send(Err(format!("Browser WebView2 is unavailable: {fb}")));
+                            return true;
+                        }
+                        if !status.open {
+                            if Instant::now() >= deadline {
+                                let _ = reply.send(Err(
+                                    "Browser window did not open (window creation failed or timed out).".to_string(),
+                                ));
+                                return true;
+                            }
+                            return false;
+                        }
+                        // Window is open. For `open` without a URL, `status.open` alone suffices
+                        // (the start card intentionally has no WebView attached yet).
+                        let ready = if url.is_none() {
+                            true
+                        } else {
+                            status.webview_ready
+                                && !status.loading
+                                && status.navigation_dispatched
+                                && status.committed_url.is_some()
+                        };
+                        if ready {
                             let _ = reply.send(Ok(status));
+                            return true;
+                        }
+                        if wait_ms == 0 {
+                            // Explicit no-wait: allowed only when the navigation request
+                            // has actually been handed to WebView2 (`load_url` called).
+                            if url.is_none() || status.navigation_dispatched {
+                                let _ = reply.send(Ok(status));
+                                return true;
+                            }
+                            if Instant::now() >= deadline {
+                                let _ = reply.send(Err(
+                                    "Browser window is open but navigation request was not dispatched to WebView2 in time.".to_string(),
+                                ));
+                                return true;
+                            }
+                            return false;
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = reply.send(Err(format!(
+                                "Navigation timed out after {wait_ms} ms: page is still loading (loading={}) or not ready.",
+                                status.loading
+                            )));
                             return true;
                         }
                         false
@@ -201,6 +244,9 @@ pub fn execute_sta_task(task: GpuiBrowserTask, cx: &mut App) {
                     if done {
                         break;
                     }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
                 }
             })
             .detach();
@@ -241,10 +287,15 @@ fn snapshot_status(cx: &mut App) -> BrowserStatusSnapshot {
 }
 
 fn status_from_state(state: &BrowserState, open: bool, webview_ready: bool) -> BrowserStatusSnapshot {
+    // `url` in the bridge snapshot always reflects the committed WebView document,
+    // never the optimistic address-bar input, so policy checks cannot be fooled.
+    let committed = state.committed_url().map(ToString::to_string);
     BrowserStatusSnapshot {
         open,
         webview_ready,
-        url: state.current_url().map(ToString::to_string),
+        url: committed.clone(),
+        committed_url: committed,
+        navigation_dispatched: state.navigation_dispatched(),
         title: state.title().to_string(),
         loading: state.is_loading(),
         fallback: state.fallback().map(describe_fallback),
@@ -290,7 +341,7 @@ fn snapshot_logs(limit: usize, errors_only: bool, cx: &mut App) -> BrowserLogsSn
         .collect();
     BrowserLogsSnapshot {
         open: true,
-        url: state.current_url().map(ToString::to_string),
+        url: state.committed_url().map(ToString::to_string),
         console,
         http_errors,
     }
@@ -315,7 +366,7 @@ fn build_effects(cursor: EffectsCursor, cx: &mut App) -> ActionEffects {
     let console_delta = state.console_errors_since(cursor.last_console_id);
     let http_delta = state.http_errors_since(cursor.last_http_error_id);
     ActionEffects::from_delta(
-        state.current_url().map(ToString::to_string),
+        state.committed_url().map(ToString::to_string),
         state.title().to_string(),
         state.is_loading(),
         &console_delta,

@@ -7,7 +7,7 @@ use gpui_component::{Icon, IconName, Sizable};
 use mt_gpui_theme::{GraphiteTheme, MONO_FONT_FAMILY};
 use mt_gpui_ui::{
     h_stack, parse_avatar, resolve_avatar, tone_palette, v_stack, AvatarCircle, ButtonKind,
-    IconButton, ParsedAvatar, ResolvedAvatar, Tone,
+    IconButton, ParsedAvatar, ResolvedAvatar, Tone, EllipsisLine,
 };
 
 use super::{ChatPersona, ChatView, ChatViewEvent, ComposerPickerKind};
@@ -22,6 +22,34 @@ pub(crate) const ICON_MD: f32 = 14.0;
 /// Quiet text span at a given font size and colour.
 pub(crate) fn label(size: f32, color: Hsla, text: impl Into<SharedString>) -> gpui::Div {
     div().text_size(px(size)).text_color(color).child(text.into())
+}
+
+/// Shared collapsible header used by reasoning cards, tool runs and tools.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fold_header(
+    id: ElementId,
+    open: bool,
+    title: Option<(String, Hsla)>,
+    summary: String,
+    summary_color: Hsla,
+    meta: Option<(String, Hsla)>,
+    theme: &GraphiteTheme,
+    zoom: f32,
+) -> gpui::Stateful<gpui::Div> {
+    let (hover_bg, faint) = (theme.row_hover.to_hsla(), theme.fg_faint.to_hsla());
+    let summary_size = if title.is_some() { theme.type_scale.micro } else { theme.type_scale.small };
+    let mut header = h_stack(6.0 * zoom)
+        .id(id).w_full().min_w_0().px(px(6.0 * zoom)).py(px(4.0 * zoom)).rounded(px(5.))
+        .cursor_pointer().hover(move |s| s.bg(hover_bg))
+        .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).with_size(px(12.)).text_color(faint));
+    if let Some((title, color)) = title {
+        header = header.child(label(theme.type_scale.small, color, title).flex_none().font_weight(FontWeight::MEDIUM));
+    }
+    header = header.child(div().flex_1().min_w_0().child(EllipsisLine::new(summary, summary_size, summary_color)));
+    if let Some((meta, color)) = meta.filter(|(text, _)| !text.is_empty()) {
+        header = header.child(label(theme.type_scale.micro, color, meta).flex_none());
+    }
+    header
 }
 
 /// Quiet monospace readout for counts, token budgets and rates.
@@ -121,9 +149,7 @@ pub(crate) fn icon_button(
         .size(22.0)
         .tooltip(tooltip)
         .on_click(move |event, window, cx| {
-            if let Some(view) = weak.upgrade() {
-                view.update(cx, |this, cx| handler(this, event, window, cx));
-            }
+            let _ = weak.update(cx, |this, cx| handler(this, event, window, cx));
         })
         .into_any_element()
 }

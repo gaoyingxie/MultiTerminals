@@ -1,13 +1,12 @@
 //! Collapsible run headers and the inline subagent card of the message stream.
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, ClickEvent, Context, ElementId, Entity, Hsla, SharedString, Window};
+use gpui::{div, AnyElement, ClickEvent, Context, ElementId, Entity, SharedString, Window};
 use gpui_component::text::TextViewState;
-use gpui_component::{Icon, IconName, Sizable};
-use mt_gpui_theme::GraphiteTheme;
-use mt_gpui_ui::{h_stack, v_stack, Card, EllipsisLine, PillBadge, StatusDot};
+use gpui_component::IconName;
+use mt_gpui_ui::{h_stack, v_stack, Card, PillBadge, StatusDot};
 
-use super::chrome::{chip_button, heading_label, label, run_status_color, subagent_tone};
+use super::chrome::{chip_button, fold_header, heading_label, label, run_status_color, subagent_tone};
 use super::selection_model::escape_plain_markdown;
 use super::{ChatView, TimelineItem};
 use crate::model::timeline::{
@@ -16,40 +15,6 @@ use crate::model::timeline::{
 };
 use crate::model::types::SubagentRun;
 
-#[allow(clippy::too_many_arguments)]
-fn run_header(
-    element_id: ElementId,
-    run_id: String,
-    open: bool,
-    title: String,
-    color: Hsla,
-    meta: Option<String>,
-    theme: &GraphiteTheme,
-    zoom: f32,
-    cx: &mut Context<ChatView>,
-) -> gpui::Stateful<gpui::Div> {
-    let (hover_bg, faint) = (theme.row_hover.to_hsla(), theme.fg_faint.to_hsla());
-    let mut header = h_stack(6.0 * zoom)
-        .id(element_id)
-        .w_full().min_w_0().px(px(6.0 * zoom)).py(px(4.0 * zoom)).rounded(px(5.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.state.toggle_tool_run(&run_id);
-            this.sync_timeline_list();
-            cx.notify();
-        }))
-        .child(
-            Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight })
-                .with_size(px(12.))
-                .text_color(faint),
-        )
-        .child(div().flex_1().min_w_0().child(EllipsisLine::new(title, theme.type_scale.small, color)));
-    if let Some(meta) = meta.filter(|m| !m.is_empty()) {
-        header = header.child(label(theme.type_scale.micro, faint, meta).flex_none());
-    }
-    header
-}
 
 fn run_tools<'a>(timeline: &'a [TimelineItem], item_indices: &[usize]) -> Vec<&'a ChatToolState> {
     item_indices
@@ -74,17 +39,13 @@ impl ChatView {
             let s = subagent_group_summary(&tools);
             (subagent_group_label(&s), subagent_group_meta(&s), s.working > 0, s.failed > 0)
         };
-        let header = run_header(
-            ElementId::Name(format!("chat-subagent-run-{ix}").into()),
-            id.to_string(),
-            open,
-            title,
-            run_status_color(&theme, failed, working),
-            Some(meta),
-            &theme,
-            self.zoom,
-            cx,
-        );
+        let meta = (!meta.is_empty()).then(|| (meta, theme.fg_faint.to_hsla()));
+        let run_id = id.to_string();
+        let header = fold_header(
+            ElementId::Name(format!("chat-subagent-run-{ix}").into()), open, None, title,
+            run_status_color(&theme, failed, working), meta, &theme, self.zoom,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_tool_open(&run_id, ix, cx)));
         self.render_run_column(header, open, item_indices, window, cx)
     }
 
@@ -106,17 +67,12 @@ impl ChatView {
                 tools.iter().any(|t| t.is_error),
             )
         };
-        let header = run_header(
-            ElementId::Name(format!("chat-tool-run-{ix}").into()),
-            id.to_string(),
-            open,
-            title,
-            run_status_color(&theme, failed, running),
-            None,
-            &theme,
-            self.zoom,
-            cx,
-        );
+        let run_id = id.to_string();
+        let header = fold_header(
+            ElementId::Name(format!("chat-tool-run-{ix}").into()), open, None, title,
+            run_status_color(&theme, failed, running), None, &theme, self.zoom,
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_tool_open(&run_id, ix, cx)));
         self.render_run_column(header, open, item_indices, window, cx)
     }
 
@@ -131,7 +87,7 @@ impl ChatView {
         let mut column = v_stack(2.).w_full().min_w_0().child(header);
         if open {
             for &item_index in item_indices {
-                column = column.child(self.render_timeline_item(item_index, window, cx));
+                column = column.child(self.render_timeline_item(item_index, true, window, cx));
             }
         }
         column.into_any_element()

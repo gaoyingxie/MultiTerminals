@@ -1,10 +1,11 @@
 //! Sidebar workspace, project, plugin nav, and session row rendering and drag-drop.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui::{
-    div, px, AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, SharedString,
+    div, px, svg, AnyElement, ClickEvent, Context, DragMoveEvent, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, SharedString, TimedTransformation, Transformation,
 };
 use gpui_component::{Icon, Sizable};
 use gpui_kit::assets::IconName;
@@ -23,6 +24,9 @@ use super::session_registry::{is_session_selected, resolved_session_title, Sessi
 use super::*;
 
 pub(super) fn shows_working_spinner(attention: bool, done: bool, busy: bool) -> bool { busy && !attention && !done }
+
+/// 0.9.9's `SPINNER_SVG` open arc; asymmetric so its rotation reads at a glance.
+const WORKING_ARC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="12" height="12"><path d="M8 2.6a5.4 5.4 0 1 1-5.4 5.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>"#;
 
 impl AppView {
     /// Resolve the owning workspace id and 0-based index of `target_project_id` within it.
@@ -391,8 +395,45 @@ impl AppView {
             .child(div().absolute().left(px(18.)).top(px(-1.)).bottom(px(-1.)).w(px(1.)).bg(theme.rule.to_hsla()))
     }
 
-    fn render_session_mark(icon: IconName, color: Hsla) -> AnyElement {
-        div().flex_none().flex().items_center().justify_center().w(px(14.)).child(Icon::new(icon).with_size(px(12.)).text_color(color)).into_any_element()
+    fn render_session_mark(
+        icon_path: SharedString,
+        icon_color: Hsla,
+        has_attention: bool,
+        has_done: bool,
+        show_spinner: bool,
+        theme: &GraphiteTheme,
+    ) -> AnyElement {
+        // 0.9.9's left status slot (`glyphFor`): every status lives beside the row icon, never on the right.
+        // Working = spinning arc + agent mark; done = bell alone in `--done`; attention = warn alert + mark.
+        // The arc uses a scene-level timed transformation (0.9.9's `mt-spin` 0.9s linear turn), which animates
+        // on the window's scene without re-rendering AppView — so it never reintroduces a 60fps view spin loop.
+        if has_attention {
+            return h_stack(3.)
+                .flex_none()
+                .child(colored_icon(IconName::CircleAlert, 12., theme.warn.to_hsla()))
+                .child(svg_icon(icon_path, 12., icon_color))
+                .into_any_element();
+        }
+        if has_done {
+            return colored_icon(IconName::Bell, 12., theme.done.to_hsla()).into_any_element();
+        }
+        if show_spinner {
+            let arc = svg()
+                .data(WORKING_ARC_SVG)
+                .size(px(12.))
+                .flex_shrink_0()
+                .text_color(icon_color)
+                .with_timed_transformation(TimedTransformation::rotation(
+                    Duration::from_millis(900),
+                    Transformation::default(),
+                ));
+            return h_stack(3.)
+                .flex_none()
+                .child(div().flex_none().size(px(12.)).child(arc))
+                .child(svg_icon(icon_path, 12., icon_color))
+                .into_any_element();
+        }
+        svg_icon(icon_path, 12., icon_color).into_any_element()
     }
     pub(super) fn session_agent_kind(&self, entry: &SessionEntry, cx: &mut Context<Self>) -> Option<AgentKind> {
         let term = self.terminals.get(&entry.id).and_then(|t| t.agent.as_ref()).and_then(|a| a.command.as_deref()).and_then(AgentKind::from_command);
@@ -430,13 +471,6 @@ impl AppView {
         let is_busy = agent_snap.is_some_and(|a| a.busy) || self.chat.read(cx).tab_busy(&entry.id);
         let is_dead = !is_chat && term.is_some_and(|t| matches!(t.status, TerminalStatus::Exited { .. } | TerminalStatus::Failed(_) | TerminalStatus::DryRun(_)));
         let show_spinner = !is_dead && shows_working_spinner(has_attention, has_done, is_busy);
-        let mark = if has_attention {
-            Some((IconName::CircleAlert, theme.warn.to_hsla()))
-        } else if has_done {
-            Some((IconName::Check, theme.accent.to_hsla()))
-        } else {
-            None
-        };
 
         let (sid_drag, sid_mid, sid_focus, sid_ctx, sid_close) = (
             entry.id.clone(), entry.id.clone(), entry.id.clone(), entry.id.clone(), entry.id.clone(),
@@ -454,8 +488,7 @@ impl AppView {
             })
             .hover(|s| s.bg(theme.row_hover.to_hsla()))
             .tooltip(tooltip_builder(format!("{} — {} — {}", entry.title, entry.cwd, status_text)))
-            .when(show_spinner, |el| el.child(div().flex_none().child(StatusDot::tone(theme, Tone::Accent).size(6.0))))
-            .child(svg_icon(icon_path, 12., icon_color))
+            .child(Self::render_session_mark(icon_path, icon_color, has_attention, has_done, show_spinner, theme))
             .child(
                 div()
                     .flex_1().min_w_0().text_size(px(theme.type_scale.base_md))
@@ -463,7 +496,6 @@ impl AppView {
                     .text_color(if active { theme.fg.to_hsla() } else if is_dead { theme.fg_faint.to_hsla() } else { theme.fg_dim.to_hsla() })
                     .text_ellipsis().child(title),
             )
-            .when_some(mark, |el, (icon, color)| el.child(Self::render_session_mark(icon, color)))
             .child(
                 div()
                     .flex_none().opacity(if active { 0.85 } else { 0.0 })

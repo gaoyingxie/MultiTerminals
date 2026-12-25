@@ -102,6 +102,7 @@ pub(super) fn visuals_dir_for(spec: &ChatProcessSpec, visuals_enabled: bool) -> 
 }
 
 /// The app's own guidance for an agent that takes it as text — Claude's `--append-system-prompt`, Codex's `developerInstructions` — so the two read the same words: orchestration first, then inline visuals.
+pub(super) fn browser_prompt_enabled(bot_id: Option<&str>, bot_inherited_worker: bool) -> bool { bot_id.is_none() && !bot_inherited_worker && crate::host_spi::browser_open() }
 pub(super) fn agent_guidance(agent: Agent, orch: Option<&crate::orchestration::LaunchContext>, visuals_dir: Option<&Path>, bot_id: Option<&str>, tab_id: Option<&str>) -> Option<String> {
     let visuals_prompt: fn(&str) -> Option<String> = match agent {
         // Pi loads both as extensions instead (see `spawn_agent`).
@@ -113,9 +114,14 @@ pub(super) fn agent_guidance(agent: Agent, orch: Option<&crate::orchestration::L
     if let Some(prompt) = orch.and_then(|ctx| crate::orchestration::claude_system_prompt(ctx.role)) {
         prompts.push(prompt);
     }
-    if bot_id.is_none() && orch.is_some() {
-        if let Some(prompt) = crate::orchestration::browser_system_prompt() {
-            prompts.push(prompt);
+    if let Some(ctx) = orch {
+        let bot_inherited_worker = bot_id.is_none()
+            && matches!(ctx.role, crate::orchestration::OrchRole::Worker)
+            && crate::host_spi::is_bot_or_inherited_session(&ctx.session_id);
+        if browser_prompt_enabled(bot_id, bot_inherited_worker) {
+            if let Some(prompt) = crate::orchestration::browser_system_prompt() {
+                prompts.push(prompt);
+            }
         }
     }
     // The folder's own name is its scope: `ensure_session_dir` chose it, and the text must name the folder `MT_CHAT_VISUALS_DIR` points at.
@@ -250,13 +256,37 @@ pub(super) fn spawn_agent_with_env(
         command.env("MT_CHAT_VISUALS_DIR", dir);
     }
     if let Some(ctx) = orch {
+        let bot_inherited = crate::host_spi::is_bot_or_inherited_session(&ctx.session_id);
+        match spec.bot_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(bot_id) => {
+                crate::host_spi::record_bot_session_identity(&ctx.session_id, Some(bot_id));
+                crate::host_spi::record_bot_session_identity(&spec.tab_id, Some(bot_id));
+            }
+            None if bot_inherited => {
+                let bot = crate::host_spi::resolve_session_bot_id(&ctx.session_id);
+                crate::host_spi::record_bot_worker_identity(&ctx.session_id, bot.as_deref());
+            }
+            None => {
+                crate::host_spi::record_non_bot_session_identity(&ctx.session_id);
+                crate::host_spi::record_non_bot_session_identity(&spec.tab_id);
+            }
+        }
         for (key, value) in crate::orchestration::env_for_launch(ctx) {
+            if (spec.bot_id.is_some() || bot_inherited)
+                && (key == "MT_BROWSER_CMD" || key == "MT_BROWSER_SCRIPT")
+            {
+                continue;
+            }
             command.env(key, value);
         }
     }
     if let Some(bot_id) = spec.bot_id.as_deref() {
+        command.env_remove("MT_BROWSER_CMD").env_remove("MT_BROWSER_SCRIPT").env_remove("MT_BROWSER_OPEN");
         if let Some(envs) = extra_env {
             for (key, value) in envs {
+                if key == "MT_BROWSER_CMD" || key == "MT_BROWSER_SCRIPT" {
+                    continue;
+                }
                 command.env(key, value);
             }
         } else {
@@ -264,9 +294,11 @@ pub(super) fn spawn_agent_with_env(
                 command.env(key, value);
             }
         }
-        command
-            .env_remove("MT_BROWSER_CMD")
-            .env_remove("MT_BROWSER_SCRIPT");
+    } else if orch.is_some_and(|ctx| crate::host_spi::is_bot_or_inherited_session(&ctx.session_id)) {
+        command.env_remove("MT_BROWSER_CMD").env_remove("MT_BROWSER_SCRIPT");
+    } else {
+        let open = extra_env.and_then(|envs| envs.iter().find(|(k, _)| k == "MT_BROWSER_OPEN").map(|(_, v)| v == "1")).unwrap_or_else(crate::host_spi::browser_open);
+        if open { command.env("MT_BROWSER_OPEN", "1"); } else { command.env_remove("MT_BROWSER_OPEN"); }
     }
     if agent == Agent::Pi {
         // The chat entry is one fixed set of parts, so a part this chat did not ask for is switched off by clearing the variable it gates on: a stale `MT_*` inherited from whatever shell launched this app must not turn on guidance that belongs to a parent's session.

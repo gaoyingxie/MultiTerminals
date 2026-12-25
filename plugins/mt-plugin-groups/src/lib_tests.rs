@@ -264,6 +264,9 @@ fn phase4_group_send_async_reply_and_hop2_relay_cap() {
     assert!(captured[0].1.contains(&group.home_path));
     assert!(captured[0].1.contains("Please investigate @Alpha"));
     assert!(captured[1].1.contains("handing off to @Beta"));
+    assert!(!captured[0].1.contains("## MultiTerminals Bot Identity"));
+    assert!(!captured[0].1.contains("Bot CLI:"));
+    assert!(captured[0].1.contains("## Bot Group Context"));
 
     let _ = fs::remove_dir_all(&dir);
 }

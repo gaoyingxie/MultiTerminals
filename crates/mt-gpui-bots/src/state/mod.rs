@@ -5,7 +5,7 @@ mod outcome;
 mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mt_plugin_bots::home_fs::{BotHomeEntry, BotHomeFileContent};
 use mt_plugin_bots::import_sources::{DiscoveredExternalBot, ExternalBotApp};
@@ -246,6 +246,14 @@ pub struct BotsUiState {
     pub profile_section: ProfileSection,
     pub right_panel_collapsed: HashSet<RightPanelCardKey>,
     pub insights_open: bool,
+    soul_cache: Arc<Mutex<HashMap<String, Option<String>>>>,
+}
+
+/// Upper bound on cached bot SOUL.md entries (per-bot keying, bounded memory).
+pub const SOUL_CACHE_MAX: usize = 64;
+
+fn poison_free_lock<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl BotsUiState {
@@ -324,6 +332,7 @@ impl BotsUiState {
             new_note_name: String::new(), workspace_tab: BotWorkspaceTab::Chat,
             profile_section: ProfileSection::Overview,
             right_panel_collapsed: HashSet::new(), insights_open: false,
+            soul_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -455,15 +464,39 @@ impl BotsUiState {
                 gone_or_archived.then(|| old_s.id.clone())
             })
         }).collect();
+        let mut reopen = Vec::new();
+        for old in &self.snapshot.bots {
+            let Some(new) = snapshot.bots.iter().find(|b| b.id == old.id) else { continue };
+            let (old_main, new_main) = match (old.main_session_id_resolved(), new.main_session_id_resolved()) { (Some(o), Some(n)) if o != n => (o, n), _ => continue };
+            let old_active = old.active_session_id.as_deref().and_then(|aid| old.sessions.iter().find(|s| !s.archived && (s.id == aid || s.session_id == aid))).map(|s| s.id.as_str()).unwrap_or(old_main);
+            let new_active = new.active_session_id.as_deref().and_then(|aid| new.sessions.iter().find(|s| !s.archived && (s.id == aid || s.session_id == aid))).map(|s| s.id.as_str()).unwrap_or(new_main);
+            if old_active == old_main && new_active == new_main { reopen.push((new.id.clone(), new_main.to_string())); }
+        }
         for session_id in closed_threads {
             if !self.events_out.iter().any(|ev| matches!(ev, BotsViewEvent::CloseBotChat { session_id: e } if e == &session_id)) {
                 self.events_out.push(BotsViewEvent::CloseBotChat { session_id });
+            }
+        }
+        for (bot_id, session_id) in reopen {
+            if !self.events_out.iter().any(|ev| matches!(ev, BotsViewEvent::OpenBotChat { bot_id: b, session_id: s } if b == &bot_id && s == &session_id)) {
+                self.events_out.push(BotsViewEvent::OpenBotChat { bot_id, session_id });
             }
         }
         let old = self.selected_bot_id.clone();
         if !old.as_deref().is_some_and(|id| snapshot.bots.iter().any(|b| b.id == id)) {
             self.selected_bot_id = snapshot.bots.first().map(|b| b.id.clone());
             self.clear_bot_cache();
+        }
+        let old_homes: HashMap<String, String> = self.snapshot.bots.iter()
+            .map(|b| (b.id.clone(), b.home_path.clone()))
+            .collect();
+        {
+            let mut cache = poison_free_lock(&self.soul_cache);
+            cache.retain(|bot_id, _| {
+                snapshot.bots.iter().any(|b| {
+                    b.id == *bot_id && old_homes.get(bot_id) == Some(&b.home_path)
+                })
+            });
         }
         self.snapshot = snapshot;
         let known: HashSet<String> = self.snapshot.items.iter()
@@ -609,6 +642,7 @@ impl BotsUiState {
     }
 
     pub fn apply_profile(&mut self, bot: &BotRecord, files: BotProfileFiles, purposes: Option<Purposes>) {
+        Self::store_shared_soul(&self.soul_cache, bot.id.clone(), Some(files.soul.clone()));
         match purposes {
             Some(purposes) => self.profile = Some(ProfileBundle {
                 files, draft: ProfileDraft::from_bot(bot),
@@ -632,11 +666,15 @@ impl BotsUiState {
         self.apply_outcome(outcome, now_ms)
     }
 
+    /// Non-blocking persona lookup for UI/render paths: reads only `self.profile`
+    /// and the shared in-memory soul cache. Never touches `std::fs`; warm the
+    /// cache from a background thread via [`Self::prefetch_chat_persona`] or by
+    /// filling [`Self::shared_soul_cache`] off the UI thread.
     pub fn chat_persona(&self, bot_id: &str) -> Option<BotChatPersona> {
         let bot = self.snapshot.bots.iter().find(|b| b.id == bot_id)?;
         let soul = self.profile.as_ref().filter(|_| self.selected_bot_id.as_deref() == Some(bot_id))
             .map(|p| p.files.soul.clone())
-            .or_else(|| std::fs::read_to_string(std::path::Path::new(&bot.home_path).join("SOUL.md")).ok());
+            .or_else(|| self.cached_chat_persona_soul(bot_id));
         Some(BotChatPersona {
             bot_id: bot.id.clone(), name: bot.name.clone(), role: bot.role.clone(),
             avatar: bot.avatar.clone(), accent_color: bot.accent_color,
@@ -644,11 +682,107 @@ impl BotsUiState {
         })
     }
 
+    pub fn cached_chat_persona_soul(&self, bot_id: &str) -> Option<String> {
+        poison_free_lock(&self.soul_cache).get(bot_id).cloned().flatten()
+    }
+
+    pub fn soul_cache_contains(&self, bot_id: &str) -> bool {
+        poison_free_lock(&self.soul_cache).contains_key(bot_id)
+    }
+
+    pub fn shared_soul_cache(&self) -> Arc<Mutex<HashMap<String, Option<String>>>> {
+        self.soul_cache.clone()
+    }
+
+    /// Insert or replace one entry in a shared soul cache, keeping the map
+    /// bounded to `SOUL_CACHE_MAX` entries. Safe to call from background threads.
+    pub fn store_shared_soul(
+        cache: &Arc<Mutex<HashMap<String, Option<String>>>>,
+        bot_id: String,
+        soul: Option<String>,
+    ) {
+        let mut guard = poison_free_lock(cache);
+        if guard.len() >= SOUL_CACHE_MAX && !guard.contains_key(&bot_id) {
+            if let Some(oldest) = guard.keys().next().cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(bot_id, soul);
+    }
+
+    pub fn invalidate_chat_persona(&self, bot_id: &str) {
+        poison_free_lock(&self.soul_cache).remove(bot_id);
+    }
+
+    /// Background-safe warm entry point: reads `SOUL.md` from disk into cache.
+    /// Callers on the UI thread must run this on a background executor, never
+    /// inside render or a synchronous UI event handler.
+    pub fn prefetch_chat_persona(&self, bot_id: &str) {
+        let Some(home_path) = self.snapshot.bots.iter().find(|b| b.id == bot_id).map(|b| b.home_path.clone()) else {
+            return;
+        };
+        let soul = std::fs::read_to_string(std::path::Path::new(&home_path).join("SOUL.md")).ok();
+        Self::store_shared_soul(&self.soul_cache, bot_id.to_string(), soul);
+    }
+
+    /// Warm all uncached bots' `SOUL.md` files (bounded by `SOUL_CACHE_MAX`).
+    /// Call from a background task.
+    pub fn prefetch_missing_chat_personas(&self) {
+        let ids: Vec<String> = self.snapshot.bots.iter().map(|b| b.id.clone()).collect();
+        for id in ids {
+            if !self.soul_cache_contains(&id) {
+                self.prefetch_chat_persona(&id);
+            }
+        }
+    }
+
     pub fn cached_for_selected(&self) -> bool { self.profile.is_some() && !self.skills.is_empty() && self.observability.is_some() }
 
     pub fn reset_main_action(&mut self, bot_id: &str) -> BotsAction {
         self.select_workspace_tab(BotWorkspaceTab::Chat);
         BotsAction::ResetMainSession { bot_id: bot_id.into() }
+    }
+
+    /// Reserve uncached bots (inserting `None` placeholders so concurrent warm
+    /// tasks never duplicate work) and return the `SOUL.md` paths for a
+    /// background thread to read. Callers pass each result to
+    /// [`Self::fill_shared_soul_file`] on a background executor.
+    pub fn reserve_soul_prefetch(
+        &self,
+        only_bot: Option<&str>,
+    ) -> (Arc<Mutex<HashMap<String, Option<String>>>>, Vec<(String, std::path::PathBuf)>) {
+        let cache = self.soul_cache.clone();
+        let mut batch = Vec::new();
+        {
+            let mut guard = poison_free_lock(&cache);
+            for bot in &self.snapshot.bots {
+                if only_bot.is_some_and(|id| id != bot.id.as_str()) {
+                    continue;
+                }
+                if guard.contains_key(&bot.id) {
+                    continue;
+                }
+                if guard.len() >= SOUL_CACHE_MAX {
+                    if let Some(oldest) = guard.keys().next().cloned() {
+                        guard.remove(&oldest);
+                    }
+                }
+                guard.insert(bot.id.clone(), None);
+                batch.push((bot.id.clone(), std::path::Path::new(&bot.home_path).join("SOUL.md")));
+            }
+        }
+        (cache, batch)
+    }
+
+    /// Read one reserved `SOUL.md` path on a background thread and store the
+    /// result into the shared soul cache.
+    pub fn fill_shared_soul_file(
+        cache: &Arc<Mutex<HashMap<String, Option<String>>>>,
+        bot_id: &str,
+        soul_path: &std::path::Path,
+    ) {
+        let soul = std::fs::read_to_string(soul_path).ok();
+        Self::store_shared_soul(cache, bot_id.to_string(), soul);
     }
 
     pub fn thread_context(&self, bot_id: &str, session_id: &str) -> Option<BotThreadContext> {
@@ -696,5 +830,149 @@ pub fn next_trigger_kind(kind: BotTriggerKind) -> BotTriggerKind {
         BotTriggerKind::CiFailure => BotTriggerKind::PrReviewComment,
         BotTriggerKind::PrReviewComment => BotTriggerKind::FileChange,
         BotTriggerKind::FileChange => BotTriggerKind::UnmergedWorktree,
+    }
+}
+
+#[cfg(test)]
+mod persona_cache_tests {
+    use super::*;
+    use crate::headless::fixture_snapshot;
+
+    fn temp_home(tag: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "mt-bots-persona-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp bot home");
+        dir
+    }
+
+    fn state_with_bot_home(tag: &str) -> (BotsUiState, String, std::path::PathBuf) {
+        let dir = temp_home(tag);
+        std::fs::write(
+            dir.join("SOUL.md"),
+            "# Soul\n\nInitial reviewer persona paragraph.\n",
+        )
+        .expect("write SOUL.md");
+        let mut snap = fixture_snapshot();
+        assert!(!snap.bots.is_empty(), "fixture provides at least one bot");
+        snap.bots.truncate(1);
+        snap.bots[0].home_path = dir.to_string_lossy().into_owned();
+        let id = snap.bots[0].id.clone();
+        let mut state = BotsUiState::new(snap);
+        // Ensure profile is not populated for this bot so cache path is exercised.
+        state.profile = None;
+        state.selected_bot_id = Some("different-selected-bot".into());
+        (state, id, dir)
+    }
+
+    #[test]
+    fn chat_persona_never_reads_disk_and_caches_warmed_soul() {
+        let (state, bot_id, dir) = state_with_bot_home("hit");
+        // Cold cache: file exists on disk, but non-blocking lookup must not read it.
+        let cold = state.chat_persona(&bot_id).expect("persona for known bot");
+        assert_eq!(cold.subtitle, None, "cold cache must not touch disk");
+
+        state.prefetch_chat_persona(&bot_id);
+        let warm1 = state.chat_persona(&bot_id).expect("persona");
+        let warm2 = state.chat_persona(&bot_id).expect("persona");
+        assert_eq!(warm1.subtitle, warm2.subtitle);
+        assert_eq!(
+            warm1.subtitle.as_deref(),
+            Some("Initial reviewer persona paragraph.")
+        );
+
+        // Changing SOUL.md on disk does not change cached lookups (cache-hit semantics).
+        std::fs::write(dir.join("SOUL.md"), "# Soul\n\nChanged on disk paragraph.\n")
+            .expect("rewrite SOUL.md");
+        let after1 = state.chat_persona(&bot_id).expect("persona");
+        let after2 = state.chat_persona(&bot_id).expect("persona");
+        assert_eq!(after1.subtitle, after2.subtitle);
+        assert_eq!(after1.subtitle.as_deref(), warm1.subtitle.as_deref());
+
+        // Explicit invalidation + warm reloads new contents.
+        state.invalidate_chat_persona(&bot_id);
+        assert!(!state.soul_cache_contains(&bot_id));
+        state.prefetch_chat_persona(&bot_id);
+        let refreshed = state.chat_persona(&bot_id).expect("persona");
+        assert_eq!(refreshed.subtitle.as_deref(), Some("Changed on disk paragraph."));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn apply_profile_updates_cache_and_removal_or_home_change_invalidates() {
+        let (mut state, bot_id, dir) = state_with_bot_home("profile");
+        state.prefetch_chat_persona(&bot_id);
+        let bot = state.snapshot.bots[0].clone();
+        let mut files = BotProfileFiles {
+            bot_id: bot_id.clone(),
+            home_path: bot.home_path.clone(),
+            soul: "# Soul\n\nProfile updated soul paragraph.\n".to_string(),
+            memory: String::new(),
+            memory_notes: Vec::new(),
+        };
+        state.apply_profile(&bot, files.clone(), None);
+        // Select the bot so `self.profile` matches and `chat_persona` reads it;
+        // also check the shared cache directly (profile-independent path).
+        assert_eq!(
+            state.cached_chat_persona_soul(&bot_id).as_deref(),
+            Some("# Soul\n\nProfile updated soul paragraph.\n")
+        );
+        state.selected_bot_id = Some(bot_id.clone());
+        assert_eq!(
+            state.chat_persona(&bot_id).and_then(|p| p.subtitle).as_deref(),
+            Some("Profile updated soul paragraph.")
+        );
+
+        // Non-selected bots with a different bot_id fall back to cached soul too.
+        files.soul = "# Soul\n\nProfile updated soul paragraph.\n".to_string();
+        assert_eq!(
+            state.cached_chat_persona_soul(&bot_id).as_deref(),
+            Some(files.soul.as_str())
+        );
+
+        // Changing home_path on snapshot update invalidates old cached soul.
+        state.selected_bot_id = None;
+        let mut snap2 = state.snapshot.clone();
+        snap2.bots[0].home_path = dir.join("moved").to_string_lossy().into_owned();
+        state.apply_snapshot(snap2);
+        assert!(!state.soul_cache_contains(&bot_id), "home_path change evicts cache");
+
+        // Removing bot from snapshot also evicts cache entry.
+        state.prefetch_chat_persona(&bot_id);
+        assert!(state.soul_cache_contains(&bot_id));
+        let mut snap3 = state.snapshot.clone();
+        snap3.bots.clear();
+        state.apply_snapshot(snap3);
+        assert!(!state.soul_cache_contains(&bot_id), "bot removal evicts cache");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reserve_soul_prefetch_dedupes_and_bounds_cache() {
+        let (state, bot_id, dir) = state_with_bot_home("reserve");
+        let (_cache, batch1) = state.reserve_soul_prefetch(Some(&bot_id));
+        assert_eq!(batch1.len(), 1);
+        // Already reserved (placeholder present): second reserve returns nothing.
+        let (_cache2, batch2) = state.reserve_soul_prefetch(Some(&bot_id));
+        assert!(batch2.is_empty());
+        for (id, path) in batch1 {
+            BotsUiState::fill_shared_soul_file(&state.shared_soul_cache(), &id, &path);
+        }
+        assert_eq!(
+            state.chat_persona(&bot_id).and_then(|p| p.subtitle).as_deref(),
+            Some("Initial reviewer persona paragraph.")
+        );
+
+        // Capacity bound: inserting beyond SOUL_CACHE_MAX never exceeds cap.
+        for i in 0..(SOUL_CACHE_MAX + 20) {
+            BotsUiState::store_shared_soul(&state.shared_soul_cache(), format!("extra-{i}"), Some("x".into()));
+        }
+        assert!(state.shared_soul_cache().lock().map(|g| g.len()).unwrap_or(0) <= SOUL_CACHE_MAX);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

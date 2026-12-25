@@ -1,7 +1,8 @@
 use super::*;
 use super::workspace_sessions::{
     bot_thread_launch, chat_slot_is_persisted, fork_target_spec_from_state,
-    plan_bot_thread_open, side_belongs_to_parent, side_panel_main_index, BotThreadProcessAction,
+    plan_bot_thread_open, plan_tab_close, side_belongs_to_parent,
+    side_panel_main_index, SlotCloseDescriptor, TabClosePlan, BotThreadProcessAction,
 };
 use super::workspace_actions::{resume_picker_for, resume_picker_for_bot};
 use super::session_rules::{apply_state_to_launch_spec, fresh_spec};
@@ -1840,4 +1841,252 @@ fn chat_toolbar_shows_brand_agent_icon_and_neutral_name_between_status_dot_and_c
     for (agent, expected) in [(AgentKind::Pi, "Pi"), (AgentKind::Claude, "Claude"), (AgentKind::Codex, "Codex")] {
         assert_eq!(agent.label(), expected);
     }
+}
+
+fn sample_bot_launch(conversation_id: &str, worker_id: Option<&str>) -> BotChatLaunch {
+    BotChatLaunch {
+        bot_id: "bot_b2".into(),
+        bot_name: "Bot B2".into(),
+        agent: "claude".into(),
+        cwd: "C:/work/b2".into(),
+        title: "Thread".into(),
+        title_auto: None,
+        thread_id: "thread_b2".into(),
+        conversation_id: conversation_id.to_string(),
+        provider: None,
+        model: None,
+        effort: None,
+        permission: "default".into(),
+        initial_prompt: None,
+        persona: None,
+        worker_id: worker_id.map(str::to_string),
+        is_main: false,
+    }
+}
+
+#[test]
+fn b2_live_worker_with_empty_stored_conversation_never_mints_uuid_or_restarts() {
+    let plan = plan_bot_thread_open(
+        AgentKind::Claude,
+        "C:/work/b2",
+        "   ",
+        true,
+        true,
+        false,
+    );
+    assert_ne!(plan.action, BotThreadProcessAction::Restart);
+    assert_eq!(plan.action, BotThreadProcessAction::Open);
+    assert_eq!(plan.session_id, "", "live worker must not get a random fake UUID");
+    assert!(!plan.bound);
+    assert!(plan.history_session_id.is_none());
+
+    let (_state, spec) = bot_thread_launch(
+        &sample_bot_launch("", Some("worker-1")),
+        AgentKind::Claude,
+        "thread_b2",
+        "C:/work/b2",
+        &plan.session_id,
+        plan.bound,
+        plan.resume_spec,
+    );
+    assert_eq!(spec.session_id, None, "empty session id must not serialize as Some(empty)");
+}
+
+#[test]
+fn b2_live_worker_with_replaced_flag_still_attaches_to_real_session_id() {
+    let real_session = "613b98dd-daf2-4565-bca5-e8fffb3aadf3";
+    let plan = plan_bot_thread_open(
+        AgentKind::Pi,
+        "C:/work/b2",
+        real_session,
+        true,
+        true,
+        false,
+    );
+    assert_eq!(plan.action, BotThreadProcessAction::Open);
+    assert_eq!(plan.session_id, real_session);
+    assert!(plan.bound);
+    assert_eq!(plan.history_session_id.as_deref(), Some(real_session));
+
+    let (state, spec) = bot_thread_launch(
+        &sample_bot_launch(real_session, Some("worker-1")),
+        AgentKind::Pi,
+        "thread_b2",
+        "C:/work/b2",
+        &plan.session_id,
+        plan.bound,
+        plan.resume_spec,
+    );
+    assert_eq!(state.conversation_id.as_deref(), Some(real_session));
+    assert_eq!(spec.session_id.as_deref(), Some(real_session));
+}
+
+#[test]
+fn b2_resolved_slot_binding_keeps_live_session_id_in_plan() {
+    // Simulates `open_bot_chat_inner`: stored thread binding drifted to a stale
+    // value while the slot/process still runs the real session id.
+    let real_session = "11111111-1111-4111-8111-111111111111";
+    let resolved = super::session_liveness::resolve_live_conversation(
+        Some(real_session),
+        "stale-stored-id",
+    );
+    let plan = plan_bot_thread_open(
+        AgentKind::Claude,
+        "C:/work/b2",
+        &resolved,
+        true,
+        true,
+        false,
+    );
+    assert_eq!(plan.session_id, real_session);
+    assert!(plan.bound);
+    assert_eq!(plan.action, BotThreadProcessAction::Open);
+}
+
+#[test]
+fn reset_main_replaces_old_main_slot_messages_and_composer_model() {
+    let old_launch = BotChatLaunch {
+        bot_id: "bot_reset".into(),
+        bot_name: "MultiTerminalManger".into(),
+        agent: "pi".into(),
+        cwd: "C:/work".into(),
+        title: "Main".into(),
+        title_auto: Some(false),
+        thread_id: "bsess_old_main".into(),
+        conversation_id: "conv-old".into(),
+        provider: Some("google".into()),
+        model: Some("gemini-helium".into()),
+        effort: None,
+        permission: "full".into(),
+        initial_prompt: None,
+        persona: None,
+        worker_id: None,
+        is_main: true,
+    };
+    let (mut old_state, _) = bot_thread_launch(
+        &old_launch,
+        AgentKind::Pi,
+        "bsess_old_main",
+        "C:/work",
+        "conv-old",
+        true,
+        true,
+    );
+    old_state
+        .messages
+        .push(ChatMessage::new(Role::User, "old topic b022513").with_status(MessageStatus::Complete));
+    let old_model = composer_controls_for(&old_state).model_label;
+    assert!(
+        old_model.as_deref().unwrap_or("").to_lowercase().contains("gemini"),
+        "old composer must reflect the archived Main model: {old_model:?}"
+    );
+
+    let old_desc = SlotCloseDescriptor {
+        tab_id: "bsess_old_main",
+        side: false,
+        side_parent: None,
+        side_ordinal: 0,
+        bot_is_main: true,
+    };
+    let task_desc = SlotCloseDescriptor {
+        tab_id: "orch-task",
+        side: false,
+        side_parent: None,
+        side_ordinal: 0,
+        bot_is_main: false,
+    };
+    let slots = [old_desc, task_desc];
+    assert_eq!(
+        plan_tab_close(&slots, 0, false),
+        TabClosePlan::BlockedMain,
+        "user-initiated close must still protect Main"
+    );
+    assert_eq!(
+        plan_tab_close(&slots, 0, true),
+        TabClosePlan::Remove { target_index: 0, side_indices: Vec::new() },
+        "backend-archived Main must be removable on reset"
+    );
+    assert!(matches!(
+        plan_tab_close(&slots[..1], 0, true),
+        TabClosePlan::ResetLastSlot { .. }
+    ));
+
+    let new_launch = BotChatLaunch {
+        bot_id: "bot_reset".into(),
+        bot_name: "MultiTerminalManger".into(),
+        agent: "pi".into(),
+        cwd: "C:/work".into(),
+        title: "Main".into(),
+        title_auto: Some(false),
+        thread_id: "bsess_new_main".into(),
+        conversation_id: "bsess_new_main".into(),
+        provider: None,
+        model: Some("kimi-k3.2-flash".into()),
+        effort: None,
+        permission: "full".into(),
+        initial_prompt: None,
+        persona: None,
+        worker_id: None,
+        is_main: true,
+    };
+    let (mut new_state, _) = bot_thread_launch(
+        &new_launch,
+        AgentKind::Pi,
+        "bsess_new_main",
+        "C:/work",
+        "bsess_new_main",
+        false,
+        false,
+    );
+    assert_eq!(new_state.tab_id, "bsess_new_main");
+    assert!(new_state.messages.is_empty(), "fresh Main starts without old messages");
+    let new_model = composer_controls_for(&new_state).model_label;
+    assert!(
+        new_model.as_deref().unwrap_or("").to_lowercase().contains("kimi"),
+        "new composer must use the fresh Main model: {new_model:?}"
+    );
+    assert_ne!(old_model, new_model);
+
+    // The old ChatState transcript is replaced by the fresh empty Main, then
+    // new Main messages append normally.
+    let mut chat_state = mt_gpui_chat::view::state::ChatState::new();
+    chat_state.set_messages(old_state.messages.clone());
+    assert_eq!(chat_state.messages().len(), 1);
+    chat_state.set_messages(new_state.messages.clone());
+    assert!(chat_state.messages().is_empty());
+    new_state
+        .messages
+        .push(ChatMessage::new(Role::User, "new main message").with_status(MessageStatus::Complete));
+    chat_state.set_messages(new_state.messages.clone());
+    assert_eq!(chat_state.messages().len(), 1);
+    assert_eq!(chat_state.messages()[0].text, "new main message");
+}
+
+#[test]
+fn bot_chat_slot_renderer_requires_exact_requested_session() {
+    let bindings = vec![
+        (
+            "bot_reset".to_string(),
+            "bsess_old_main".to_string(),
+            Some("conv-old".to_string()),
+            "Main".to_string(),
+            Some(false),
+        ),
+        (
+            "bot_reset".to_string(),
+            "bsess_new_main".to_string(),
+            Some("conv-new".to_string()),
+            "Main".to_string(),
+            Some(false),
+        ),
+    ];
+    let matches = super::workspace_sessions::bot_chat_slot_matches;
+    assert!(matches(Some("bsess_new_main"), &bindings, "bot_reset", "bsess_new_main"));
+    assert!(matches(Some("bsess_old_main"), &bindings, "bot_reset", "bsess_old_main"));
+    assert!(
+        !matches(Some("bsess_old_main"), &bindings, "bot_reset", "bsess_new_main"),
+        "old active Main must never render under the new Main session banner"
+    );
+    assert!(!matches(Some("bsess_new_main"), &bindings, "other_bot", "bsess_new_main"));
+    assert!(!matches(None, &bindings, "bot_reset", "bsess_new_main"));
 }

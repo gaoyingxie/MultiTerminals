@@ -13,6 +13,61 @@ pub struct FileStamp {
     pub modified: Option<SystemTime>,
 }
 
+/// Pure bookkeeping shared (behind an `Arc<Mutex<_>>`) by the file watcher and
+/// toolbar manual reloads so:
+/// 1. a manual reload that already applied stamp S2 suppresses the watcher's next
+///    poll of S2 (no duplicate reload 500 ms later), and
+/// 2. out-of-order completion of two rapid manual reloads never lets an older
+///    read overwrite a newer one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReloadStampTracker {
+    last_applied: Option<FileStamp>,
+    manual_seq: u64,
+}
+
+impl ReloadStampTracker {
+    pub fn new(initial: Option<FileStamp>) -> Self {
+        Self {
+            last_applied: initial,
+            manual_seq: 0,
+        }
+    }
+
+    pub fn last_applied(&self) -> Option<FileStamp> {
+        self.last_applied
+    }
+
+    pub fn manual_seq(&self) -> u64 {
+        self.manual_seq
+    }
+
+    /// Whether the watcher should read and apply `observed` from disk.
+    pub fn needs_watch_reload(&self, observed: FileStamp, missing_reported: bool) -> bool {
+        missing_reported || self.last_applied != Some(observed)
+    }
+
+    /// Register a manual Reload click, invalidating all older in-flight reads.
+    pub fn begin_manual_reload(&mut self) -> u64 {
+        self.manual_seq = self.manual_seq.wrapping_add(1);
+        self.manual_seq
+    }
+
+    /// Apply a completed manual read only if `seq` is still the latest click;
+    /// records `stamp` so the watcher does not reload it a second time.
+    pub fn complete_manual_reload(&mut self, seq: u64, stamp: FileStamp) -> bool {
+        if seq != self.manual_seq {
+            return false;
+        }
+        self.last_applied = Some(stamp);
+        true
+    }
+
+    /// Record a stamp applied by initial load or by the watcher itself.
+    pub fn record_applied(&mut self, stamp: FileStamp) {
+        self.last_applied = Some(stamp);
+    }
+}
+
 /// Read the current `(len, modified)` stamp of `path` without reading file contents.
 pub fn stat_file(path: &Path) -> Result<FileStamp, String> {
     let meta = std::fs::metadata(path)
@@ -65,5 +120,51 @@ mod tests {
         assert!(read_validated_document(&wrong_ext).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stamp(len: u64, secs: u64) -> FileStamp {
+        FileStamp {
+            len,
+            modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+        }
+    }
+
+    #[test]
+    fn manual_reload_updates_shared_stamp_so_watcher_does_not_reload_twice() {
+        let s1 = stamp(100, 10);
+        let s2 = stamp(200, 20);
+        let mut tracker = ReloadStampTracker::new(Some(s1));
+        assert!(!tracker.needs_watch_reload(s1, false));
+
+        let seq = tracker.begin_manual_reload();
+        assert!(tracker.complete_manual_reload(seq, s2));
+        // 500 ms later the watcher stats S2 on disk: must skip it.
+        assert!(!tracker.needs_watch_reload(s2, false));
+        // A genuinely newer on-disk write S3 still triggers a watcher reload.
+        let s3 = stamp(300, 30);
+        assert!(tracker.needs_watch_reload(s3, false));
+        tracker.record_applied(s3);
+        assert!(!tracker.needs_watch_reload(s3, false));
+        // A previously reported missing-file condition is re-checked even on same stamp.
+        assert!(tracker.needs_watch_reload(s3, true));
+    }
+
+    #[test]
+    fn overlapping_manual_reloads_only_apply_the_latest_sequence() {
+        let s1 = stamp(100, 10);
+        let s2 = stamp(200, 20);
+        let s3 = stamp(300, 30);
+        let mut tracker = ReloadStampTracker::new(Some(s1));
+
+        let first = tracker.begin_manual_reload();
+        let second = tracker.begin_manual_reload();
+        assert_ne!(first, second);
+        // Second (newer) click finishes first and applies S3.
+        assert!(tracker.complete_manual_reload(second, s3));
+        // First (older, slower) disk read finishes later with S2: rejected.
+        assert!(!tracker.complete_manual_reload(first, s2));
+        assert_eq!(tracker.last_applied(), Some(s3));
+        // Watcher also won't re-apply S3 after the manual reload.
+        assert!(!tracker.needs_watch_reload(s3, false));
     }
 }

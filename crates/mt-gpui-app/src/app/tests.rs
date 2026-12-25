@@ -481,7 +481,12 @@ fn sidebar_working_spinner_shows_only_for_busy_without_attention_or_done() {
     assert!(!shows_working_spinner(false, true, true));
     let sidebar = include_str!("sidebar.rs");
     assert!(sidebar.contains("!is_dead && shows_working_spinner(has_attention, has_done, is_busy)"));
-    assert!(sidebar.contains("StatusDot::tone(theme, Tone::Accent)"));
+    // Status lives in the left mark slot: spinning scene arc for working, bell for done, no right-side check.
+    assert!(sidebar.contains("TimedTransformation::rotation("));
+    assert!(sidebar.contains("WORKING_ARC_SVG"));
+    assert!(sidebar.contains("colored_icon(IconName::Bell, 12., theme.done.to_hsla())"));
+    assert!(sidebar.contains(".child(Self::render_session_mark("));
+    assert!(!sidebar.contains("IconName::Check"));
     assert!(!sidebar.contains("Spinner::new()"));
 }
 
@@ -1042,5 +1047,157 @@ fn gear_menu_keeps_original_items_and_adds_terminal_submenu() {
     assert!(
         crate::menu_ui::slider_spec(&scrollback.id).is_some(),
         "scrollback must stay adjustable from the gear menu"
+    );
+}
+
+// ---------------------------------------------------- B-group regressions
+
+#[test]
+fn b1_requested_host_uses_init_backend_effective_result_for_both_consumers() {
+    // Host discovery times out inside `init_backend`: requested=true, effective=false.
+    let effective = crate::chat::resolve_effective_host(true, true, |requested| {
+        assert!(requested, "requested setting is forwarded to init_backend");
+        false // `orchestration::init_with_agent_host` fell back to local
+    });
+    let seen_by_app = effective;
+    let seen_by_workspace = effective;
+    assert_eq!(seen_by_app, seen_by_workspace);
+    assert!(!effective, "both consumers must agree on fallback (local)");
+
+    // Host available: effective=true for both.
+    let effective_ok = crate::chat::resolve_effective_host(true, true, |_| true);
+    assert!(effective_ok);
+
+    // Non-live plugin mode never enables host even when settings request it.
+    let mut init_called = false;
+    let fixture_effective = crate::chat::resolve_effective_host(true, false, |_| {
+        init_called = true;
+        true
+    });
+    assert!(!fixture_effective && !init_called);
+}
+
+#[test]
+fn b1_chat_agent_host_toggle_toast_explains_restart_and_env_override() {
+    use crate::app::actions::chat_agent_host_toggle_message;
+
+    let msg = chat_agent_host_toggle_message(true, false, None);
+    assert!(msg.to_lowercase().contains("restart"), "must mention restart: {msg}");
+    assert!(msg.contains("in-process backend"), "must state current backend unchanged: {msg}");
+
+    let msg_off = chat_agent_host_toggle_message(false, true, None);
+    assert!(msg_off.to_lowercase().contains("restart"));
+    assert!(msg_off.contains("agent host"));
+
+    let msg_same = chat_agent_host_toggle_message(false, false, None);
+    assert!(msg_same.contains("already using"));
+
+    let msg_env = chat_agent_host_toggle_message(false, true, Some("1"));
+    assert!(msg_env.contains("MT_AGENT_HOST=1"));
+}
+
+#[test]
+fn b3_kill_all_closes_backend_in_local_and_host_modes_keep_background_preserves_it() {
+    use super::sessions::close_cleanup_plan;
+    use crate::close_flow::CloseAction;
+
+    for host_active in [false, true] {
+        let plan = close_cleanup_plan(CloseAction::KeepAndClose, host_active);
+        assert!(plan.disconnect_backend, "keep-background detaches UI proxy");
+        assert!(!plan.stop_orchestration, "keep-background leaves orchestration alive");
+        assert!(!plan.shutdown_all_backend, "keep-background leaves chat sessions alive");
+        assert!(!plan.shutdown_host_daemon, "keep-background never kills host process");
+
+        let kill = close_cleanup_plan(CloseAction::KillAndClose, host_active);
+        assert!(kill.stop_orchestration, "Kill all stops orchestration in every mode");
+        assert!(kill.shutdown_all_backend, "Kill all closes all chat sessions on backend");
+        assert!(kill.clear_hot_checkpoints);
+        assert_eq!(kill.shutdown_host_daemon, host_active);
+
+        let cancel = close_cleanup_plan(CloseAction::Cancel, host_active);
+        assert!(!cancel.shutdown_all_backend && !cancel.stop_orchestration);
+    }
+}
+
+#[test]
+fn b4_pending_action_set_blocks_duplicate_clicks_until_completion() {
+    use crate::app::events::PendingActionSet;
+
+    let mut pending = PendingActionSet::default();
+    assert!(pending.try_begin("stop:w1"));
+    assert!(!pending.try_begin("stop:w1"), "duplicate click while in flight is ignored");
+    assert!(pending.is_pending("stop:w1"));
+    assert!(pending.try_begin("stop:w2"), "other worker unaffected");
+    pending.finish("stop:w1");
+    assert!(!pending.is_pending("stop:w1"));
+    assert!(pending.try_begin("stop:w1"), "allowed again after completion");
+}
+
+#[test]
+fn b5_conflict_feedback_finished_worker_confirms_first_active_sends_now() {
+    use crate::app::events::{conflict_feedback_dispatch_plan, review_resume_needs_confirmation};
+
+    let conflicts = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+
+    // Finished worker, first click: no dispatch (confirmation required).
+    assert!(review_resume_needs_confirmation(Some(false), false));
+    assert!(conflict_feedback_dispatch_plan("w-done", &conflicts, Some("main"), Some(false), false).is_none());
+
+    // After confirmation: dispatch proceeds with conflict prompt and clear_comments=false.
+    let (prompt, count, clear_comments) =
+        conflict_feedback_dispatch_plan("w-done", &conflicts, Some("main"), Some(false), true)
+            .expect("confirmed resume must produce a dispatch plan");
+    assert_eq!(count, 2);
+    assert!(!clear_comments, "conflict feedback must not clear inline draft comments");
+    assert!(prompt.contains("src/a.rs") && prompt.contains("w-done"));
+
+    // Active (or unknown) worker: sends immediately without confirmation.
+    for active in [Some(true), None] {
+        assert!(!review_resume_needs_confirmation(active, false));
+        assert!(conflict_feedback_dispatch_plan("w-active", &conflicts, None, active, false).is_some());
+    }
+}
+
+#[test]
+fn b5_conflict_resume_gate_resets_review_sending_state_without_sticky_banner() {
+    let target = mt_core::review::ReviewTarget::Worker { worker_id: "w-done".into() };
+    let mut state = crate::review::ReviewViewState::new(target);
+    state.open_merge_panel();
+    assert!(state.begin_sending_conflict_feedback());
+    assert!(state.sending_feedback);
+
+    // Exact sequence executed by `prompt_for_conflict_resume_confirmation` in
+    // `app/events.rs` through public `ReviewView` methods (`dismiss_inline_panel`
+    // calls `ReviewViewState::dismiss_inline_panel`).
+    state.require_resume_confirmation();
+    for _ in 0..2 {
+        if !state.pending_resume_feedback {
+            break;
+        }
+        state.dismiss_inline_panel();
+    }
+    assert!(!state.sending_feedback, "sending flag cleared so buttons re-enable");
+    assert!(!state.pending_resume_feedback, "inline comment resume bar stays hidden");
+    assert!(state.merge.open, "merge panel itself stays open");
+}
+
+
+#[test]
+fn typing_hot_path_invariants_avoid_redundant_redraws_and_disk_io() {
+    let chat_view = include_str!("../../../mt-gpui-chat/src/view/mod.rs");
+    assert!(!chat_view.contains("this.file_index.clone()"), "keystrokes must not clone file_index");
+    assert!(!chat_view.contains("this.commands.clone()"), "keystrokes must not clone commands");
+    assert!(chat_view.contains("if !this.any_input_focused(w, cx)"), "key_up must skip focused inputs");
+
+    let ws_events = include_str!("../chat/workspace_events.rs");
+    assert!(
+        ws_events.contains("slot.last_persisted_ledger.as_ref() == Some(&value)"),
+        "streaming RPC must deduplicate unchanged delivery ledger writes"
+    );
+
+    let app_events = include_str!("events.rs");
+    assert!(
+        app_events.contains("if title_changed { cx.notify(); }"),
+        "ordinary PTY data chunks must not unconditionally redraw top-level AppView"
     );
 }

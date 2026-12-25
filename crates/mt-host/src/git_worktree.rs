@@ -545,6 +545,86 @@ pub fn parse_worktree_list_porcelain(output: &str) -> Vec<ListedWorktree> {
     entries
 }
 
+/// Validate that `worktree_path` is a safe removal target strictly inside `worktrees_root`
+/// (never equal to `worktrees_root` or `repo_root`, absolute, with no `..` components).
+///
+/// Pure filesystem/path check with no mutation; safe to call even when the directory
+/// no longer exists on disk. Returns the resolved canonical path on success.
+pub fn verify_worktree_removal_target(
+    worktrees_root: &Path,
+    repo_root: &Path,
+    worktree_path: &Path,
+) -> Result<PathBuf, String> {
+    if worktree_path.as_os_str().is_empty() || !worktree_path.is_absolute() {
+        return Err(format!(
+            "worktree path '{}' must be an absolute non-empty path",
+            worktree_path.display()
+        ));
+    }
+    if worktree_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "worktree path '{}' contains parent-directory components",
+            worktree_path.display()
+        ));
+    }
+    let root = canonical_or_resolve(worktrees_root);
+    let repo = canonical_or_resolve(repo_root);
+    let target = canonical_or_resolve(worktree_path);
+    let (root_key, repo_key, target_key) = (
+        normalized_path_key(&root),
+        normalized_path_key(&repo),
+        normalized_path_key(&target),
+    );
+    if target_key.is_empty() || root_key.is_empty() || target_key == root_key {
+        return Err(format!(
+            "worktree path '{}' must not be the worktrees root '{}'",
+            target.display(),
+            root.display()
+        ));
+    }
+    if target_key == repo_key {
+        return Err(format!(
+            "refusing to remove main repository directory '{}'",
+            repo.display()
+        ));
+    }
+    if !is_path_within(&root, &target) {
+        return Err(format!(
+            "worktree path '{}' is outside allowed worktrees directory '{}'",
+            target.display(),
+            root.display()
+        ));
+    }
+    Ok(target)
+}
+
+fn canonical_or_resolve(path: &Path) -> PathBuf {
+    if path.exists() {
+        return clean_path_buf(path);
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut base = clean_path_buf(cur);
+            for comp in missing.iter().rev() {
+                base.push(comp);
+            }
+            return base;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return clean_path_buf(path),
+        }
+    }
+}
+
 /// Remove a git worktree and optionally delete its branch according to `opts`.
 pub fn remove_worktree(
     repo: &Path,
@@ -552,6 +632,14 @@ pub fn remove_worktree(
     branch: Option<&str>,
     opts: &RemoveOptions,
 ) -> Result<(), String> {
+    if normalized_path_key(&canonical_or_resolve(worktree_path))
+        == normalized_path_key(&canonical_or_resolve(repo))
+    {
+        return Err(format!(
+            "refusing to remove main repository working directory '{}'",
+            worktree_path.display()
+        ));
+    }
     let wt_str = strip_windows_verbatim_prefix(worktree_path);
     if worktree_path.exists() {
         let args: Vec<&str> = if opts.force {
@@ -562,7 +650,12 @@ pub fn remove_worktree(
         let remove = run_git(repo, &args)?;
         if !remove.status.success() {
             if opts.force {
-                let _ = fs::remove_dir_all(worktree_path);
+                fs::remove_dir_all(worktree_path).map_err(|err| {
+                    format!(
+                        "git worktree remove failed and fallback removal of directory '{}' failed: {err}; branch was not deleted",
+                        worktree_path.display()
+                    )
+                })?;
                 let _ = prune_worktrees(repo);
             } else {
                 let stderr = String::from_utf8_lossy(&remove.stderr).trim().to_string();
@@ -577,6 +670,13 @@ pub fn remove_worktree(
         let _ = prune_worktrees(repo);
     }
 
+    if worktree_path.exists() {
+        return Err(format!(
+            "worktree directory '{}' still exists after removal; branch was not deleted",
+            worktree_path.display()
+        ));
+    }
+
     if opts.delete_branch {
         if let Some(br) = branch.map(str::trim).filter(|s| !s.is_empty()) {
             let prefix_ok = opts.allowed_branch_prefixes.is_empty()
@@ -584,9 +684,15 @@ pub fn remove_worktree(
                     .allowed_branch_prefixes
                     .iter()
                     .any(|prefix| br.starts_with(prefix.as_str()));
-            if prefix_ok && validate_branch_name(br).is_ok() {
+            if prefix_ok && validate_branch_name(br).is_ok() && branch_exists(repo, br) {
                 let flag = if opts.force { "-D" } else { "-d" };
-                let _ = run_git(repo, &["branch", flag, br]);
+                let del = run_git(repo, &["branch", flag, br])?;
+                if !del.status.success() {
+                    let stderr = String::from_utf8_lossy(&del.stderr).trim().to_string();
+                    return Err(format!(
+                        "worktree directory removed, but deleting branch '{br}' failed: {stderr}"
+                    ));
+                }
             }
         }
     }
@@ -846,6 +952,79 @@ prunable gitdir file points to non-existent location
         assert!(!branch_exists(&created.repo_root, "mt-wf/run1/step-1"));
 
         prune_worktrees(&created.repo_root).unwrap();
+
+        let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn verify_removal_target_rejects_outside_root_and_main_repo() {
+        let wt_root = temp_dir("verify-wt-root");
+        let other_root = temp_dir("verify-other-root");
+        fs::create_dir_all(&wt_root).unwrap();
+        let inside = wt_root.join("wrk-1");
+        fs::create_dir_all(&inside).unwrap();
+        let outside = other_root.join("important");
+        fs::create_dir_all(&outside).unwrap();
+
+        assert!(verify_worktree_removal_target(&wt_root, &other_root, &inside).is_ok());
+        assert!(verify_worktree_removal_target(&wt_root, &outside, &outside).is_err());
+        assert!(verify_worktree_removal_target(&wt_root, &wt_root, &wt_root).is_err());
+        assert!(verify_worktree_removal_target(&wt_root, &inside, &wt_root).is_err());
+        assert!(verify_worktree_removal_target(&wt_root, &outside, Path::new("relative")).is_err());
+        assert!(verify_worktree_removal_target(
+            &wt_root,
+            &outside,
+            &wt_root.join("..").join("outside"),
+        )
+        .is_err());
+        // Non-existent child directly under worktrees_root is fine for stale cleanup.
+        assert!(verify_worktree_removal_target(&wt_root, &outside, &wt_root.join("wrk-gone")).is_ok());
+
+        let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&other_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_worktree_fallback_failure_keeps_branch_and_reports_err() {
+        let repo = init_git_repo("remove-fail-repo");
+        let wt_root = temp_dir("remove-fail-wts");
+        let spec = WorktreeSpec {
+            source_cwd: &repo,
+            worktrees_root: &wt_root,
+            dir_name: "locked-step",
+            branch: "mt-worker/locked-step",
+            base_ref: "HEAD",
+            reuse_existing: true,
+            reset_branch: true,
+        };
+        let created = create_worktree(&spec).unwrap();
+
+        // A process whose current directory is inside the worktree blocks both
+        // `git worktree remove` and `remove_dir_all` on Windows.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .current_dir(&created.path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let opts = RemoveOptions {
+            force: true,
+            delete_branch: true,
+            allowed_branch_prefixes: vec!["mt-worker/".into()],
+        };
+        let res = remove_worktree(&repo, &created.path, Some(&created.branch), &opts);
+        let branch_survived = branch_exists(&repo, &created.branch);
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(res.is_err(), "removal must report Err when directory cannot be removed: {res:?}");
+        assert!(branch_survived, "branch must not be deleted while worktree dir still exists");
 
         let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);

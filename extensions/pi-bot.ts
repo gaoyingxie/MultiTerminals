@@ -5,10 +5,10 @@
  * pi configuration). No-op for ordinary non-bot tabs: activates only when
  * both `MT_BOT_ID` and `MT_BOT_HOME` are present in the environment.
  *
- * On every `before_agent_start`, reads `SOUL.md`, `MEMORY.md`, `bot.json`
- * (linked projects / skills), local skill directories, and the recent
- * `memory/*.md` file list fresh from `MT_BOT_HOME` so edits made in the UI or
- * by the bot itself take effect on the very next turn.
+ * The prompt context is snapshotted once per session (first `before_agent_start`)
+ * and frozen for the rest of that session, so editing `MEMORY.md` or
+ * `memory/*.md` mid-session never rewrites the prefix cache. A new session,
+ * `/clear`, or session switch clears the snapshot and reads fresh state.
  *
  * # Failure policy
  *
@@ -21,6 +21,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const MAX_FILE_CHARS = 24_000
+export const MAX_MEMORY_CHARS = 8_000
+export const MEMORY_TRUNCATION_NOTE =
+  '... [truncated: keep MEMORY.md concise and move details to memory/*.md]'
 const MAX_RECENT_NOTES = 15
 const MAX_LINKED_PROJECTS = 12
 const MAX_SKILLS = 24
@@ -36,12 +39,31 @@ interface BotMetadataSummary {
   declaredSkills: string[]
 }
 
+function truncateAtLine(raw: string, maxChars: number): string {
+  const head = raw.slice(0, maxChars)
+  const cut = head.lastIndexOf('\n')
+  return (cut > 0 ? head.slice(0, cut) : head).trimEnd()
+}
+
 function readOptionalFile(filePath: string): string {
   try {
     const raw = readFileSync(filePath, 'utf8').trim()
     if (!raw) return ''
     if (raw.length > MAX_FILE_CHARS) {
-      return `${raw.slice(0, MAX_FILE_CHARS).trimEnd()}\n...[truncated]`
+      return `${truncateAtLine(raw, MAX_FILE_CHARS)}\n...[truncated]`
+    }
+    return raw
+  } catch {
+    return ''
+  }
+}
+
+function readMemoryFile(filePath: string): string {
+  try {
+    const raw = readFileSync(filePath, 'utf8').trim()
+    if (!raw) return ''
+    if (raw.length > MAX_MEMORY_CHARS) {
+      return `${truncateAtLine(raw, MAX_MEMORY_CHARS)}\n${MEMORY_TRUNCATION_NOTE}`
     }
     return raw
   } catch {
@@ -179,7 +201,7 @@ export function buildBotContext(
   if (!trimmedHome) return null
 
   const soul = readOptionalFile(join(trimmedHome, 'SOUL.md'))
-  const memory = readOptionalFile(join(trimmedHome, 'MEMORY.md'))
+  const memory = readMemoryFile(join(trimmedHome, 'MEMORY.md'))
   const recentNotes = listRecentMemoryNotes(trimmedHome)
   const { linkedProjects, declaredSkills } = readBotMetadata(trimmedHome)
   const skills = collectSkills(trimmedHome, linkedProjects, declaredSkills)
@@ -219,42 +241,50 @@ export function buildBotContext(
     sections.push(`### Recent Memory Notes\n${list}`)
   }
 
-  const cliLines = ['### Bot CLI (`mt-bot`)']
-  if (trimmedCmd) {
-    cliLines.push(`Bridge: ${trimmedCmd}`)
-  } else {
-    cliLines.push('Bridge: `$MT_BOT_CMD`')
-  }
-  cliLines.push(
-    '- Profile & memory: `profile`, `memory read`, `memory append --text <text|->`, `memory note --name <YYYY-MM-DD|slug> --text <text|-> [--overwrite]`',
-    '- Items ledger: `item list [--status <s>]`, `item create --title <t> [--description <d|->] [--status <s>] [--priority <p>]`, `item update --id <id> [--status <s>] [--priority <p>] [--note <text|->]`, `item ask --prompt <q|-> [--title <t>] [--id <id>] [--options "A,B"]`',
-    '- Automations: `automation list`, `automation create --title <t> --prompt <p|-> --kind <cron|interval|once> --expr <e>`, `automation toggle --id <id> --enabled <true|false>`, `automation delete --id <id>`',
-    '- Cross-bot: `roster`, `handoff --to <bot-id|name|folder> --title <t> --message <m|-> [--kind handoff|question|status] [--priority <p>]`, `handoffs [--direction inbox|outbox|all]`',
-    '- Suggestions & tools: `suggest --title <t> [--rationale <r|->] [--project <p>] [--priority <p>]`, `tools list`, `tools test --name <n>`, `tools propose --name <n> --url <u> [--reason <r|->]`',
-    '- Threads: `threads [--all]`, `main reset` (archive Main & start a fresh Main thread)',
-    '- Keep `MEMORY.md` concise and durable; write dated details with `memory note`. Use `item ask` when a decision from the owner is required, or `handoff` to coordinate with peer bots. Run `--help` for all flags.',
-  )
+  const cliLines = [
+    '### Bot CLI (`mt-bot`)',
+    trimmedCmd ? `Run: ${trimmedCmd} / \`$MT_BOT_CMD\`` : 'Run: `$MT_BOT_CMD`',
+    'profile; memory read|append --text <t>; memory note --name <date|slug> --text <t> [--overwrite]',
+    'item list [--status <s>]; item create --title <t> [--description <d>] [--status <s>] [--priority low|normal|high|urgent]; item update --id <id> [--status <s>] [--priority <p>] [--note <t>] [--artifact <path>]; item ask --prompt <q> [--title <t>] [--id <id>] [--options <a,b,c>]',
+    'automation list|create --title <t> --prompt <p> --kind cron|interval|once --expr <e> [--disabled]|toggle --id <id> --enabled <true|false>|delete --id <id>',
+    'roster; handoff --to <bot|folder> --title <t> --message <m> [--kind handoff|question|status] [--priority <p>]; handoffs [--direction inbox|outbox|all]',
+    'suggest --title <t> [--rationale <r>|--project <p>|--priority <p>]; tools list|test|propose',
+    'threads [--all]; thread close --id <id> (not Main); main reset',
+    '### Asking the Owner',
+    'chat ask_user_question (clickable option cards; recommended first, one call, no prose lists); mt-bot item ask (needs_you) for blocking decisions/approvals.',
+  ]
   sections.push(cliLines.join('\n'))
 
   if ((sessionRole ?? '').trim().toLowerCase() === 'main') {
     sections.push(
       [
         '### Main Coordinator Thread Rules',
-        '- You are the **Main Coordinator** for this bot. Stay responsive to the owner, triage requests, track items/memory, and dispatch execution to background Task Threads (`mt-orch`) — **never** tie up Main doing long implementation, debugging, testing, or multi-step repo work directly.',
-        '- **Handle directly in Main**: Answer questions from `SOUL.md`/`MEMORY.md`/items, run quick single-step read-only checks (status, small file lookup, `mt-bot threads`, `mt-orch list`), update `MEMORY.md`/`memory/*.md`, and manage items/automations/handoffs via `mt-bot`.',
-        '- **Mandatory delegation to Task Threads**: Any code edit, bug fix, investigation across a repository, build/test run, refactor, or multi-step work **must** be dispatched as a background Task Thread via `mt-orch spawn --task <prompt> --cwd <project_path> [--item <item_id>]`.',
-        '- **Worktree default**: For code modifications, fixes, or builds in a git repository, pass `--worktree` by default so the Task Thread runs in an isolated git worktree without disturbing the owner\'s working tree. For read-only research or non-git tasks, omit `--worktree` and run in `--cwd <project_path>`.',
-        '- **Do not poke around the repo before dispatching**: When a request clearly belongs to a Task Thread, do not run exploratory `ls`, `git log`, `grep`, or file reads in Main first — state the objective clearly in `--task` and let the worker investigate.',
-        '- **Check live workers first**: Run `mt-orch list` before spawning a second worker on the same project or item; prefer `mt-orch send --to <id>` to follow up on an active Task Thread.',
-        '- **Bot home is notes-only**: Never clone repos, create worktrees, or install project dependencies inside `$MT_BOT_HOME` — keep it strictly for `SOUL.md`, `MEMORY.md`, `memory/*.md`, and skills.',
-        '- **Immediate handoff & turn end**: Once Task Thread(s) are spawned (and linked to work items), reply concisely in 1–2 lines stating what was started and **end your turn immediately**. Never sleep or poll waiting for workers.',
-        '- **Waking on Task updates & questions**: When a Task Thread finishes or fails, Main wakes automatically — synthesize the result, update the item and `MEMORY.md` if durable, and report concisely to the owner. When a Task Thread calls `ask`, Main wakes first: answer via `mt-orch send --to <id>` if your memory already decides it, otherwise ask the owner (`ask_user_question` in chat, or `mt-bot item ask` when async) and forward the answer.',
-        '- **Context hygiene**: This Main thread stays pinned and cannot be closed; when context grows large or the owner asks to start fresh, persist durable state to `MEMORY.md` and run `mt-bot main reset` (or let the owner click Reset Main).',
+        'Main: triage, answer SOUL/MEMORY/items, quick checks (mt-bot threads, mt-orch list), manage items/automations/handoffs; no long coding/debug/test/multi-step.',
+        '- **Mandatory delegation to Task Threads**: edit/fix/research/build/test/refactor/multi-step -> mt-orch spawn --task <task> --cwd <path> [--item <id>]; --worktree for git changes/builds (not read-only).',
+        '- No repo poking; mt-orch list/send --to <id>; after spawn+link reply 1-2 lines, end turn (no polling).',
+        '- $MT_BOT_HOME notes/skills only; no repos/worktrees/deps.',
+        '- Task done/fail: report + update item/MEMORY; ask: mt-orch send --to <id> or owner (ask_user_question / async mt-bot item ask), forward.',
+        '- Pinned: save MEMORY.md; mt-bot main reset on growth/owner ask.',
       ].join('\n'),
     )
   }
 
   return sections.join('\n\n')
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function sessionIdOf(event: any, ctx: any): string {
+  try {
+    const id = ctx?.sessionManager?.getSessionId?.()
+    if (typeof id === 'string') return id.trim()
+  } catch {
+    // Replaced/older context: fall through to event fields.
+  }
+  for (const key of ['sessionId', 'session_id']) {
+    const value = event?.[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -285,16 +315,29 @@ export default function (pi: any): void {
     const botHome = (process.env.MT_BOT_HOME ?? '').trim()
     if (!botId || !botHome || typeof pi?.on !== 'function') return
 
+    // Cache the rendered context per session: the system prompt must stay
+    // byte-identical across turns unless a new session starts.
+    let snapshot: { sessionId: string; context: string } | null = null
+    const resetSnapshot = () => {
+      snapshot = null
+    }
+    pi.on('session_start', resetSnapshot)
+    pi.on('session_shutdown', resetSnapshot)
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    pi.on('before_agent_start', (event: any) => {
+    pi.on('before_agent_start', (event: any, ctx?: any) => {
       try {
         const base = typeof event?.systemPrompt === 'string' ? event.systemPrompt : ''
         if (!base) return undefined
-        const cmd = (process.env.MT_BOT_CMD ?? '').trim()
-        const sessionRole = (process.env.MT_BOT_SESSION_ROLE ?? '').trim()
-        const context = buildBotContext(botHome, cmd, botId, sessionRole)
-        if (!context) return undefined
-        return { systemPrompt: `${base}\n\n${context}` }
+        const sessionId = sessionIdOf(event, ctx)
+        if (snapshot === null || snapshot.sessionId !== sessionId) {
+          const cmd = (process.env.MT_BOT_CMD ?? '').trim()
+          const sessionRole = (process.env.MT_BOT_SESSION_ROLE ?? '').trim()
+          const context = buildBotContext(botHome, cmd, botId, sessionRole)
+          if (!context) return undefined
+          snapshot = { sessionId, context }
+        }
+        return { systemPrompt: `${base}\n\n${snapshot.context}` }
       } catch {
         return undefined
       }

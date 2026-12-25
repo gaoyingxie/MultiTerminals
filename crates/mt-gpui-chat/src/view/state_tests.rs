@@ -525,6 +525,7 @@ fn subagent_sheet_targets_messages_and_background_rosters() {
         id: "b1".into(),
         description: "Run the build".into(),
         kind: "local_bash".into(),
+        model: None,
         started_at: 12.0,
     }]);
     assert!(state.open_background_subagent("b1"));
@@ -739,10 +740,18 @@ fn view_history_recalls_visible_prompts_and_skill_insert() {
 fn view_context_meter_and_bars_state() {
     let mut state = ChatState::new();
     assert!(state.context_meter().is_none());
-    state.set_context_meter(12_300, 200_000, 6, false);
-    assert_eq!(state.context_meter(), Some("12.3k / 200k"));
-    state.set_context_meter(150_000, 200_000, 75, true);
-    assert_eq!(state.context_meter(), Some("150k / 200k"));
+    state.set_context_meter(12_300, 200_000, 6, false, None);
+    let estimated = state.context_meter().unwrap();
+    assert_eq!((estimated.tokens, estimated.window, estimated.percent, estimated.measured), (12_300, 200_000, 6, false));
+    let popover = estimated.popover(None);
+    assert_eq!(popover.percent_label, "6%");
+    assert!(!popover.percent_label.contains("left"));
+    assert_eq!(popover.used_label, "12,300 used");
+    assert_eq!(popover.max_label, "Max 200,000");
+    assert_eq!((popover.output_speed_label, popover.cache_hit_label), (None, None));
+    state.set_context_meter(150_000, 200_000, 75, true, Some(83.3));
+    assert_eq!(state.context_meter().map(|m| m.percent), Some(75));
+    assert!(!state.set_context_meter(150_000, 200_000, 75, true, Some(83.3)));
     assert!(state.tps().is_none());
     state.set_tps(Some(24.55));
     assert_eq!(state.tps(), Some(24.55));
@@ -949,6 +958,26 @@ fn text_attachments_embed_content_and_enforce_limits() {
     assert!(empty.attach_text_bytes("bin.dat", &[0xff, 0x00, 0x01]).is_err());
 }
 
+#[test]
+fn text_attachment_total_message_budget_truncates_and_notifies() {
+    let mut state = ChatState::new();
+    let chunk = vec![b'a'; 60_000];
+    for i in 0..6 {
+        state
+            .attach_text_bytes(&format!("f{i}.txt"), &chunk)
+            .unwrap();
+    }
+    let submission = state.take_submission().unwrap();
+    assert!(submission.text.contains("[attachment] f0.txt"));
+    assert!(submission.text.contains(attachment::TEXT_ATTACHMENT_TRUNCATION_NOTE));
+    assert!(!submission.text.contains("[attachment] f5.txt"));
+    assert!(
+        submission.text.len() <= attachment::MAX_TOTAL_TEXT_ATTACHMENT_BYTES + 500,
+        "message attachment bundle must stay near 256 KiB (got {})",
+        submission.text.len()
+    );
+}
+
 
 #[test]
 fn consecutive_subagent_calls_group_into_roster() {
@@ -1086,3 +1115,129 @@ fn view_completion_keys_are_ignored_without_open_popup() {
     assert!(state.completion().is_none());
 }
 
+
+#[test]
+fn context_popover_is_compact_telemetry_without_left_and_with_usage_tiers() {
+    let meter = ContextMeter {
+        tokens: 96_548,
+        window: 1_000_000,
+        percent: 10,
+        measured: true,
+        cache_hit_rate: Some(92.4),
+    };
+    let popover = meter.popover(Some(658.41));
+    assert_eq!(popover.percent_label, "10%");
+    assert!(!popover.percent_label.contains("left"));
+    assert_eq!(popover.used_label, "96,548 used");
+    assert_eq!(popover.max_label, "Max 1,000,000");
+    assert_eq!(popover.output_speed_label.as_deref(), Some("658.4 tps"));
+    assert_eq!(popover.cache_hit_label.as_deref(), Some("92.4%"));
+    assert_eq!(popover.tone, ContextTone::Normal);
+    assert!((popover.bar_fraction - 0.10).abs() < 0.0001);
+
+    let empty = ContextMeter { tokens: 5, window: 0, percent: 1, measured: false, cache_hit_rate: None }
+        .popover(None);
+    assert_eq!(empty.percent_label, "1%");
+    assert!(!empty.percent_label.contains("left"));
+    assert_eq!(empty.max_label, "Max —");
+    assert_eq!((empty.output_speed_label, empty.cache_hit_label), (None, None));
+    assert!((empty.bar_fraction - 0.03).abs() < 0.0001);
+
+    let zero = ContextMeter { tokens: 0, window: 100, percent: 0, measured: true, cache_hit_rate: Some(0.0) };
+    assert_eq!(zero.popover(Some(f64::NAN)).bar_fraction, 0.0);
+    assert_eq!(zero.popover(Some(-1.0)).output_speed_label, None);
+
+    assert_eq!(ContextTone::for_percent(0), ContextTone::Normal);
+    assert_eq!(ContextTone::for_percent(69), ContextTone::Normal);
+    assert_eq!(ContextTone::for_percent(70), ContextTone::Warning);
+    assert_eq!(ContextTone::for_percent(84), ContextTone::Warning);
+    assert_eq!(ContextTone::for_percent(85), ContextTone::Danger);
+    assert_eq!(ContextTone::for_percent(150), ContextTone::Danger);
+
+    let clamped = ContextMeter {
+        tokens: 100,
+        window: 100,
+        percent: 150,
+        measured: true,
+        cache_hit_rate: Some(140.5),
+    }
+    .popover(Some(1.25));
+    assert_eq!(clamped.percent_label, "100%");
+    assert_eq!(clamped.cache_hit_label.as_deref(), Some("100.0%"));
+    assert_eq!(clamped.output_speed_label.as_deref(), Some("1.2 tps"));
+    assert_eq!(clamped.bar_fraction, 1.0);
+
+    let mut state = ChatState::new();
+    state.set_context_meter(10, 100, 50, true, Some(140.5));
+    assert_eq!(state.context_meter().and_then(|m| m.cache_hit_rate), Some(100.0));
+    state.set_context_meter(10, 100, 50, true, Some(f64::NAN));
+    assert_eq!(state.context_meter().and_then(|m| m.cache_hit_rate), None);
+}
+
+
+#[test]
+fn has_completion_trigger_fast_path_only_matches_slash_prefix_or_at_sign() {
+    assert!(!has_completion_trigger(""));
+    assert!(!has_completion_trigger("hello world"));
+    assert!(!has_completion_trigger("中文打字测试 123"));
+    assert!(!has_completion_trigger("path/to/file.rs"));
+    assert!(has_completion_trigger("/help"));
+    assert!(has_completion_trigger("check @src/main.rs"));
+    assert!(has_completion_trigger("@"));
+}
+
+#[test]
+fn apply_composer_change_skips_notify_during_ordinary_typing_and_notifies_on_transitions() {
+    let files = vec!["src/main.rs".to_string(), "src/lib.rs".to_string()];
+    let commands = vec![ChatCommand {
+        name: "help".into(),
+        description: "Show help".into(),
+        source: String::new(),
+        argument_hint: None,
+    }];
+    let mut state = ChatState::new();
+
+    // First non-whitespace char flips can_send false -> true: notifies once, no completion.
+    assert_eq!(state.apply_composer_change("h".into(), Some(&files), &commands, true), (true, false));
+    assert!(state.completion().is_none());
+
+    // Continued ordinary typing keeps can_send true and has no completion trigger: zero notifies.
+    for next in ["he", "hel", "hello", "hello 你好世界", "hello 你好世界 path/a/b"] {
+        assert_eq!(
+            state.apply_composer_change(next.into(), Some(&files), &commands, true),
+            (false, false),
+            "ordinary keystroke `{next}` must not trigger full ChatView redraw"
+        );
+    }
+
+    // Triggering `@` opens file completion and notifies + resets popup scroll.
+    assert_eq!(state.apply_composer_change("check @src".into(), Some(&files), &commands, true), (true, true));
+    assert!(state.completion().is_some());
+
+    // Closing completion via trailing space notifies once without scrolling an absent popup.
+    assert_eq!(state.apply_composer_change("check @src ".into(), Some(&files), &commands, true), (true, false));
+    assert!(state.completion().is_none());
+
+    // Typing after completion closes stays silent again.
+    assert_eq!(state.apply_composer_change("check @src please".into(), Some(&files), &commands, true), (false, false));
+
+    // Clearing back to empty flips can_send true -> false: notifies once.
+    assert_eq!(state.apply_composer_change(String::new(), Some(&files), &commands, true), (true, false));
+
+    // With a pending quote already enabling send, typing the first char does not even flip can_send.
+    state.push_pending_quote("quoted", "User");
+    assert!(state.can_send());
+    assert_eq!(state.apply_composer_change("reply".into(), Some(&files), &commands, true), (false, false));
+}
+
+#[test]
+fn selection_quote_model_equality_suppresses_redundant_empty_selection_sync() {
+    use super::super::selection_model::{SelectionQuoteModel, SelectionRowKind};
+    let a = SelectionQuoteModel::new();
+    let b = SelectionQuoteModel::new();
+    assert_eq!(a, b);
+
+    let mut c = SelectionQuoteModel::new();
+    c.set_row(0, SelectionRowKind::Assistant, Some(1000), Some("selected"));
+    assert_ne!(a, c);
+}

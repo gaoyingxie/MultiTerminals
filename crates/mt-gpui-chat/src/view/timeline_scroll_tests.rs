@@ -255,6 +255,31 @@ fn tool_run_toggle_keeps_anchor_without_reset() {
 }
 
 #[test]
+fn status_clock_changes_preserve_anchor_without_row_churn() {
+    let mut state = ChatState::new();
+    state.set_messages(vec![
+        ChatMessage::new(Role::User, "question").with_timestamp_ms(1_000),
+        ChatMessage::new(Role::Assistant, "answer").with_timestamp_ms(2_000),
+    ]);
+    let rows_before = state.display_rows().to_vec();
+    let mut scroll = loaded_scroll(&state);
+    place_at(&scroll, 1, 12.0);
+
+    state.set_busy(true);
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(top(&scroll), (1, 12.0));
+
+    let mut messages = state.messages().to_vec();
+    messages[0].duration_ms = Some(5_000);
+    state.set_messages(messages);
+    assert_eq!(state.display_rows(), rows_before.as_slice());
+    assert_eq!(scroll.handle().item_count(), rows_before.len());
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(top(&scroll), (1, 12.0));
+    assert!(!scroll.is_following());
+}
+
+#[test]
 fn thread_switch_and_session_reset_start_at_bottom() {
     let mut state = loaded_state(12);
     state.set_pinned_to_bottom(false);
@@ -361,4 +386,31 @@ fn unrelated_same_length_conversation_resets_to_bottom() {
     assert_eq!(outcome, SyncOutcome::ResetToBottom);
     assert!(scroll.is_following());
     assert_eq!(top(&scroll), (10, 0.0));
+}
+
+#[test]
+fn row_height_hint_and_estimated_height_reserve_fixed_meta_slot() {
+    use crate::view::state::{
+        estimate_item_height, ITEM_HEADER_HEIGHT, ITEM_PADDING, LINE_HEIGHT, META_SLOT_HEIGHT,
+        META_SLOT_TOP_GAP,
+    };
+    assert_eq!(
+        ROW_HEIGHT_HINT,
+        ITEM_HEADER_HEIGHT + ITEM_PADDING + LINE_HEIGHT * 2.0 + META_SLOT_HEIGHT + META_SLOT_TOP_GAP
+    );
+    let mut state = ChatState::new();
+    state.set_messages(vec![ChatMessage::new(Role::User, "好").with_timestamp_ms(1_000)]);
+    let item = state.timeline()[0].clone();
+    assert_eq!(
+        estimate_item_height(&item),
+        ITEM_HEADER_HEIGHT + ITEM_PADDING + LINE_HEIGHT + META_SLOT_HEIGHT + META_SLOT_TOP_GAP
+    );
+    let mut scroll = loaded_scroll(&state);
+    place_at(&scroll, 0, 7.0);
+    let offsets_before = state.metrics().offsets.clone();
+    let rows_before = state.display_rows().to_vec();
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(top(&scroll), (0, 7.0));
+    assert_eq!(state.metrics().offsets, offsets_before);
+    assert_eq!(state.display_rows(), rows_before.as_slice());
 }

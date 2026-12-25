@@ -39,6 +39,28 @@ use super::*;
 
 pub(super) use super::session_registry::preferred_chat_session;
 
+pub(crate) fn chat_agent_host_toggle_message(
+    setting_enabled: bool,
+    active_host: bool,
+    env_override: Option<&str>,
+) -> String {
+    let current_backend = if active_host { "the agent host" } else { "the in-process backend" };
+    if let Some(val) = env_override.map(str::trim).filter(|v| matches!(*v, "1" | "0")) {
+        return format!(
+            "Background chat keepalive preference saved, but MT_AGENT_HOST={val} overrides it on launch. Restarting with the same MT_AGENT_HOST keeps {}; this window is unchanged.",
+            if val == "1" { "the agent host" } else { "the in-process backend" }
+        );
+    }
+    let word = if setting_enabled { "enabled" } else { "disabled" };
+    if setting_enabled == active_host {
+        format!("Background chat keepalive {word}; this window is already using {current_backend}.")
+    } else {
+        format!(
+            "Background chat keepalive {word} for the next launch. Takes effect only after restarting the app; this window keeps using {current_backend}."
+        )
+    }
+}
+
 fn menu_item(id: &str, label: &str, group_start: bool) -> MenuItem {
     MenuItem {
         id: id.to_string(),
@@ -204,7 +226,7 @@ impl AppView {
             }),
             cx,
         );
-        mt_gpui_browser::open_or_focus(initial_url, self.settings.theme.browser_theme(), cx);
+        mt_gpui_browser::open_or_focus(initial_url, self.settings.theme.browser_theme(), cx); mt_core::host_spi::set_browser_open(true);
     }
 
     pub(super) fn adjust_font_size(&mut self, delta: f64, cx: &mut Context<Self>) {
@@ -778,6 +800,9 @@ impl AppView {
                     self.status = "Workspace not removed (last workspace or missing)".to_string();
                 }
             }
+            ConfirmAction::SendConflictFeedback => {
+                self.confirm_pending_conflict_feedback(cx);
+            }
         }
         cx.notify();
     }
@@ -810,6 +835,7 @@ impl AppView {
             cx.stop_propagation();
             if is_esc {
                 self.confirm_dialog = None;
+                self.pending_conflict_feedback = None;
                 cx.notify();
             } else if is_enter {
                 self.confirm_action(cx);
@@ -975,12 +1001,9 @@ impl AppView {
             MenuEffect::ToggleChatAgentHost => {
                 self.update_settings(cx, |s| s.toggle_chat_agent_host());
                 let enabled = self.settings.chat_agent_host;
-                let message = if enabled {
-                    "Background chat keepalive enabled for next launch."
-                } else {
-                    "Background chat keepalive disabled."
-                };
-                self.status = message.to_string();
+                let env_override = std::env::var(mt_core::agent_host::MT_AGENT_HOST_ENV).ok();
+                let message = chat_agent_host_toggle_message(enabled, self.agent_host_active, env_override.as_deref());
+                self.status = message.clone();
                 self.set_toast(message, false);
             }
             MenuEffect::TogglePptxReviewer => self.toggle_pptx_reviewer(cx),
@@ -1565,6 +1588,7 @@ impl AppView {
     }
 
     fn request_remove_project(&mut self, project_id: &str, cx: &mut Context<Self>) {
+        self.pending_conflict_feedback = None;
         let Some(name) = self.workspace.state.projects.iter().find(|p| p.id == project_id).map(|p| p.name.clone()) else { return };
         self.confirm_dialog = Some(ConfirmDialog {
             title: format!("Remove project \"{name}\"?"),
@@ -1576,6 +1600,7 @@ impl AppView {
     }
 
     fn request_remove_workspace(&mut self, workspace_id: &str, cx: &mut Context<Self>) {
+        self.pending_conflict_feedback = None;
         let Some(name) = self.workspace.state.workspaces.iter().find(|w| w.id == workspace_id).map(|w| w.name.clone()) else { return };
         if self.workspace.state.workspaces.len() <= 1 {
             self.status = "Cannot remove the last workspace".to_string();

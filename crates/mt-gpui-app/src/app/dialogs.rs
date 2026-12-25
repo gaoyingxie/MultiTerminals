@@ -319,7 +319,7 @@ impl AppView {
         let (px0, py0) = state.pos;
         let viewport_w = window.viewport_size().width.as_f32();
         let viewport_h = window.viewport_size().height.as_f32();
-        let panel_w = 240.0f32;
+        let panel_w = menu_ui::CONTEXT_MENU_WIDTH;
         let max_h = (viewport_h - 16.0).max(60.0);
 
         let mut overlay = div()
@@ -334,7 +334,7 @@ impl AppView {
         for (depth, level_items) in levels.iter().enumerate() {
             let est_h = menu_panel_est_height(level_items, max_h);
             let pos = if depth == 0 {
-                let x = px0.min((viewport_w - panel_w - 6.0).max(6.0)).max(6.0);
+                let x = menu_ui::clamp_menu_x(px0, viewport_w);
                 let y = if py0 + est_h > viewport_h - 6.0 { (py0 - est_h).max(6.0) } else { py0.max(6.0) };
                 (x, y)
             } else {

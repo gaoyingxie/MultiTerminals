@@ -128,16 +128,32 @@ impl OrchestrationService {
         ];
         if let Some(p) = &self.bridge_script { envs.push(("MT_ORCH_SCRIPT".into(), p.display().to_string())); }
         if let Some(cmd) = self.bridge_command() { envs.push(("MT_ORCH_CMD".into(), cmd)); }
-        if let Some(p) = &self.browser_script { envs.push(("MT_BROWSER_SCRIPT".into(), p.display().to_string())); }
-        if let Some(cmd) = self.browser_bridge_command() { envs.push(("MT_BROWSER_CMD".into(), cmd)); }
+        if should_inject_browser_env(&ctx.session_id) {
+            if let Some(p) = &self.browser_script { envs.push(("MT_BROWSER_SCRIPT".into(), p.display().to_string())); }
+            if let Some(cmd) = self.browser_bridge_command() { envs.push(("MT_BROWSER_CMD".into(), cmd)); } if crate::host_spi::browser_open() { envs.push(("MT_BROWSER_OPEN".into(), "1".into())); }
+        }
         if let Some(wid) = &ctx.worker_id { envs.push(("MT_WORKER_ID".into(), wid.clone())); }
         envs
     }
 
     pub fn shutdown(&self) {
         if self.shutdown.swap(true, Ordering::SeqCst) { return; }
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        // Keep waking the blocking accept() loop until the server thread has
+        // exited: a single 200ms wake connection can time out under load and
+        // would otherwise leave `join()` blocked forever.
+        let wake_addr = self.addr;
+        let server_exited = Arc::new(AtomicBool::new(false));
+        let wake_done = Arc::clone(&server_exited);
+        let waker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !wake_done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
         if let Some(h) = self.server_thread.lock_or_recover().take() { let _ = h.join(); }
+        server_exited.store(true, Ordering::SeqCst);
+        let _ = waker.join();
         if let Some(h) = self.watchdog_thread.lock_or_recover().take() { let _ = h.join(); }
         let tabs_to_stop: Vec<String> = {
             let reg = &mut *self.registry.lock_or_recover();
@@ -185,6 +201,7 @@ pub fn map_claude_permission(permission: &str) -> &'static str {
 }
 
 pub fn build_worker_spec(launch: &WorkerLaunch) -> Result<crate::chat_process::ValidatedLaunchSpec, String> {
+    record_worker_browser_origin(launch);
     let pi_session_file = (launch.resume && launch.agent == "pi").then(|| {
         crate::pi_session::sessions(&launch.cwd).into_iter().find(|s| s.id == launch.session_id).map(|s| s.path)
     }).flatten();
@@ -198,6 +215,71 @@ pub fn build_worker_spec(launch: &WorkerLaunch) -> Result<crate::chat_process::V
         split_pi_model_prefix: false, effort: launch.effort.clone(), thinking_level: None,
         extra_args: Vec::new(), bot_id: None,
     })
+}
+
+/// Register worker `session_id` -> browser bot restriction on the server side so
+/// a Bot cannot escape browser gating by spawning a Task Thread (`mt-orch spawn`).
+fn record_worker_browser_origin(launch: &WorkerLaunch) {
+    if crate::host_spi::is_bot_or_inherited_session(&launch.parent_session_id) {
+        let bot_id = crate::host_spi::resolve_session_bot_id(&launch.parent_session_id);
+        crate::host_spi::record_bot_worker_identity(&launch.session_id, bot_id.as_deref());
+        // Also key by tab_id in case a child resolves identity through its tab.
+        crate::host_spi::record_bot_worker_identity(&launch.tab_id, bot_id.as_deref());
+    } else {
+        crate::host_spi::record_non_bot_session_identity(&launch.session_id);
+        crate::host_spi::record_non_bot_session_identity(&launch.tab_id);
+    }
+}
+
+/// Whether browser bridge bootstrap variables should be injected for `session_id`.
+fn should_inject_browser_env(session_id: &str) -> bool {
+    !crate::host_spi::is_bot_or_inherited_session(session_id)
+}
+
+#[cfg(test)]
+mod worker_browser_origin_tests {
+    use super::*;
+
+    fn make_launch(parent_session_id: &str, worker_session_id: &str, tag: &str) -> WorkerLaunch {
+        WorkerLaunch {
+            worker_id: format!("wrk-d2-{tag}"),
+            parent_session_id: parent_session_id.to_string(),
+            tab_id: format!("orch-wrk-d2-{tag}"),
+            session_id: worker_session_id.to_string(),
+            agent: "claude".to_string(),
+            cwd: std::env::temp_dir().display().to_string(),
+            provider: None,
+            model: None,
+            effort: None,
+            permission: "default".to_string(),
+            resume: false,
+        }
+    }
+
+    #[test]
+    fn worker_spawned_by_bot_inherits_browser_restriction_and_env_stripping() {
+        let bot_parent = format!("d2-bot-parent-{}", mt_host::mint_uuid_v4());
+        crate::host_spi::record_bot_session_identity(&bot_parent, Some("bot_parent_d2"));
+        let worker_sid = mt_host::mint_uuid_v4();
+        let launch = make_launch(&bot_parent, &worker_sid, "bot");
+        assert!(build_worker_spec(&launch).is_ok());
+
+        // Worker session is now server-side registered as inheriting Bot restriction.
+        assert!(crate::host_spi::is_bot_or_inherited_session(&worker_sid));
+        assert!(crate::host_spi::session_bot_identity(&worker_sid).is_some_and(|i| i.is_bot_restricted()));
+        assert!(!should_inject_browser_env(&worker_sid));
+    }
+
+    #[test]
+    fn worker_spawned_by_human_session_keeps_browser_bootstrap_allowed() {
+        let human_parent = format!("d2-human-parent-{}", mt_host::mint_uuid_v4());
+        crate::host_spi::record_non_bot_session_identity(&human_parent);
+        let worker_sid = mt_host::mint_uuid_v4();
+        let launch = make_launch(&human_parent, &worker_sid, "human");
+        assert!(build_worker_spec(&launch).is_ok());
+        assert!(!crate::host_spi::is_bot_or_inherited_session(&worker_sid));
+        assert!(should_inject_browser_env(&worker_sid));
+    }
 }
 
 struct LiveRuntime { app: Arc<App>, events: Arc<dyn OrchEventSink> }
@@ -561,17 +643,17 @@ pub fn claude_system_prompt(role: OrchRole) -> Option<String> {
 pub fn build_claude_system_prompt(role: OrchRole) -> String {
     match role {
         OrchRole::Coordinator => concat!(
-            "MultiTerminals Orchestration: run node with env var MT_ORCH_SCRIPT. ",
-            "Core: spawn --task TEXT [--model ID] [--worktree], models, send --to ID --message TEXT, list, stop (--worker ID or --all). ",
-            "Prefer this bridge over built-in Agent or subagent tools for workers, multi-agent runs, specific models or CLIs, parallel edits, worktrees, cross-project or trackable tasks; use built-in subagents only for quick read-only lookups. ",
-            "Omit --agent unless asked to switch CLI (inherits current session); check models first, and use --worktree for parallel edits in one repo. ",
-            "Max 8 active workers; results auto-wake this session (do not poll). Pass - with stdin for multi-line text; run --help for full flags (effort, timeout, send-key, DAG/gates, resume)."
+            "MultiTerminals Orchestration: run node with env MT_ORCH_SCRIPT. ",
+            "Core: spawn --task TEXT [--model ID] [--worktree], models, send --to ID --message TEXT, list, stop --worker ID or --all. ",
+            "Prefer over built-in Agent/subagent tools for workers, multi-model runs, parallel edits, worktrees, cross-project/trackable tasks; built-in subagents only for quick read-only lookups. ",
+            "Omit --agent unless switching CLI; check models first; --worktree for parallel repo edits. ",
+            "Max 8 active workers; auto-wake on results (no polling). - reads stdin; --help all flags (effort, timeout, send-key, DAG/gates, resume)."
         ).to_string(),
         OrchRole::Worker => concat!(
             "MultiTerminals Worker: delegated background worker (nested spawn disabled). ",
-            "Run node with env var MT_ORCH_SCRIPT. Stay strictly on task. ",
-            "If blocked run ask --question TEXT [--options A,B]. ",
-            "Before ending your turn always run done --summary TEXT [--status completed or failed] [--artifacts PATHS] (pass - with stdin for multi-line text)."
+            "Run node with env MT_ORCH_SCRIPT; stay strictly on task. ",
+            "If blocked: ask --question TEXT [--options A,B]. ",
+            "Before ending turn always done --summary TEXT [--status completed or failed] [--artifacts PATHS] (- reads stdin)."
         ).to_string(),
     }
 }
@@ -586,9 +668,9 @@ pub fn browser_system_prompt() -> Option<String> {
 
 pub fn build_browser_system_prompt() -> String {
     concat!(
-        "MultiTerminals Local Browser: run node with env var MT_BROWSER_SCRIPT (or MT_BROWSER_CMD) to control the built-in WebView2 browser (default policy allows localhost, 127.0.0.1, and [::1] only). ",
+        "MultiTerminals Local Browser: run node with MT_BROWSER_SCRIPT (or MT_BROWSER_CMD) to control the built-in WebView2 browser (localhost/127.0.0.1/[::1] policy only). ",
         "Commands: status, open [URL], navigate URL, snapshot, click SELECTOR, type SELECTOR TEXT, console, screenshot [--out PATH]. ",
-        "Write commands return structured effects with newly emitted consoleErrors and httpErrors (HTTP 4xx/5xx)."
+        "Write commands return effects with new consoleErrors/httpErrors (HTTP 4xx/5xx)."
     )
     .to_string()
 }

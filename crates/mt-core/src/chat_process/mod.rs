@@ -292,10 +292,25 @@ pub fn resolve_launch_envelope(spec: ChatProcessSpec) -> crate::agent_host::Laun
         .clone()
         .filter(|id| !id.trim().is_empty());
     let session_id = coordinator_session_id(&envelope.spec);
+    match bot_id.as_deref() {
+        Some(id) => {
+            crate::host_spi::record_bot_session_identity(&session_id, Some(id));
+            crate::host_spi::record_bot_session_identity(&envelope.spec.tab_id, Some(id));
+        }
+        None if crate::host_spi::is_bot_or_inherited_session(&session_id) => {
+            let inherited = crate::host_spi::resolve_session_bot_id(&session_id);
+            crate::host_spi::record_bot_session_identity(&session_id, inherited.as_deref());
+        }
+        None => {
+            crate::host_spi::record_non_bot_session_identity(&session_id);
+            crate::host_spi::record_non_bot_session_identity(&envelope.spec.tab_id);
+        }
+    }
     let orch = crate::orchestration::LaunchContext::coordinator(session_id);
     let visuals_dir = visuals_dir_for(&envelope.spec, true);
     envelope.extra_env = crate::orchestration::env_for_launch(&orch)
         .into_iter()
+        .filter(|(key, _)| bot_id.is_none() || (key != "MT_BROWSER_CMD" && key != "MT_BROWSER_SCRIPT"))
         .collect();
     if let Some(bot_id) = bot_id.as_deref() {
         envelope.extra_env.extend(crate::host_spi::env_for_session(

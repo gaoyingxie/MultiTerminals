@@ -6,6 +6,9 @@ pub const MAX_IMAGE_COUNT: usize = 20;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 64 * 1024;
 pub const MAX_TEXT_ATTACHMENT_COUNT: usize = 20;
+pub const MAX_TOTAL_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+pub const TEXT_ATTACHMENT_TRUNCATION_NOTE: &str =
+    "... [truncated: total text attachment budget exceeded]";
 
 pub const IMAGE_MIME_BY_EXTENSION: &[(&str, &str)] = &[
     ("png", "image/png"),
@@ -74,6 +77,21 @@ impl TextAttachment {
         if self.name.is_empty() { format!("{} · text", self.bytes) } else { format!("{} · text", self.name) }
     }
     pub fn prompt_block(&self) -> String { format!("[attachment] {}\n{}", self.name, self.content) }
+}
+pub fn compose_text_attachments(attachments: &[TextAttachment], max_total_bytes: usize) -> String {
+    let mut out = String::new();
+    for att in attachments {
+        let block = att.prompt_block();
+        let sep = if out.is_empty() { 0 } else { 2 };
+        let remaining = max_total_bytes.saturating_sub(out.len() + sep);
+        if block.len() <= remaining { if sep > 0 { out.push_str("\n\n"); } out.push_str(&block); continue; }
+        let end = (0..=remaining.min(block.len())).rev().find(|&i| block.is_char_boundary(i)).unwrap_or(0);
+        if sep > 0 { out.push_str("\n\n"); }
+        out.push_str(block[..end].trim_end());
+        out.push_str("\n\n"); out.push_str(TEXT_ATTACHMENT_TRUNCATION_NOTE);
+        return out;
+    }
+    out
 }
 
 pub fn decode_text_attachment(name: &str, bytes: &[u8]) -> Result<String, String> {
@@ -329,6 +347,37 @@ mod tests {
             Err(AttachmentError::TotalSizeExceeded)
         );
         assert_eq!(validate_image_add(1, MAX_IMAGE_BYTES - 5, 5), Ok(()));
+    }
+
+    #[test]
+    fn text_attachment_total_budget_truncates_once_and_keeps_valid_utf8() {
+        let first = TextAttachment::new("a.txt", None, "a".repeat(100), 100);
+        let second = TextAttachment::new("b.txt", None, "é".repeat(100), 200);
+        let first_block = first.prompt_block();
+        let exact = compose_text_attachments(std::slice::from_ref(&first), first_block.len());
+        assert_eq!(exact, first_block);
+        assert!(!exact.contains(TEXT_ATTACHMENT_TRUNCATION_NOTE));
+
+        let budget = first_block.len() + 20;
+        let truncated = compose_text_attachments(&[first.clone(), second.clone()], budget);
+        assert!(truncated.starts_with(&first_block));
+        assert!(truncated.ends_with(TEXT_ATTACHMENT_TRUNCATION_NOTE));
+        assert_eq!(truncated.matches(TEXT_ATTACHMENT_TRUNCATION_NOTE).count(), 1);
+        let note = format!("\n\n{TEXT_ATTACHMENT_TRUNCATION_NOTE}");
+        let body = truncated.trim_end_matches(note.as_str());
+        assert!(body.len() <= budget);
+
+        let skipped = compose_text_attachments(
+            &[
+                TextAttachment::new("one.txt", None, "x".repeat(20), 20),
+                TextAttachment::new("two.txt", None, "y".repeat(20), 20),
+                TextAttachment::new("three.txt", None, "z".repeat(20), 20),
+            ],
+            TextAttachment::new("one.txt", None, "x".repeat(20), 20).prompt_block().len(),
+        );
+        assert!(skipped.contains("[attachment] one.txt"));
+        assert!(!skipped.contains("[attachment] two.txt"));
+        assert!(skipped.ends_with(TEXT_ATTACHMENT_TRUNCATION_NOTE));
     }
 
     #[test]

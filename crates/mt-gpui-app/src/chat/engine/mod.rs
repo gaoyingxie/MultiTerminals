@@ -37,8 +37,11 @@ mod view_sync;
 mod hot_state;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod engine_regression_tests;
 
 pub use approval::{abort_line, MCP_STATUS_REQUEST_ID};
+pub(crate) use commands::preserve_turn_metadata;
 pub use commands::{
     compact_start_notice, fork_target_spec, load_conversation_history_messages,
     load_history_before_watermark, parse_own_command, resolve_fork_point, strip_for_edit,
@@ -201,6 +204,8 @@ pub struct ChatSessionState {
     pub archived: bool,
     /// Live background tasks published by Pi (`mt-subagents`) / Claude.
     pub background_tasks: Vec<ChatBackgroundTask>,
+    /// Claude `task_id` -> `resolvedModel` learned from Agent tool results; survives roster refreshes.
+    pub background_task_models: HashMap<String, String>,
     /// Task Dock snapshots (open goal or latest todo list) from tool results.
     pub task_dock: TaskDockState,
     // ------------------------------------------------ parity state (0.9.9)
@@ -295,6 +300,8 @@ pub struct ChatSessionState {
     /// Streaming speed clock: first delta, last delta, message start (epoch ms).
     pub speed_started_ms: Option<u64>,
     pub speed_first_ms: Option<u64>,
+    /// Claude turn generation time banked across API messages (matches 0.9.9's `apiGenerationMs`).
+    pub speed_banked_ms: f64,
     pub speed_last_ms: Option<u64>,
     /// Start of the live turn in progress (reuses the user row stamp); taken on settle.
     pub live_turn_started_ms: Option<i64>,
@@ -410,6 +417,7 @@ impl ChatSessionState {
             started: false,
             archived: false,
             background_tasks: Vec::new(),
+            background_task_models: HashMap::new(),
             task_dock: TaskDockState::default(),
             model: None,
             provider: None,
@@ -467,6 +475,7 @@ impl ChatSessionState {
             pending_tps: None,
             speed_started_ms: None,
             speed_first_ms: None,
+            speed_banked_ms: 0.0,
             speed_last_ms: None,
             live_turn_started_ms: None,
             context_report: Vec::new(),
@@ -546,9 +555,11 @@ impl ChatSessionState {
     pub fn tps(&self) -> Option<f64> { self.usage.as_ref().and_then(|u| u.tps).or(self.pending_tps) }
     pub(super) fn reset_conversation_state(&mut self) {
         self.usage = None; self.pending_tps = None; self.live_turn_started_ms = None;
+        self.speed_banked_ms = 0.0;
         self.messages.clear();
         self.task_dock = Default::default();
         self.compacting = false; self.compact_reported = false; self.pi_manual_compacting = false; self.codex_compaction_usage_updated = false;
+        self.pending_codex_compact = false;
         self.clear_user_echo_tracking();
     }
 
@@ -561,12 +572,22 @@ impl ChatSessionState {
     }
     fn now_ms() -> f64 { Self::now_ms_u64() as f64 }
 
-    /// The agent's own clock for the newest turn; it wins over row timestamps.
+    /// Locate the user row that opened the active timed turn, or `None` when no
+    /// user turn is being timed (e.g. `/compact` or a late result). Never falls
+    /// back to the last user row, which could belong to an earlier turn.
+    fn turn_user_index(&self, started: Option<i64>) -> Option<usize> {
+        let started = started?;
+        self.messages.iter().rposition(|m| m.role == Role::User && !m.steer && m.timestamp_ms == Some(started))
+    }
+
+    /// The agent's own clock for the active turn; it wins over row timestamps.
     fn note_turn_duration(&mut self, ms: f64) {
         if !ms.is_finite() || ms <= 0.0 { return; }
-        if let Some(user) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) {
-            user.duration_ms = Some(ms.round() as i64);
-        }
+        let Some(started) = self.live_turn_started_ms else { return; };
+        let Some(index) = self.turn_user_index(Some(started)) else { return; };
+        let value = ms.round() as i64;
+        let user = &mut self.messages[index];
+        user.duration_ms = Some(user.duration_ms.map_or(value, |old| old.max(value)));
     }
 
     /// Fallback when the agent reported no `turn_duration`: bound the turn from
@@ -574,10 +595,11 @@ impl ChatSessionState {
     fn finish_turn_clock(&mut self) {
         let Some(started) = self.live_turn_started_ms.take() else { return; };
         let now = Self::now_ms_u64() as i64;
-        let Some(user) = self.messages.iter_mut().rev().find(|m| m.role == Role::User) else { return; };
-        if user.duration_ms.is_some() { return; }
+        let Some(index) = self.turn_user_index(Some(started)) else { return; };
+        let user = &mut self.messages[index];
         if user.timestamp_ms.is_none() { user.timestamp_ms = Some(started); }
-        user.duration_ms = Some(now.saturating_sub(started).max(0));
+        let elapsed = now.saturating_sub(started).max(0);
+        user.duration_ms = Some(user.duration_ms.map_or(elapsed, |old| old.max(elapsed)));
     }
 
     fn speed_clock_open(&mut self) {
@@ -595,6 +617,11 @@ impl ChatSessionState {
         self.speed_started_ms = None;
         self.speed_first_ms = None;
         self.speed_last_ms = None;
+    }
+    /// Bank the open API message's generation window into `speed_banked_ms` (Claude multi-request turns).
+    pub(super) fn bank_speed_window(&mut self) {
+        if let Some(ms) = self.speed_elapsed_ms(None) { self.speed_banked_ms += ms; }
+        self.speed_clock_reset();
     }
     fn speed_elapsed_ms(&self, fallback: Option<f64>) -> Option<f64> {
         let begin = self.speed_first_ms.or(self.speed_started_ms)?;
@@ -674,8 +701,9 @@ impl ChatSessionState {
             if id.is_empty() { return None; }
             let description = o.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Background task").into();
             let kind = o.get("task_type").or_else(|| o.get("type")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("task").into();
+            let model = self.background_task_models.get(id).cloned();
             let started_at = self.background_tasks.iter().find(|t| t.id == id).map_or(now, |t| t.started_at);
-            Some(ChatBackgroundTask { id: id.into(), description, kind, started_at })
+            Some(ChatBackgroundTask { id: id.into(), description, kind, model, started_at })
         }).collect();
     }
 
@@ -778,16 +806,18 @@ impl ChatSessionState {
         }
     }
 
-    fn settle_running(&mut self) {
+    /// Settle every row that could still look active to a viewer: any row still
+    /// in `Streaming` (assistant, reasoning, tool, or system) and any tool row
+    /// whose structured state still says `running`. Only call when the whole
+    /// turn or session has ended or when applying stored history — never on
+    /// mid-turn message updates where parallel tools are still running.
+    pub(super) fn settle_running(&mut self) {
         for row in &mut self.messages {
-            if matches!(row.role, Role::Assistant | Role::Reasoning) && row.status == MessageStatus::Streaming {
+            if row.status == MessageStatus::Streaming {
                 row.status = MessageStatus::Complete;
             }
-            if row.role == Role::Tool {
-                if let Some(t) = row.tool.as_mut().filter(|t| t.running) {
-                    t.running = false;
-                    if row.status == MessageStatus::Streaming { row.status = MessageStatus::Complete; }
-                }
+            if let Some(tool) = row.tool.as_mut() {
+                tool.running = false;
             }
         }
     }
@@ -883,12 +913,31 @@ impl ChatSessionState {
     }
 
     pub(super) fn push_user_message(&mut self, text: &str, images: &[ChatImage]) {
+        self.push_user_row(text, images, false);
+    }
+
+    /// Push a mid-turn steer user row: marked `steer`, it neither restarts
+    /// `live_turn_started_ms` nor opens a new turn segment in the view.
+    pub(super) fn push_steer_user_message(&mut self, text: &str, images: &[ChatImage]) {
+        self.push_user_row(text, images, true);
+    }
+
+    fn push_user_row(&mut self, text: &str, images: &[ChatImage], steer: bool) {
+        let now = Self::now_ms_u64() as i64;
+        let mut row = ChatMessage::new(Role::User, text)
+            .with_images(images.to_vec())
+            .with_status(MessageStatus::Complete)
+            .with_steer(steer);
+        if row.timestamp_ms.is_none() { row = row.with_timestamp_ms(now); }
+        if steer {
+            self.messages.push(row);
+            return;
+        }
         self.task_dock.note_user_prompt();
         self.hint_bar = None;
-        let now = Self::now_ms_u64() as i64;
-        let row = ChatMessage::new(Role::User, text).with_images(images.to_vec()).with_status(MessageStatus::Complete);
-        let row = if row.timestamp_ms.is_some() { row } else { row.with_timestamp_ms(now) };
-        self.live_turn_started_ms = Some(row.timestamp_ms.unwrap_or(now));
+        if self.live_turn_started_ms.is_none() || !self.busy {
+            self.live_turn_started_ms = Some(row.timestamp_ms.unwrap_or(now));
+        }
         self.messages.push(row);
         if self.title_auto.is_none() {
             if !mt_gpui_chat::model::find::visible_row("user", text).text.trim().is_empty() { self.seed_title_from(text); }
@@ -899,6 +948,22 @@ impl ChatSessionState {
     pub fn echo_user(&mut self, text: &str) { self.echo_user_with_images(text, &[]); }
     pub fn echo_user_with_images(&mut self, text: &str, images: &[ChatImage]) {
         self.push_user_message(text, images);
+        self.track_echoed_user(text, images);
+    }
+
+    /// Optimistic steer echo that keeps turn timing on the original opener.
+    /// `track` keeps the row in `echoed_users` so a later wire `userMessage`
+    /// confirmation is consumed instead of duplicated.
+    pub(super) fn echo_steer_user_with_images(&mut self, text: &str, images: &[ChatImage]) {
+        self.push_steer_user_message(text, images);
+    }
+
+    pub(super) fn echo_steer_user_tracked(&mut self, text: &str, images: &[ChatImage]) {
+        self.push_steer_user_message(text, images);
+        self.track_echoed_user(text, images);
+    }
+
+    fn track_echoed_user(&mut self, text: &str, images: &[ChatImage]) {
         if matches!(self.agent, AgentKind::Pi | AgentKind::Codex) {
             self.echoed_users.push_back(EchoedUser {
                 text: text.to_string(),
@@ -923,6 +988,7 @@ impl ChatSessionState {
             self.finish_reasoning(MessageStatus::Complete);
             self.settle_running();
             self.finish_turn_clock();
+            if self.hint_bar.as_ref().is_some_and(commands::is_busy_switch_hint) { self.hint_bar = None; }
             if was_busy || self.started { self.status = "Idle".into(); }
         }
     }
@@ -980,6 +1046,9 @@ impl ChatSessionState {
             self.pending_codex_compact = false;
             return vec![self.send_codex_request("thread/compact/start", json!({"threadId": thread}))];
         }
+        // Keep a queued user turn waiting while compaction is running; the
+        // compaction completion handlers call back into this method to send it.
+        if self.compacting { return Vec::new(); }
         let Some(p) = self.pending_codex_turn.take() else { return Vec::new(); };
         if self.codex_thread_id.is_none() { self.pending_codex_turn = Some(p); return Vec::new(); }
         self.build_send_effects(&p.text, &p.images, &p.send_id)

@@ -89,12 +89,15 @@ fn render_console_row(graph: &'static GraphiteTheme, entry: &ConsoleEntry) -> An
         (Some(src), None) => Some(src.clone()),
         _ => None,
     };
+    // Stored `text` is already capped at ingestion; preview only the leading
+    // characters needed by the truncated single-line drawer row each frame.
+    let preview = crate::cdp_protocol::truncate_chars(&entry.text, 512);
 
     h_stack(8.)
         .w_full().min_w_0().py(px(2.)).px(px(4.)).rounded(px(3.))
         .font_family(MONO_FONT_FAMILY).text_size(px(11.))
         .child(div().flex_none().w(px(30.)).font_weight(FontWeight::SEMIBOLD).text_color(badge_color).child(entry.level.label()))
-        .child(div().flex_1().min_w_0().text_color(text_color).truncate().child(entry.text.clone()))
+        .child(div().flex_1().min_w_0().text_color(text_color).truncate().child(preview))
         .when_some(location, |el, loc| {
             el.child(div().flex_none().max_w(px(240.)).text_color(graph.fg_faint.to_hsla()).truncate().child(loc))
         })

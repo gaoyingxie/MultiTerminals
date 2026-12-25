@@ -14,10 +14,10 @@ use gpui::{px, FollowMode, ListOffset, ListState};
 
 use crate::view::state::{
     ChatMessage, ChatState, DisplayRow, Role, TimelineItem, ITEM_HEADER_HEIGHT, ITEM_PADDING,
-    LINE_HEIGHT,
+    LINE_HEIGHT, META_SLOT_HEIGHT, META_SLOT_TOP_GAP,
 };
 
-const ROW_HEIGHT_HINT: f32 = ITEM_HEADER_HEIGHT + ITEM_PADDING + LINE_HEIGHT * 2.0;
+const ROW_HEIGHT_HINT: f32 = ITEM_HEADER_HEIGHT + ITEM_PADDING + LINE_HEIGHT * 2.0 + META_SLOT_HEIGHT + META_SLOT_TOP_GAP;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RowKey {
@@ -114,6 +114,7 @@ fn rows_related(old_keys: &[RowKey], new_keys: &[RowKey]) -> bool {
     let new_set: HashSet<&RowKey> = new_keys.iter().collect();
     old_keys.iter().any(|key| new_set.contains(key))
 }
+
 
 fn remap_row(old_keys: &[RowKey], new_keys: &[RowKey], old_row: usize) -> usize {
     let new_len = new_keys.len();
@@ -282,6 +283,12 @@ impl TimelineScroll {
     }
 
     /// Streaming text delta: same row structure only remeasures the tail row.
+    pub fn remeasure_row(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        let range = (row < self.len).then_some(row..row + 1)?;
+        self.list.remeasure_items(range.clone());
+        Some(range)
+    }
+
     pub fn sync_streaming(&mut self, state: &ChatState) -> SyncOutcome {
         let rows = state.display_rows();
         if self.len == rows.len() && self.rows.as_slice() == rows {
@@ -309,7 +316,9 @@ impl TimelineScroll {
         self.sync_structural(state)
     }
 
-    /// Display-only mutations (busy flip, turn fold, tool-run toggle).
+    /// Display-only mutations (busy flip, turn fold, tool-run toggle). Turn
+    /// status headers have a fixed height, so phase/clock updates need no
+    /// remeasure when the display-row structure is unchanged.
     pub fn sync_general(&mut self, state: &ChatState) -> SyncOutcome {
         let rows = state.display_rows();
         if self.len == rows.len() && self.rows.as_slice() == rows {

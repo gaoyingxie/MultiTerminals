@@ -6,34 +6,50 @@ use std::path::Path;
 use super::local_tools::{format_gh_preamble_section, gh_status_for_preamble, GhAuthStatus};
 use super::types::{BotRecord, BotSessionRole};
 
+pub const MAX_MEMORY_CHARS: usize = 8_000;
+pub const MEMORY_TRUNCATION_NOTE: &str = "... [truncated: keep MEMORY.md concise and move details to memory/*.md]";
 #[allow(dead_code)]
 pub fn build_preamble(bot: &BotRecord, bot_cmd: Option<&str>, extra_automation_rules: bool) -> String {
     build_preamble_with_peers(bot, &[], bot_cmd, extra_automation_rules, false)
 }
-
 pub fn build_preamble_with_peers(bot: &BotRecord, peers: &[BotRecord], bot_cmd: Option<&str>, extra_automation_rules: bool, is_tidy_up: bool) -> String {
     build_preamble_for_role(bot, peers, bot_cmd, BotSessionRole::Chat, extra_automation_rules, is_tidy_up)
 }
-
 pub fn build_preamble_for_role(bot: &BotRecord, peers: &[BotRecord], bot_cmd: Option<&str>, role: BotSessionRole, extra_automation_rules: bool, is_tidy_up: bool) -> String {
     let gh = gh_status_for_preamble();
     build_preamble_with_gh_and_role(bot, peers, bot_cmd, role, extra_automation_rules, is_tidy_up, gh.as_ref())
 }
-
 pub fn build_preamble_with_gh(bot: &BotRecord, peers: &[BotRecord], bot_cmd: Option<&str>, extra_automation_rules: bool, is_tidy_up: bool, gh_status: Option<&GhAuthStatus>) -> String {
     build_preamble_with_gh_and_role(bot, peers, bot_cmd, BotSessionRole::Chat, extra_automation_rules, is_tidy_up, gh_status)
 }
-
 fn push_section(out: &mut String, section: &str) {
     if !section.is_empty() {
         out.push_str(section);
         if !out.ends_with("\n\n") { out.push('\n'); }
     }
 }
+fn budgeted_memory(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_MEMORY_CHARS { return trimmed.to_string(); }
+    let end = trimmed.char_indices().nth(MAX_MEMORY_CHARS).map(|(idx, _)| idx).unwrap_or(trimmed.len());
+    let slice = &trimmed[..end];
+    let head = slice.rfind('\n').filter(|&pos| pos > 0).map(|pos| slice[..pos].trim_end()).unwrap_or_else(|| slice.trim_end());
+    format!("{head}\n{MEMORY_TRUNCATION_NOTE}")
+}
+pub fn automation_rules(_is_tidy_up: bool) -> &'static str {
+    concat!(
+        "## Headless Automation Rules (Quiet Protocol)\n- Background run with no interactive owner watching: act autonomously, log durable findings to `memory/*.md` or items via `mt-bot.mjs`, and escalate blocking decisions with `item ask` (`needs_you`).\n",
+        "- Quiet protocol: if nothing is actionable and no owner attention is needed, respond with exactly `NO_REPLY` and nothing else.\n")
+}
 
+pub fn memory_tidy_up_rules() -> &'static str {
+    concat!(
+        "## Memory Tidy-up Rules\n- Edit only `MEMORY.md` and `memory/*.md` inside your own bot home; never touch linked project code, git state, or external files.\n",
+        "- Deduplicate stale entries, distill dated notes into concise one-line facts in `MEMORY.md`, and respond `NO_REPLY` if memory is already clean.\n")
+}
 pub fn build_preamble_with_gh_and_role(
     bot: &BotRecord, peers: &[BotRecord], bot_cmd: Option<&str>, role: BotSessionRole,
-    extra_automation_rules: bool, is_tidy_up: bool, gh_status: Option<&GhAuthStatus>,
+    extra_automation_rules: bool, _is_tidy_up: bool, gh_status: Option<&GhAuthStatus>,
 ) -> String {
     let home = Path::new(&bot.home_path);
     let soul = fs::read_to_string(home.join("SOUL.md")).unwrap_or_default();
@@ -41,79 +57,44 @@ pub fn build_preamble_with_gh_and_role(
     let cmd = bot_cmd.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("node \"$MT_BOT_SCRIPT\"");
     let role_suffix = if bot.role.trim().is_empty() { String::new() } else { format!(", role: {}", bot.role.trim()) };
 
-    let mut out = format!("## MultiTerminals Bot Identity\nYou are **{}** (id: `{}`{role_suffix}).\nHome directory: `{}`\n\n", bot.name, bot.id, bot.home_path);
+    let mut out = format!(
+        "## MultiTerminals Bot Identity\nYou are **{}** (id: `{}`{role_suffix}).\nHome directory: `{}`\n\n",
+        bot.name, bot.id, bot.home_path
+    );
     push_section(&mut out, &super::projects::format_linked_projects_section(&bot.linked_projects, &super::workspaces::read(home), super::now_ms()));
     push_section(&mut out, &format_mounted_skills_section(home));
     push_section(&mut out, &format_local_skills_section(home));
     let roster = super::handoff::format_roster_section(peers, &bot.id);
     if !roster.trim().is_empty() { out.push_str(roster.trim_end()); out.push_str("\n\n"); }
     if !soul.trim().is_empty() { out.push_str("## SOUL.md\n"); out.push_str(soul.trim()); out.push_str("\n\n"); }
-    if !memory.trim().is_empty() { out.push_str("## MEMORY.md\n"); out.push_str(memory.trim()); out.push_str("\n\n"); }
+    let memory = budgeted_memory(&memory);
+    if !memory.is_empty() { out.push_str("## MEMORY.md\n"); out.push_str(&memory); out.push_str("\n\n"); }
 
     out.push_str(&format!(
-        "## Bot Bridge CLI (`mt-bot.mjs`)\n\
-         Run commands with `{cmd}` (also available in `$MT_BOT_CMD`):\n\
-         - `{cmd} profile` — show your profile and linked projects\n\
-         - `{cmd} memory read` — read `SOUL.md`, `MEMORY.md`, and list `memory/*.md`\n\
-         - `{cmd} memory append --text <text|->` — append a durable fact to `MEMORY.md`\n\
-         - `{cmd} memory note --name <YYYY-MM-DD|slug> --text <text|-> [--overwrite]` — append to or overwrite a note in `memory/`\n\
-         - `{cmd} item list [--status planned|working|waiting|needs_you|done|canceled]` — list your work items\n\
-         - `{cmd} item create --title <title> [--description <text|->] [--status <status>] [--priority low|normal|high|urgent]` — create a work item\n\
-         - `{cmd} item update --id <item_id> [--status <status>] [--priority <p>] [--note <text|->] [--artifact <path>]` — update a work item\n\
-         - `{cmd} item ask --prompt <question|-> [--title <title>] [--id <item_id>] [--options <a,b,c>]` — ask the owner a decision question (`needs_you`)\n\
-         - `{cmd} automation list` — list your scheduled automations\n\
-         - `{cmd} automation create --title <title> --prompt <text|-> --kind cron|interval|once --expr <expr> [--disabled]` — create an automation\n\
-         - `{cmd} automation toggle --id <automation_id> --enabled <true|false>` — enable or disable an automation\n\
-         - `{cmd} automation delete --id <automation_id>` — delete an automation\n\
-         - `{cmd} roster` — list local peer bots and their roles\n\
-         - `{cmd} handoff --to <bot-id|name|folder> --title <title> --message <text|-> [--kind handoff|question|status] [--priority low|normal|high|urgent]` — hand off a task, question, or status update to another local bot\n\
-         - `{cmd} handoffs [--direction inbox|outbox|all]` — inspect recent cross-bot handoffs\n\
-         - `{cmd} threads [--all]` — list your threads (`--all` includes archived Task and Main threads)\n\
-         - `{cmd} thread close --id <thread_id>` — close a non-Main thread (deletes finished/abandoned Task or Chat threads; Main is protected and cannot be closed)\n\
-         - `{cmd} main reset` — archive the current Main thread and rotate to a fresh Main context\n\
-         \n## Asking the Owner\n\
-         - A choice you need from the owner *inside this conversation*: call the `ask_user_question` tool. It renders as clickable option cards, so the owner answers by clicking instead of retyping your prose.\n\
-         - One question per entry, options as concrete labels, and put the option you recommend first. Ask the whole set in one call rather than one call per question.\n\
-         - `mt-bot item ask` (`needs_you`) is for decisions that block a run or need approval while the owner is not in the conversation — not for choices you are discussing right now.\n"
+        "## Bot CLI: {cmd}\n\
+         profile; memory read|append --text <t>; memory note --name <date|slug> --text <t> [--overwrite]\n\
+         item list [--status <s>]; item create --title <t> [--description <d>] [--status <s>] [--priority low|normal|high|urgent]; item update --id <id> [--status <s>] [--priority <p>] [--note <t>] [--artifact <path>]; item ask --prompt <q> [--title <t>] [--id <id>] [--options <a,b,c>]\n\
+         automation list|create --title <t> --prompt <p> --kind cron|interval|once --expr <e> [--disabled]|toggle --id <id> --enabled <true|false>|delete --id <id>\n\
+         roster; handoff --to <bot|folder> --title <t> --message <m> [--kind handoff|question|status] [--priority <p>]; handoffs [--direction inbox|outbox|all]\n\
+         suggest --title <t> [--rationale <r>|--project <p>|--priority <p>]; tools list|test|propose\n\
+         threads [--all]; thread close --id <id>; main reset\n\
+         ## Asking the Owner\n\
+         chat `ask_user_question` (clickable option cards; recommended first, one call, no prose lists); mt-bot item ask (needs_you) for blocking decisions/approvals.\n"
     ));
     if let Some(gh) = gh_status {
         let gh_section = format_gh_preamble_section(gh);
         if !gh_section.is_empty() { out.push('\n'); out.push_str(&gh_section); }
     }
-    if role == BotSessionRole::Main && !extra_automation_rules && !is_tidy_up { out.push_str(main_coordinator_prompt()); }
-    if extra_automation_rules {
-        out.push_str(
-            "\n## Headless Automation Rules (Quiet Protocol)\n\
-             - This turn was triggered automatically in the background without an interactive user watching.\n\
-             - Perform your check autonomously, log durable findings to `memory/*.md` or work items via `mt-bot.mjs`, and escalate decisions with `item ask` (`needs_you`).\n\
-             - **Quiet protocol**: If there is nothing actionable to report and no owner attention is needed, respond with the exact single token `NO_REPLY` and nothing else so this run completes quietly without disturbing the owner.\n"
-        );
-    }
-    if is_tidy_up {
-        out.push_str(
-            "\n## Memory Tidy-up Rules\n\
-             - Restrict edits strictly to `MEMORY.md` and `memory/*.md` inside your own bot home directory.\n\
-             - Do NOT modify any linked project source code, git state, or external files during a tidy-up run.\n\
-             - Deduplicate stale entries, distill dated notes into concise one-line facts in `MEMORY.md`, and respond with `NO_REPLY` if memory is already clean.\n"
-        );
-    }
+    if role == BotSessionRole::Main && !extra_automation_rules { out.push_str(main_coordinator_prompt()); }
     out
 }
 
 pub fn main_coordinator_prompt() -> &'static str {
-    "\n## Main Coordinator Thread Rules\n\
-     - You are the **Main Coordinator** for this bot. Stay responsive to the owner, triage requests, track items/memory, and dispatch execution to background Task Threads (`mt-orch`) — **never** tie up Main doing long implementation, debugging, testing, or multi-step repo work directly.\n\
-     - **Handle directly in Main**: Answer questions from `SOUL.md`/`MEMORY.md`/items, run quick single-step read-only checks (status, small file lookup, `mt-bot threads`, `mt-orch list`), update `MEMORY.md`/`memory/*.md`, and manage items/automations/handoffs via `mt-bot`.\n\
-     - **Mandatory delegation to Task Threads**: Any code edit, bug fix, investigation across a repository, build/test run, refactor, or multi-step work **must** be dispatched as a background Task Thread via `mt-orch spawn --task <prompt> --cwd <project_path> [--item <item_id>]`.\n\
-     - **Worktree default**: For code modifications, fixes, or builds in a git repository, pass `--worktree` by default so the Task Thread runs in an isolated git worktree without disturbing the owner's working tree. For read-only research or non-git tasks, omit `--worktree` and run in `--cwd <project_path>`.\n\
-     - **Do not poke around the repo before dispatching**: When a request clearly belongs to a Task Thread, do not run exploratory `ls`, `git log`, `grep`, or file reads in Main first — state the objective clearly in `--task` and let the worker investigate.\n\
-     - **Check live workers first**: Run `mt-orch list` before spawning a second worker on the same project or item; prefer `mt-orch send --to <id>` to follow up on an active Task Thread.\n\
-     - **Bot home is notes-only**: Never clone repos, create worktrees, or install project dependencies inside `$MT_BOT_HOME` — keep it strictly for `SOUL.md`, `MEMORY.md`, `memory/*.md`, and skills.\n\
-     - **Immediate handoff & turn end**: Once Task Thread(s) are spawned (and linked to work items), reply concisely in 1–2 lines stating what was started and **end your turn immediately**. Never sleep or poll waiting for workers.\n\
-     - **Waking on Task updates & questions**: When a Task Thread finishes or fails, Main wakes automatically — synthesize the result, update the item and `MEMORY.md` if durable, and report concisely to the owner. When a Task Thread calls `ask`, Main wakes first: answer via `mt-orch send --to <id>` if your memory already decides it, otherwise ask the owner (`ask_user_question` in chat, or `mt-bot item ask` when async) and forward the answer.\n\
-     - **Context hygiene**: This Main thread stays pinned and cannot be closed; when context grows large or the owner asks to start fresh, persist durable state to `MEMORY.md` and run `mt-bot main reset` (or let the owner click Reset Main).\n"
+    concat!(
+        "\n## Main Coordinator Thread Rules\nMain: triage, answer SOUL/MEMORY/items, quick checks (mt-bot threads, mt-orch list), manage items/automations/handoffs; no long coding/debug/test/multi-step.\n",
+        "- **Mandatory delegation to Task Threads**: edit/fix/research/build/test/refactor/multi-step -> mt-orch spawn --task <task> --cwd <path> [--item <id>]; --worktree for git changes/builds (not read-only).\n- No repo poking; mt-orch list/send --to <id>; after spawn+link reply 1-2 lines, end turn (no polling).\n",
+        "- $MT_BOT_HOME notes/skills only; no repos/worktrees/deps.\n- Task done/fail: report + update item/MEMORY; ask: mt-orch send --to <id> or owner (ask_user_question / async mt-bot item ask), forward.\n- Pinned: save MEMORY.md; mt-bot main reset on growth/owner ask.\n")
 }
-
 pub fn env_for_bot(bot: &BotRecord, session_id: &str, http_url: &str, http_token: &str, script_path: &Path) -> Vec<(String, String)> {
     let script_str = script_path.display().to_string();
     vec![
@@ -131,7 +112,7 @@ pub fn env_for_bot(bot: &BotRecord, session_id: &str, http_url: &str, http_token
 fn format_mounted_skills_section(bot_home: &Path) -> String {
     let mounted = super::skills_mount::read_mounted_skills(bot_home);
     if mounted.is_empty() { return String::new(); }
-    let mut out = String::from("## Mounted Project Skills\nThe linked-project skills below are actively mounted inside your bot home under `.agents/skills/<name>/SKILL.md` (and mirrored under `.claude/skills/<name>/SKILL.md`) so you can load them directly:\n");
+    let mut out = String::from("## Mounted Project Skills\nThe linked-project skills below are mounted in your bot home under `.agents/skills/<name>/SKILL.md` (and mirrored under `.claude/skills/<name>/SKILL.md`):\n");
     for e in mounted {
         let project = if e.project_name.trim().is_empty() { e.project_id.as_str() } else { e.project_name.as_str() };
         out.push_str(&format!("- `{}` (from **{project}**, mode: `{}`) — `.agents/skills/{}/SKILL.md`\n", e.mount_name, e.mode.as_str(), e.mount_name));
@@ -142,7 +123,7 @@ fn format_mounted_skills_section(bot_home: &Path) -> String {
 fn format_local_skills_section(bot_home: &Path) -> String {
     let skills = super::store::list_bot_local_skills(bot_home);
     if skills.is_empty() { return String::new(); }
-    let mut out = String::from("## Bot Starter & Local Skills\nThe skills below live inside your own bot home under `skills/<name>/SKILL.md`. Read the relevant `SKILL.md` before executing matching tasks:\n");
+    let mut out = String::from("## Bot Starter & Local Skills\nThe skills below live in your bot home under `skills/<name>/SKILL.md`. Read the relevant `SKILL.md` before matching tasks:\n");
     for s in skills {
         match s.description {
             Some(desc) => out.push_str(&format!("- `{}` — {desc} (`{}`)\n", s.name, s.rel_path)),
@@ -151,6 +132,7 @@ fn format_local_skills_section(bot_home: &Path) -> String {
     }
     out
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +237,8 @@ mod tests {
         assert!(preamble.contains("## Asking the Owner"));
         assert!(preamble.contains("`ask_user_question`"));
         assert!(preamble.contains("clickable option cards"));
-        assert!(preamble.contains("block a run or need approval"));
+        assert!(preamble.contains("blocking decisions/approvals"));
+        assert!(preamble.contains("mt-bot item ask"));
     }
 
     #[test]
@@ -293,5 +276,61 @@ mod tests {
         assert!(after.contains("Old warehouse."));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_is_capped_at_a_line_boundary_with_one_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "mt-bots-preamble-memory-cap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut bot = sample_bot();
+        bot.home_path = dir.to_string_lossy().into_owned();
+
+        let short = "# Memory\n\nsmall fact\n";
+        fs::write(dir.join("MEMORY.md"), short).unwrap();
+        let plain = build_preamble_with_gh(&bot, &[], None, false, false, None);
+        assert!(plain.contains("## MEMORY.md\n# Memory\n\nsmall fact"));
+        assert!(!plain.contains(MEMORY_TRUNCATION_NOTE));
+
+        let oversized = (0..700).map(|i| format!("fact line {i:04}")).collect::<Vec<_>>().join("\n");
+        assert!(oversized.chars().count() > MAX_MEMORY_CHARS);
+        fs::write(dir.join("MEMORY.md"), &oversized).unwrap();
+        let capped = build_preamble_with_gh(&bot, &[], None, false, false, None);
+        let start = capped.find("## MEMORY.md\n").expect("memory section") + "## MEMORY.md\n".len();
+        let end = capped.find(&format!("\n{MEMORY_TRUNCATION_NOTE}")).expect("note line");
+        let body = &capped[start..end];
+        assert!(body.chars().count() <= MAX_MEMORY_CHARS, "body cap exceeded: {}", body.chars().count());
+        assert!(body.ends_with("fact line 0000") || body.lines().all(|line| !line.is_empty()));
+        assert_eq!(capped.matches(MEMORY_TRUNCATION_NOTE).count(), 1);
+        // Truncation lands on a complete line, never mid-line.
+        for line in body.lines() {
+            assert!(line.starts_with("fact line ") && line.len() == 14, "partial line: {line:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_cli_asking_and_main_rules_stay_within_budget() {
+        let preamble = build_preamble_with_gh(&sample_bot(), &[], None, false, false, None);
+        let cli_start = preamble.find("## Bot CLI").expect("cli section");
+        let main_rules = main_coordinator_prompt();
+        let core_chars = preamble[cli_start..].chars().count() + main_rules.chars().count();
+        assert!(
+            core_chars <= 1_800,
+            "Rust Bot CLI + Asking + Main rules should stay <= 1800 chars (got {core_chars})"
+        );
+        for needle in [
+            "mt-orch spawn --task",
+            "--worktree",
+            "mt-bot item ask",
+            "Mandatory delegation to Task Threads",
+            "ask_user_question",
+        ] {
+            assert!(preamble.contains(needle) || main_rules.contains(needle), "missing {needle}");
+        }
     }
 }

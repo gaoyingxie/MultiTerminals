@@ -7,6 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::model::context::cache_hit_rate;
 use crate::model::types::{ChatCommand, ChatImage, ChatPermission, ChatRowModel, ChatUsage, JournalRecord, ModelChoice};
 use crate::model::util::{
     compile_regex, js_is_space, obj_get, obj_list, obj_num, obj_str, parse_timestamp_ms,
@@ -459,16 +460,17 @@ pub fn codex_usage(last: &Value, window: f64) -> Option<ChatUsage> {
     );
     let context = if total != 0.0 { total } else { input + output };
     if context <= 0.0 { return None; }
+    let fresh = (input - cache_read - cache_write).max(0.0);
     Some(ChatUsage {
         context,
         window,
         percent: if window > 0.0 { ((context / window) * 100.0).round().min(100.0) } else { 0.0 },
-        input: (input - cache_read - cache_write).max(0.0),
+        input: fresh,
         output,
         cache_read,
         cache_write,
         tps: None,
-        cache_hit_rate: (input > 0.0).then(|| (cache_read / input) * 100.0),
+        cache_hit_rate: cache_hit_rate(fresh, cache_read, cache_write),
         estimated: None,
     })
 }
@@ -633,8 +635,13 @@ pub fn codex_history_records(turns: &[Value]) -> Vec<JournalRecord> {
         for entry in obj_list(turn, "items") {
             let item = entry.as_object();
             let is_user = obj_str(item, "type") == "userMessage";
+            let is_steer = is_user && asked;
             asked |= is_user;
-            records.extend(item_records(item, if is_user { started } else { ended }, model.as_ref()));
+            let mut item_recs = item_records(item, if is_user { started } else { ended }, model.as_ref());
+            if is_steer {
+                for rec in &mut item_recs { rec.fields.insert("steer".into(), Value::Bool(true)); }
+            }
+            records.extend(item_recs);
         }
         if obj_str(turn, "status") == "failed" {
             let msg = error_text(obj_get(turn, "error"));
@@ -718,9 +725,14 @@ pub fn codex_rollout_records(jsonl: &str) -> Vec<JournalRecord> {
             "item_completed" => {
                 let Some(item) = rollout_item(obj_get(payload, "item").and_then(Value::as_object)) else { continue; };
                 let is_user = obj_str(Some(&item), "type") == "userMessage";
+                let is_steer = is_user && asked;
                 asked |= is_user;
                 let raw_ts = obj_num(payload, if is_user { "started_at_ms" } else { "completed_at_ms" });
-                records.extend(item_records(Some(&item), if raw_ts != 0.0 { raw_ts } else { at }, model.as_ref()));
+                let mut item_recs = item_records(Some(&item), if raw_ts != 0.0 { raw_ts } else { at }, model.as_ref());
+                if is_steer {
+                    for rec in &mut item_recs { rec.fields.insert("steer".into(), Value::Bool(true)); }
+                }
+                records.extend(item_recs);
             }
             "task_complete" => {
                 let dur = obj_num(payload, "duration_ms");
@@ -1636,5 +1648,28 @@ mod tests {
         let (pre_text, pre_images) = codex_user_message_parts(&preamble_only);
         assert!(pre_text.is_empty());
         assert!(pre_images.is_empty());
+    }
+
+    #[test]
+    fn codex_cache_hit_handles_zero_prompt_and_clamps() {
+        let no_prompt = codex_usage(
+            &json!({"inputTokens": 0, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": 50, "totalTokens": 100}),
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(no_prompt.cache_hit_rate, None);
+        let all_cached = codex_usage(
+            &json!({"inputTokens": 500, "cachedInputTokens": 500, "outputTokens": 10, "totalTokens": 510}),
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(all_cached.input, 0.0);
+        assert_eq!(all_cached.cache_hit_rate, Some(100.0));
+        let cache_and_write = codex_usage(
+            &json!({"inputTokens": 1000, "cachedInputTokens": 800, "cacheWriteInputTokens": 100, "outputTokens": 1, "totalTokens": 1001}),
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(cache_and_write.cache_hit_rate, Some(80.0));
     }
 }

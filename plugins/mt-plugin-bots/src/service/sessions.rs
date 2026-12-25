@@ -401,19 +401,14 @@ impl BotsService {
                 .main_session()
                 .map(|s| (s.id.clone(), s.session_id.clone()));
 
-            let was_active = old_main_ids.as_ref().is_some_and(|(oid, oconv)| {
-                bot.active_session_id.as_deref() == Some(oid.as_str())
-                    || bot.active_session_id.as_deref() == Some(oconv.as_str())
-            }) || bot.active_session_id.is_none();
-
+            let active_valid = bot.active_session_id.as_deref().is_some_and(|aid| bot.sessions.iter().any(|s| !s.archived && (s.id == aid || s.session_id == aid)));
+            let was_active = !active_valid || old_main_ids.as_ref().is_some_and(|(oid, oconv)| bot.active_session_id.as_deref().is_some_and(|aid| aid == oid || aid == oconv));
             if let Some((ref oid, _)) = old_main_ids {
                 if let Some(old_main) = bot.sessions.iter_mut().find(|s| s.id == *oid) {
                     old_main.archived = true;
                     old_main.updated_at = now;
-                    if old_main.title == "Main" {
-                        old_main.title = "Main (archived)".to_string();
-                        old_main.title_auto = Some(false);
-                    }
+                    let title = old_main.title.trim();
+                    if title.is_empty() || title.eq_ignore_ascii_case("main") { old_main.title = "Main (archived)".to_string(); old_main.title_auto = Some(false); }
                 }
             }
 

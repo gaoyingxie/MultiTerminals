@@ -176,7 +176,7 @@ fn build_snapshot(target: &ReviewTarget, ctx: &ReviewContext) -> Result<ReviewSn
 
     let diff_out = git_ok(
         &ctx.work_dir,
-        &["diff", "--no-color", "--unified=3", "--no-ext-diff", &ctx.base_ref],
+        &["-c", "diff.mnemonicPrefix=false", "diff", "--no-color", "--unified=3", "--no-ext-diff", &ctx.base_ref],
         MAX_FULL_DIFF_BYTES,
         "diff",
     )?;
@@ -279,7 +279,7 @@ fn load_single_file_from_context(ctx: &ReviewContext, rel_path: &str) -> Result<
         }
     });
 
-    let mut args = vec!["diff", "--no-color", "--unified=3", "--no-ext-diff", &ctx.base_ref, "--"];
+    let mut args = vec!["-c", "diff.mnemonicPrefix=false", "diff", "--no-color", "--unified=3", "--no-ext-diff", &ctx.base_ref, "--"];
     if let Some(ref old) = old_path {
         args.push(old.as_str());
     }
@@ -469,7 +469,7 @@ struct NumstatEntry {
 }
 
 fn read_numstat(cwd: &Path, base_ref: &str) -> Result<Vec<NumstatEntry>, String> {
-    let out = git_ok(cwd, &["diff", "--numstat", "-z", base_ref], MAX_META_BYTES, "diff --numstat")?;
+    let out = git_ok(cwd, &["-c", "diff.mnemonicPrefix=false", "diff", "--numstat", "-z", base_ref], MAX_META_BYTES, "diff --numstat")?;
     let tokens = split_nul_tokens(&out.stdout);
     let (mut entries, mut i) = (Vec::new(), 0usize);
     while i < tokens.len() {
@@ -494,7 +494,7 @@ fn read_numstat(cwd: &Path, base_ref: &str) -> Result<Vec<NumstatEntry>, String>
 }
 
 fn read_name_status(cwd: &Path, base_ref: &str) -> Result<BTreeMap<String, FileChangeKind>, String> {
-    let out = git_ok(cwd, &["diff", "--name-status", "-z", base_ref], MAX_META_BYTES, "diff --name-status")?;
+    let out = git_ok(cwd, &["-c", "diff.mnemonicPrefix=false", "diff", "--name-status", "-z", base_ref], MAX_META_BYTES, "diff --name-status")?;
     let tokens = split_nul_tokens(&out.stdout);
     let (mut map, mut i) = (BTreeMap::new(), 0usize);
     while i < tokens.len() {
@@ -540,7 +540,7 @@ fn read_commits(cwd: &Path, base_ref: &str) -> Result<Vec<ReviewCommit>, String>
 
 fn read_committed_paths(cwd: &Path, base_ref: &str) -> Result<HashSet<String>, String> {
     let range = format!("{base_ref}..HEAD");
-    let out = git_ok(cwd, &["diff", "--name-only", "-z", &range], MAX_META_BYTES, "diff --name-only")?;
+    let out = git_ok(cwd, &["-c", "diff.mnemonicPrefix=false", "diff", "--name-only", "-z", &range], MAX_META_BYTES, "diff --name-only")?;
     Ok(split_nul_tokens(&out.stdout).into_iter().collect())
 }
 

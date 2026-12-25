@@ -159,6 +159,25 @@ async function request(method, path, body) {
     fail(`Error (${res.status}): ${msg}`)
   }
 
+  // Never report success (exit 0) when the bridge explicitly signals failure or
+  // claims `ok: true` while the browser window is still closed.
+  if (parsed && parsed.ok === false) {
+    process.stderr.write(`${JSON.stringify(parsed)}\n`)
+    fail(`Error (ok:false): ${parsed.error || 'browser bridge returned ok: false'}`)
+  }
+  if (
+    (path === '/v1/browser/open' || path === '/v1/browser/navigate') &&
+    parsed &&
+    parsed.open === false
+  ) {
+    const errBody = {
+      ok: false,
+      error: parsed.error || 'Browser window is not open (open/navigate did not start)',
+    }
+    process.stderr.write(`${JSON.stringify(errBody)}\n`)
+    fail(`Error (503): ${errBody.error}`)
+  }
+
   process.stdout.write(`${parsed !== null ? JSON.stringify(parsed, null, 2) : raw}\n`)
 }
 

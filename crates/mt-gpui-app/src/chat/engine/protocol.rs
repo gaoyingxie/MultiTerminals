@@ -136,12 +136,23 @@ impl ChatSessionState {
                 return Vec::new();
             }
             (AgentKind::Claude, "stream_event") if str_at(record, "/event/type") == "message_start" => {
+                if !self.busy { self.speed_banked_ms = 0.0; }
+                self.bank_speed_window();
                 self.streamed_text.clear();
                 self.begin_reasoning_message();
                 self.note_busy(true);
                 self.speed_clock_open();
                 self.stream_model = self.assistant_record_model(record);
+                if let Some(u) = record.pointer("/event/message/usage") {
+                    self.apply_claude_usage(record, u);
+                }
                 return Vec::new();
+            }
+            (AgentKind::Claude, "stream_event") if str_at(record, "/event/type") == "message_delta" => {
+                // Per-request prompt usage arrives here on --include-partial-messages streams (assistant snapshots can carry zeros).
+                if let Some(u) = record.pointer("/event/usage") {
+                    self.apply_claude_usage(record, u);
+                }
             }
             (AgentKind::Claude, "assistant") => {
                 self.note_busy(true);
@@ -551,6 +562,7 @@ impl ChatSessionState {
             }
             AgentKind::Claude => {
                 let id_str = id.unwrap_or("");
+                self.note_background_task_model(record);
                 let n = self.tool_names.get(id_str).cloned().unwrap_or_else(|| "tool".to_string());
                 let content = (!output.is_null()).then_some(output);
                 let text = extract_text(content);
@@ -662,8 +674,24 @@ impl ChatSessionState {
                     TurnStopReason::Completed => {}
                 }
                 self.codex_last_error = None;
-                Some(if was_busy || status == "completed" { self.drain_after_turn() } else { Vec::new() })
+                // A pending user turn deferred behind `pending_codex_compact` is
+                // sent once the compaction turn settles.
+                let mut effects = self.flush_pending_codex_turn();
+                if was_busy || status == "completed" {
+                    effects.extend(self.drain_after_turn());
+                }
+                Some(effects)
             }
+        }
+    }
+
+    /// Claude sends `background_tasks_changed` before the Agent tool result; the result's
+    /// `tool_use_result.resolvedModel` keyed by `agentId` (= background task_id) supplies the model.
+    fn note_background_task_model(&mut self, record: &Value) {
+        let text_at = |key: &str| record.pointer(&format!("/tool_use_result/{key}")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(id), Some(model)) = (text_at("agentId"), text_at("resolvedModel")) {
+            self.background_task_models.insert(id.to_string(), model.to_string());
+            for task in self.background_tasks.iter_mut().filter(|t| t.id == id) { task.model = Some(model.to_string()); }
         }
     }
 
@@ -702,9 +730,16 @@ impl ChatSessionState {
         if self.consume_echoed_user(&text, &images, true) {
             return;
         }
+        // Pi steer prompts are not echoed optimistically; a user message arriving
+        // from the wire while a timed turn is still busy is a mid-turn steer.
+        let is_steer = self.busy && self.live_turn_started_ms.is_some();
         self.finish_streaming(MessageStatus::Complete);
         self.finish_reasoning(MessageStatus::Complete);
-        self.push_user_message(&text, &images);
+        if is_steer {
+            self.push_steer_user_message(&text, &images);
+        } else {
+            self.push_user_message(&text, &images);
+        }
     }
 
     fn apply_pi_message_end_blocks(&mut self, record: &Value) {
@@ -920,30 +955,8 @@ impl ChatSessionState {
         }
     }
 
-    fn apply_claude_usage(&mut self, record: &Value, usage: &Value) {
-        let mut normalized = usage.clone();
-        if let Some(obj) = normalized.as_object_mut() {
-            if !obj.contains_key("totalTokens") {
-                let f = |a: &str, b: Option<&str>| {
-                    obj.get(a).or_else(|| b.and_then(|k| obj.get(k))).and_then(Value::as_f64).unwrap_or(0.0)
-                };
-                let (input, output, read, write) = (
-                    f("input_tokens", Some("input")),
-                    f("output_tokens", Some("output")),
-                    f("cache_read_input_tokens", None),
-                    f("cache_creation_input_tokens", None),
-                );
-                obj.insert("input".into(), Value::from(input));
-                obj.insert("output".into(), Value::from(output));
-                obj.insert("cacheRead".into(), Value::from(read));
-                obj.insert("cacheWrite".into(), Value::from(write));
-            }
-        }
-        let model_hint = non_empty(record.get("requestedModel"))
-            .or_else(|| self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-            .or_else(|| non_empty(record.pointer("/message/model")))
-            .map(str::to_string);
-        let explicit_window = explicit_context_window(usage)
+    fn claude_explicit_window(&self, record: &Value, usage: &Value, model_hint: Option<&str>) -> Option<u64> {
+        explicit_context_window(usage)
             .or_else(|| record.get("message").and_then(explicit_context_window))
             .or_else(|| explicit_context_window(record))
             .or_else(|| {
@@ -953,8 +966,25 @@ impl ChatSessionState {
                     .and_then(|name| mu.get(name).and_then(explicit_context_window))
                     .or_else(|| (mu.len() == 1).then(|| mu.values().next().and_then(explicit_context_window)).flatten())
                     .or_else(|| mu.values().find_map(explicit_context_window))
-            });
-        self.observe_usage_with_window(&normalized, explicit_window, model_hint.as_deref());
+            })
+    }
+
+    fn apply_claude_usage(&mut self, record: &Value, usage: &Value) {
+        let prompt: f64 = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+            .iter()
+            .map(|k| usage.get(*k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0))
+            .sum();
+        if prompt <= 0.0 { return; }
+        let model_hint = non_empty(record.get("requestedModel"))
+            .or_else(|| self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| non_empty(record.pointer("/message/model")))
+            .or_else(|| non_empty(record.pointer("/event/message/model")))
+            .map(str::to_string);
+        let explicit_window = self.claude_explicit_window(record, usage, model_hint.as_deref());
+        let catalog_window = model_hint.as_deref().and_then(|id| self.model_context_window_for(id));
+        if let Some(parsed) = mt_gpui_chat::model::claude::claude_usage(usage, model_hint.as_deref(), explicit_window, catalog_window) {
+            self.set_usage(parsed);
+        }
     }
 
     fn apply_claude_command_lifecycle(&mut self, record: &Value) {
@@ -1024,19 +1054,32 @@ impl ChatSessionState {
             }
         }
         let raw_usage = record.get("usage").or_else(|| record.pointer("/message/usage"));
-        if let Some(usage) = raw_usage {
-            self.apply_claude_usage(record, usage);
+        // `result.usage` sums every API request of the turn; keep the last per-request context reading
+        // and only fall back to the totals when no per-request usage arrived at all.
+        if self.usage.is_none() {
+            if let Some(usage) = raw_usage {
+                self.apply_claude_usage(record, usage);
+            }
+        } else if let Some(usage) = raw_usage {
+            let hint = self.model.as_deref();
+            let window = self.claude_explicit_window(record, usage, hint);
+            if let (Some(w), Some(u)) = (window, self.usage.as_mut()) {
+                u.window = w as f64;
+                u.percent = ((u.context / (w as f64).max(1.0)) * 100.0).round().min(100.0);
+            }
         }
         let produced = raw_usage
             .and_then(|u| u.get("output_tokens").or_else(|| u.get("output")).or_else(|| u.get("outputTokens")).and_then(Value::as_f64))
             .unwrap_or(0.0);
-        let fallback = record
-            .get("duration_api_ms")
-            .and_then(Value::as_f64)
-            .filter(|ms| *ms > 0.0)
-            .or_else(|| record.get("duration_ms").and_then(Value::as_f64).filter(|ms| *ms >= 250.0));
+        let api_ms = record.get("duration_api_ms").and_then(Value::as_f64).filter(|ms| *ms > 0.0);
+        let fallback = api_ms.or_else(|| record.get("duration_ms").and_then(Value::as_f64).filter(|ms| *ms >= 250.0));
+        self.bank_speed_window();
+        let gen_ms = std::mem::take(&mut self.speed_banked_ms);
+        let elapsed = (gen_ms > 100.0).then_some(gen_ms).or(fallback);
         if produced > 0.0 {
-            self.speed_apply(produced, fallback);
+            if let Some(ms) = elapsed.filter(|m| *m > 0.0) {
+                self.apply_tps(produced / (ms / 1000.0));
+            }
         } else {
             self.speed_clock_reset();
         }
@@ -1139,13 +1182,22 @@ impl ChatSessionState {
             (s.text == text || s.text.trim() == text.trim()) && s.images == images
         }) {
             self.pending_codex_steers.remove(pos);
+            self.finish_streaming(MessageStatus::Complete);
+            self.finish_reasoning(MessageStatus::Complete);
+            self.push_steer_user_message(&text, &images);
+            return;
         }
         if self.consume_echoed_user(&text, &images, false) {
             return;
         }
+        let is_steer = self.busy && self.live_turn_started_ms.is_some();
         self.finish_streaming(MessageStatus::Complete);
         self.finish_reasoning(MessageStatus::Complete);
-        self.push_user_message(&text, &images);
+        if is_steer {
+            self.push_steer_user_message(&text, &images);
+        } else {
+            self.push_user_message(&text, &images);
+        }
     }
 
     fn has_codex_assistant_item(&self, id: Option<&str>) -> bool {
@@ -1161,7 +1213,7 @@ impl ChatSessionState {
             if steer.accepted {
                 self.finish_streaming(MessageStatus::Complete);
                 self.finish_reasoning(MessageStatus::Complete);
-                self.echo_user_with_images(&steer.text, &steer.images);
+                self.echo_steer_user_tracked(&steer.text, &steer.images);
             } else {
                 remaining.push_back(steer);
             }
@@ -1260,9 +1312,12 @@ impl ChatSessionState {
             (norm, u.output_tokens as f64, total)
         } else {
             let g = |a: &str, b: &str| last.get(a).or_else(|| last.get(b)).and_then(Value::as_f64).unwrap_or(0.0);
-            let (input, output, cached) = (g("inputTokens", "input_tokens"), g("outputTokens", "output_tokens"), g("cachedInputTokens", "cached_input_tokens"));
-            let total = total_override.unwrap_or(input + output + cached);
-            (json!({ "input": (input - cached).max(0.0), "output": output, "cacheRead": cached, "cacheWrite": 0.0, "totalTokens": total }), output, total)
+            let (input, output, cached, cache_write) = (
+                g("inputTokens", "input_tokens"), g("outputTokens", "output_tokens"),
+                g("cachedInputTokens", "cached_input_tokens"), g("cacheWriteInputTokens", "cache_write_input_tokens"),
+            );
+            let total = total_override.unwrap_or(input + output);
+            (json!({ "input": (input - cached - cache_write).max(0.0), "output": output, "cacheRead": cached, "cacheWrite": cache_write, "totalTokens": total }), output, total)
         };
         if total > 0.0 {
             if let Some(mut parsed) = prompt_usage(&normalized, window) {
@@ -1451,6 +1506,9 @@ impl ChatSessionState {
                     self.compact_reported = true;
                     self.mark_codex_compacted_usage(record.get("params"));
                     self.add_system("Context compacted.");
+                }
+                if self.current_codex_turn_id.is_none() {
+                    return self.flush_pending_codex_turn();
                 }
             }
             "mcpServer/status/updated" => {

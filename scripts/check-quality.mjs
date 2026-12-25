@@ -175,28 +175,72 @@ export function stripRustCommentsAndStrings(src) {
   return out
 }
 
-function functionBodies(stripped, namePattern = /fn\s+(render\w*)\s*(?:<[^>]*>)?\s*\(/g) {
-  const bodies = []
-  let match
-  while ((match = namePattern.exec(stripped))) {
-    const open = stripped.indexOf('{', match.index)
-    if (open < 0) continue
-    let depth = 0
-    let end = open
-    for (; end < stripped.length; end += 1) {
-      if (stripped[end] === '{') depth += 1
-      else if (stripped[end] === '}') {
-        depth -= 1
-        if (depth === 0) {
-          end += 1
-          break
+function findFunctionBodyBounds(stripped, fromIndex) {
+  let parens = 0
+  let brackets = 0
+  for (let i = fromIndex; i < stripped.length; i += 1) {
+    const c = stripped[i]
+    if (c === '(') parens += 1
+    else if (c === ')') parens = Math.max(0, parens - 1)
+    else if (c === '[') brackets += 1
+    else if (c === ']') brackets = Math.max(0, brackets - 1)
+    else if (parens === 0 && brackets === 0) {
+      // Bodyless declaration (trait method, extern fn): stop at `;` instead of
+      // swallowing the next item's body.
+      if (c === ';') return null
+      if (c === '{') {
+        let depth = 0
+        for (let end = i; end < stripped.length; end += 1) {
+          if (stripped[end] === '{') depth += 1
+          else if (stripped[end] === '}') {
+            depth -= 1
+            if (depth === 0) return { open: i, end: end + 1 }
+          }
         }
+        return null
       }
     }
-    if (depth !== 0) continue
-    bodies.push({ name: match[1], offset: match.index, body: stripped.slice(open, end) })
+  }
+  return null
+}
+
+function functionBodies(stripped, namePattern = /fn\s+(render\w*)\s*(?:<[^>]*>)?\s*\(/g) {
+  const bodies = []
+  const flags = namePattern.flags.includes('g') ? namePattern.flags : `${namePattern.flags}g`
+  const re = new RegExp(namePattern.source, flags)
+  let match
+  while ((match = re.exec(stripped))) {
+    const bounds = findFunctionBodyBounds(stripped, match.index)
+    if (!bounds) continue
+    bodies.push({
+      name: match[1],
+      offset: match.index,
+      open: bounds.open,
+      body: stripped.slice(bounds.open, bounds.end),
+    })
   }
   return bodies
+}
+
+function findSideEffectTokenHits(body) {
+  const found = []
+  for (const token of RENDER_SIDE_EFFECTS) {
+    let from = 0
+    while (true) {
+      const index = body.indexOf(token, from)
+      if (index < 0) break
+      found.push({ token, index })
+      from = index + token.length
+    }
+  }
+  found.sort((a, b) => a.index - b.index || b.token.length - a.token.length)
+  const kept = []
+  for (const hit of found) {
+    const end = hit.index + hit.token.length
+    if (kept.some((other) => hit.index < other.index + other.token.length && other.index < end)) continue
+    kept.push(hit)
+  }
+  return kept
 }
 
 export function findRenderSideEffects(src, relPath = '<memory>') {
@@ -204,28 +248,63 @@ export function findRenderSideEffects(src, relPath = '<memory>') {
   const hits = []
   for (const { name, offset, body } of functionBodies(stripped)) {
     const line = src.slice(0, offset).split('\n').length
-    const found = []
-    for (const token of RENDER_SIDE_EFFECTS) {
-      let from = 0
-      while (true) {
-        const index = body.indexOf(token, from)
-        if (index < 0) break
-        found.push({ token, index })
-        from = index + token.length
-      }
-    }
-    found.sort((a, b) => a.index - b.index || b.token.length - a.token.length)
-    const kept = []
-    for (const hit of found) {
-      const end = hit.index + hit.token.length
-      if (kept.some((other) => hit.index < other.index + other.token.length && other.index < end)) continue
-      kept.push(hit)
-    }
-    for (const hit of kept) {
+    for (const hit of findSideEffectTokenHits(body)) {
       const bodyLine = body.slice(0, hit.index).split('\n').length
       hits.push({ file: relPath, fn: name, line: line + bodyLine - 1, token: hit.token })
     }
   }
+  return hits
+}
+
+const SELF_CALL_RE = /\b(?:self\s*\.\s*|Self\s*::\s*)([A-Za-z_]\w*)\s*\(/g
+
+/**
+ * Non-blocking one-hop companion to findRenderSideEffects: for `self.helper(...)`
+ * or `Self::helper(...)` calls inside production `render*` bodies, check whether a
+ * same-file `fn helper` definition (with a body, not named render*) contains render
+ * side-effect tokens. Reported at the helper's actual token line; never added to
+ * `violations` by analyzeRepository.
+ */
+export function findIndirectRenderSideEffects(src, relPath = '<memory>') {
+  const stripped = stripRustCommentsAndStrings(productionPart(src))
+  const renders = functionBodies(stripped)
+  if (renders.length === 0) return []
+
+  const helpers = new Map()
+  const allFns = functionBodies(stripped, /\bfn\s+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\(/g)
+  for (const candidate of allFns) {
+    if (candidate.name.startsWith('render')) continue
+    if (!helpers.has(candidate.name)) helpers.set(candidate.name, [])
+    helpers.get(candidate.name).push(candidate)
+  }
+
+  const hits = []
+  const seen = new Set()
+  for (const render of renders) {
+    const callRe = new RegExp(SELF_CALL_RE.source, SELF_CALL_RE.flags)
+    let match
+    while ((match = callRe.exec(render.body))) {
+      const helperName = match[1]
+      const candidates = helpers.get(helperName)
+      if (!candidates) continue
+      for (const helper of candidates) {
+        for (const tokenHit of findSideEffectTokenHits(helper.body)) {
+          const absoluteIndex = helper.open + tokenHit.index
+          const line = src.slice(0, absoluteIndex).split('\n').length
+          const key = `${line}:${tokenHit.token}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          hits.push({
+            file: relPath,
+            fn: `${helperName} (called from ${render.name})`,
+            line,
+            token: tokenHit.token,
+          })
+        }
+      }
+    }
+  }
+  hits.sort((a, b) => a.line - b.line)
   return hits
 }
 
@@ -264,13 +343,40 @@ function skipAttributesAndWhitespace(text, index) {
 function findRustItemEnd(text, itemStart) {
   let parens = 0
   let brackets = 0
+  let angles = 0
+  let inWhere = false
   for (let i = itemStart; i < text.length; i += 1) {
     const c = text[i]
     if (c === '(') parens += 1
-    else if (c === ')') parens = Math.max(0, parens - 1)
-    else if (c === '[') brackets += 1
+    else if (c === ')') {
+      // A `)` at depth 0 closes a tuple-struct body (field attribute case).
+      if (parens === 0 && brackets === 0 && angles === 0 && !inWhere) return i
+      parens = Math.max(0, parens - 1)
+    } else if (c === '[') brackets += 1
     else if (c === ']') brackets = Math.max(0, brackets - 1)
+    else if (c === '<') angles += 1
+    else if (c === '>' && text[i - 1] !== '-' && text[i - 1] !== '=') angles = Math.max(0, angles - 1)
     else if (parens === 0 && brackets === 0) {
+      if (angles === 0 && !inWhere && c === 'w' && text.startsWith('where', i)) {
+        const before = i === 0 ? '' : text[i - 1]
+        const after = text[i + 5] || ''
+        if (!/[A-Za-z0-9_]/.test(before) && !/[A-Za-z0-9_]/.test(after)) {
+          inWhere = true
+          i += 4
+          continue
+        }
+      }
+      if (angles > 0) {
+        // Inside generic arguments/parameters (`<P, S>`, `Result<T, E>`): skip
+        // const-generic blocks and ignore their commas/semicolons.
+        if (c === '{') i = skipBalancedBrackets(text, i, '{', '}') - 1
+        continue
+      }
+      // Struct field / enum variant / tuple field: stop at `,` so later production
+      // fields (or trailing `;` of a tuple struct) are never swallowed.
+      if (!inWhere && c === ',') return i + 1
+      // Last field of a braced struct/enum without trailing comma: keep the `}`.
+      if (!inWhere && c === '}') return i
       if (c === ';') return i + 1
       if (c === '{') {
         const braceEnd = skipBalancedBrackets(text, i, '{', '}')
@@ -368,12 +474,16 @@ export function findBannedPatterns(src, relPath = '<memory>') {
   const stripped = stripRustCommentsAndStrings(productionPart(src))
   const hits = []
   for (const { name, re } of BANNED_PATTERNS) {
-    const match = re.exec(stripped)
-    if (match) {
+    const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`
+    const globalRe = new RegExp(re.source, flags)
+    let match
+    while ((match = globalRe.exec(stripped)) !== null) {
       const line = src.slice(0, match.index).split('\n').length
       hits.push({ file: relPath, line, pattern: name })
+      if (match.index === globalRe.lastIndex) globalRe.lastIndex += 1
     }
   }
+  hits.sort((a, b) => a.line - b.line)
   return hits
 }
 
@@ -420,6 +530,7 @@ export function analyzeRepository(root = projectRoot, baseline = loadBaseline(ro
   let unwrapExpect = 0
   let banned = 0
   let render = 0
+  const indirectRenderSideEffectDetails = []
   let scrollReentrancy = 0
   let oversizedFiles = 0
   let maxFileLines = 0
@@ -439,6 +550,9 @@ export function analyzeRepository(root = projectRoot, baseline = loadBaseline(ro
     for (const hit of findRenderSideEffects(src, rel)) {
       render += 1
       violations.push(`${hit.file}:${hit.line}: render side effect ${hit.token} in ${hit.fn}()`)
+    }
+    for (const hit of findIndirectRenderSideEffects(src, rel)) {
+      indirectRenderSideEffectDetails.push(hit)
     }
     for (const hit of findBannedPatterns(src, rel)) {
       banned += 1
@@ -506,6 +620,8 @@ export function analyzeRepository(root = projectRoot, baseline = loadBaseline(ro
     unwrapExpectMax: baseline.unwrap_expect_max,
     bannedPatterns: banned,
     renderSideEffects: render,
+    indirectRenderSideEffects: indirectRenderSideEffectDetails.length,
+    indirectRenderSideEffectDetails,
     scrollReentrancy,
     violations,
   }
@@ -519,12 +635,12 @@ function main() {
   const result = analyzeRepository()
   if (result.ok) {
     console.log(
-      `check-quality PASS: ${result.files} Rust files, prod lines ${result.prodLines}${typeof result.maxProdLines === 'number' ? `/${result.maxProdLines}` : ''}, oversized ${result.oversizedFiles}, max lines ${result.maxFileLines}, unwrap/expect ${result.unwrapExpect}/${result.unwrapExpectMax}, render side effects 0, banned patterns 0`,
+      `check-quality PASS: ${result.files} Rust files, prod lines ${result.prodLines}${typeof result.maxProdLines === 'number' ? `/${result.maxProdLines}` : ''}, oversized ${result.oversizedFiles}, max lines ${result.maxFileLines}, unwrap/expect ${result.unwrapExpect}/${result.unwrapExpectMax}, render side effects 0, banned patterns 0, indirect render side effects ${result.indirectRenderSideEffects} (non-blocking)`,
     )
     return
   }
   console.error(
-    `check-quality FAIL: ${result.violations.length} violation(s); prod lines ${result.prodLines}${typeof result.maxProdLines === 'number' ? `/${result.maxProdLines}` : ''}, unwrap/expect ${result.unwrapExpect}/${result.unwrapExpectMax}, render side effects ${result.renderSideEffects}, banned patterns ${result.bannedPatterns}`,
+    `check-quality FAIL: ${result.violations.length} violation(s); prod lines ${result.prodLines}${typeof result.maxProdLines === 'number' ? `/${result.maxProdLines}` : ''}, unwrap/expect ${result.unwrapExpect}/${result.unwrapExpectMax}, render side effects ${result.renderSideEffects}, banned patterns ${result.bannedPatterns}, indirect render side effects ${result.indirectRenderSideEffects} (non-blocking)`,
   )
   for (const violation of result.violations) console.error(` - ${violation}`)
   process.exitCode = 1

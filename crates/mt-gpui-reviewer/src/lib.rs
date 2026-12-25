@@ -3,7 +3,7 @@
 //! ## Architecture
 //!
 //! - [`model`] is a pure, GPU-free state machine covering `--orca-*` theme
-//!   mapping, 16-byte cryptographic tokens, 4 MiB token-checked IPC parsing,
+//!   mapping, 16-byte cryptographic tokens, 8 MiB token-checked IPC parsing,
 //!   JS script escaping, and single-instance open/replace decisions.
 //! - [`protocol`] decompresses the embedded gzipped editor bundle
 //!   (`editor/index.html.gz`) once into a `OnceLock` and serves `/editor`

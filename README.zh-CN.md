@@ -92,7 +92,7 @@
 
 需要 Windows 10 1809+（x64）。按当前用户安装，无需管理员权限。
 
-- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.8_x64-setup.exe) · 校验文件 `SHA256-1.0.8.txt`
+- **安装包：** [下载 .exe](https://github.com/gaoyingxie/MultiTerminals/releases/latest/download/MultiTerminals_1.0.9_x64-setup.exe) · 校验文件 `SHA256-1.0.9.txt`
 - **npm：** `npx multi-terminals@latest`（首次运行打开安装向导，再次运行启动应用） · 或 `npm i -g multi-terminals`
 - **升级：** 直接覆盖安装新版本并重新启动，正在运行的终端不会中断
 
@@ -106,7 +106,7 @@
 ```powershell
 npm install
 npm run build   # 输出 release\MultiTerminals_<version>_x64-setup.exe 与 SHA256-<version>.txt
-npm run verify  # 纯 Node 测试 + typecheck
+npm run verify  # Node 测试 + typecheck + Rust cargo check --all-targets
 ```
 
 开发运行窗口：`cargo run -p multiterminals`。打包与发布脚本见 [AGENTS.md](AGENTS.md)。

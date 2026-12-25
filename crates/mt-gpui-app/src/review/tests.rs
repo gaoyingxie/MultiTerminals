@@ -1086,3 +1086,123 @@ fn polish_helpers_wrap_tooltips_resume_confirm_merge_unavail_freshness_and_refre
     assert!(state.sending_feedback);
     assert_eq!(state.send_feedback_tooltip(), Some("Sending…"));
 }
+
+#[test]
+fn step_hunk_without_focus_n_uses_first_hunk_and_p_uses_last_hunk() {
+    // Multi-hunk single file, focused_row = None.
+    let mut f1 = sample_text_file("src/a.rs", false);
+    f1.hunks.push(ReviewHunk {
+        header: "@@ -20,1 +20,2 @@".to_string(),
+        old_start: 20,
+        old_count: 1,
+        new_start: 20,
+        new_count: 2,
+        lines: vec![
+            sample_line(DiffLineKind::Context, Some(20), Some(20), "fn second() {"),
+            sample_line(DiffLineKind::Add, None, Some(21), "    ok();"),
+        ],
+    });
+    let mut state = ReviewViewState::new(worker_target("wrk-1"));
+    state.apply_snapshot(sample_snapshot(vec![f1], vec![], true));
+    state.focused_row = None;
+
+    let first_hunk_target = state
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatReviewRow::DiffLine { file_idx: 0, hunk_idx: 0, line_idx: 0 }))
+        .expect("first hunk diff row");
+    let second_hunk_target = state
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatReviewRow::DiffLine { file_idx: 0, hunk_idx: 1, line_idx: 0 }))
+        .expect("second hunk diff row");
+
+    // n with no focus goes to the FIRST hunk (not the second).
+    assert_eq!(state.step_hunk_or_file(1), Some(first_hunk_target));
+    assert_eq!(state.focused_row, Some(first_hunk_target));
+    assert_eq!(state.selected_file, 0);
+
+    // p with no focus goes to the LAST hunk of current file, without changing file.
+    state.focused_row = None;
+    assert_eq!(state.step_hunk_or_file(-1), Some(second_hunk_target));
+    assert_eq!(state.focused_row, Some(second_hunk_target));
+    assert_eq!(state.selected_file, 0);
+
+    // Single-hunk file: n with focused_row = None lands on hunk 1 itself, and a second n
+    // on a 1-file snapshot stays put (no jump to next file / None surprise on first press).
+    let single_file = sample_text_file("src/single.rs", false);
+    let mut single_state = ReviewViewState::new(worker_target("wrk-1"));
+    single_state.apply_snapshot(sample_snapshot(vec![single_file], vec![], true));
+    single_state.focused_row = None;
+    let single_target = single_state
+        .rows
+        .iter()
+        .position(|r| matches!(r, FlatReviewRow::DiffLine { file_idx: 0, hunk_idx: 0, line_idx: 0 }))
+        .expect("single hunk diff row");
+    assert_eq!(single_state.step_hunk_or_file(1), Some(single_target));
+    assert_eq!(single_state.focused_row, Some(single_target));
+
+    // p with focused_row = None and current file having no hunks (binary) falls back to
+    // the previous file's hunk row.
+    let f_text = sample_text_file("src/text.rs", false);
+    let f_bin = sample_binary_file("assets/logo.png");
+    let mut mixed_state = ReviewViewState::new(worker_target("wrk-1"));
+    mixed_state.apply_snapshot(sample_snapshot(vec![f_text, f_bin], vec![], true));
+    assert!(mixed_state.select_file(1));
+    mixed_state.focused_row = None;
+    let fallback = mixed_state.step_hunk_or_file(-1).expect("fallback to previous file");
+    assert_eq!(mixed_state.selected_file, 0);
+    assert_eq!(mixed_state.focused_row, Some(fallback));
+    assert!(matches!(mixed_state.rows[fallback], FlatReviewRow::DiffLine { .. }));
+}
+
+#[test]
+fn worktree_clean_defaults_to_non_force_and_confirms_force_explicitly() {
+    let mut state = ReviewViewState::new(worker_target("wrk-1"));
+    let mut snap = sample_snapshot(vec![sample_text_file("src/a.rs", false)], vec![], false);
+    snap.merged = true;
+    state.apply_snapshot(snap);
+
+    // Even when snapshot.merged == true, default cleanup attempt is non-forced.
+    let worker_id = state.begin_clean_worktree().expect("begin clean");
+    assert_eq!(worker_id, "wrk-1");
+    assert!(state.merge.clean_busy);
+
+    // Backend refuses with dirty/unmerged marker -> confirmation bar state, not error banner.
+    let reason = format!(
+        "{}: worktree has uncommitted changes",
+        mt_core::review::WORKTREE_CLEAN_UNSAFE_ERR_MARKER
+    );
+    state.require_clean_force_confirmation(&reason);
+    assert!(!state.merge.clean_busy);
+    assert!(state.merge.clean_force_confirm.is_some());
+    assert!(state.merge.error.is_none());
+
+    // Cancel clears confirmation; confirming dispatches force=true flow and clears bar.
+    assert!(state.cancel_clean_force_confirmation());
+    assert!(state.merge.clean_force_confirm.is_none());
+    assert!(!state.cancel_clean_force_confirmation());
+
+    state.require_clean_force_confirmation(&reason);
+    assert_eq!(state.confirm_force_clean_worktree(), Some("wrk-1".to_string()));
+    assert!(state.merge.clean_busy);
+    assert!(state.merge.clean_force_confirm.is_none());
+    assert_eq!(state.confirm_force_clean_worktree(), None, "cannot double-confirm while busy");
+    state.apply_clean_success();
+    assert!(state.snapshot.as_ref().unwrap().cleaned);
+
+    // Active worker blocks both initial clean and force confirm with a clear stop-worker hint.
+    let mut active_state = ReviewViewState::new(worker_target("wrk-1"));
+    active_state.apply_snapshot(sample_snapshot(vec![sample_text_file("src/a.rs", false)], vec![], false));
+    active_state.set_worker_is_active(Some(true));
+    assert_eq!(active_state.begin_clean_worktree_with_force(false), None);
+    assert!(active_state.merge.error.as_deref().unwrap_or("").contains("stop the worker"));
+
+    active_state.set_worker_is_active(Some(false));
+    assert_eq!(active_state.begin_clean_worktree_with_force(false), Some("wrk-1".to_string()));
+    active_state.require_clean_force_confirmation(&reason);
+    active_state.set_worker_is_active(Some(true));
+    assert_eq!(active_state.confirm_force_clean_worktree(), None);
+    assert!(active_state.merge.error.as_deref().unwrap_or("").contains("stop the worker"));
+    assert!(active_state.merge.clean_force_confirm.is_none());
+}

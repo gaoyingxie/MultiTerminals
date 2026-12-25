@@ -1,8 +1,12 @@
 //! Restart recovery: interrupted runs, orphaned `working` items, and delivery queue flushing.
 
 use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
 
-use mt_host::host_spi::{HostSessionState, HostWorkerRecord};
+use mt_host::host_spi::{HostLiveWork, HostSessionState, HostWorkerRecord, HostWorkerStatus};
 use mt_host::lock::LockOrRecover;
 use mt_host::log::log;
 use mt_host::mint_id;
@@ -58,13 +62,15 @@ fn item_has_active_task_worker(
     }
 
     let bot = bots.iter().find(|b| b.id == item.bot_id);
+    // `workers` is an authoritative snapshot from a confirmed-ready backend: a worker id
+    // that is absent from it is dead/cleaned, NOT a reason to treat the session as live.
     let session_is_live = |s: &BotSessionRecord| -> bool {
         if s.archived || !s.is_active_task() {
             return false;
         }
-        match s.worker_id.as_deref().and_then(worker_status) {
-            Some(status) => status.is_active(),
-            None => true,
+        match s.worker_id.as_deref() {
+            Some(wid) => worker_status(wid).is_some_and(|status| status.is_active()),
+            None => false,
         }
     };
 
@@ -122,9 +128,49 @@ fn note_update(text: &str, now: u64) -> BotItemUpdate {
 
 impl BotsService {
     pub fn recover_after_restart(&self, now: u64) -> usize {
-        let workers = mt_host::host_spi::list_workers(None);
-        let live = mt_host::host_spi::live_work();
-        self.recover_after_restart_with_live_work(now, &workers, &live)
+        self.try_recover_after_restart(now).unwrap_or(0)
+    }
+
+    /// Returns `None` (nothing mutated) when the orchestration worker backend is not
+    /// confirmed ready yet, so an empty fallback list is never treated as "all workers died".
+    pub(crate) fn try_recover_after_restart(&self, now: u64) -> Option<usize> {
+        self.recover_with_worker_query(now, |svc| svc.query_authoritative_workers())
+    }
+
+    pub(crate) fn recover_with_worker_query<Q>(&self, now: u64, query: Q) -> Option<usize>
+    where
+        Q: Fn(&Self) -> Option<(Vec<HostWorkerRecord>, HostLiveWork)>,
+    {
+        let (workers, live) = query(self)?;
+        Some(self.recover_after_restart_with_live_work(now, &workers, &live))
+    }
+
+    pub(crate) fn query_authoritative_workers(&self) -> Option<(Vec<HostWorkerRecord>, HostLiveWork)> {
+        // `chat::init_backend` registers `worker_host` immediately before `step_session_host`.
+        if self.is_test_instance || mt_host::host_spi::step_session_host().is_none() {
+            return None;
+        }
+        // Preferred: query the agent host directly over NDJSON. Its `orch` replies carry
+        // explicit ok/error flags (unlike `list_workers(None)` which swallows remote errors into `[]`).
+        for _ in 0..2 {
+            match probe_agent_host_registry(&self.data_dir) {
+                Ok(Some(pair)) => return Some(pair),
+                Ok(None) => break, // no usable agent-host discovery file (local mode)
+                Err(_) => continue,
+            }
+        }
+        // Local HTTP control plane confirmed alive (and worker_host hook registered).
+        if http_health_ok(&self.http_url, &self.http_token) {
+            let workers = mt_host::host_spi::list_workers(None);
+            let live = mt_host::host_spi::live_work();
+            // Cross-check: if `live_work` reports live worker ids missing from `workers`,
+            // the worker list was an incomplete/fallback snapshot — treat as unknown.
+            let has_all_live = live.worker_ids.iter().all(|id| workers.iter().any(|w| &w.id == id));
+            if has_all_live {
+                return Some((workers, live));
+            }
+        }
+        None
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -211,9 +257,33 @@ impl BotsService {
     }
 
     pub fn sweep_orphaned_items(&self, now: u64) -> usize {
-        self.sweep_orphaned_items_with(now, mt_host::host_spi::parent_session_state, mt_host::host_spi::send_prompt)
+        self.sweep_orphaned_items_with_query(
+            now,
+            |svc| svc.query_authoritative_workers(),
+            mt_host::host_spi::parent_session_state,
+            mt_host::host_spi::send_prompt,
+        )
     }
 
+    /// Run an orphan sweep only when `query` yields a confirmed worker snapshot; on
+    /// `None` (backend unknown / not ready) skip the entire round and send no wakes.
+    pub(crate) fn sweep_orphaned_items_with_query<Q, P, S>(
+        &self,
+        now: u64,
+        query: Q,
+        probe_state: P,
+        send_fn: S,
+    ) -> usize
+    where
+        Q: Fn(&Self) -> Option<(Vec<HostWorkerRecord>, HostLiveWork)>,
+        P: Fn(&str) -> HostSessionState,
+        S: Fn(&str, &str, &str) -> Result<(), String>,
+    {
+        let Some((workers, _)) = query(self) else { return 0 };
+        self.sweep_orphaned_items_with_workers(now, &workers, probe_state, send_fn)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sweep_orphaned_items_with<P, S>(&self, now: u64, probe_state: P, send_fn: S) -> usize
     where P: Fn(&str) -> HostSessionState, S: Fn(&str, &str, &str) -> Result<(), String> {
         let workers = mt_host::host_spi::list_workers(None);
@@ -322,6 +392,207 @@ impl BotsService {
         sessions.into_iter().map(|sid| self.drain_session_queue_with(&sid, &probe_state, &send_fn)).sum()
     }
 }
+/// One-shot startup recovery used by the scheduler. Returns `true` only when the
+/// orchestration backend was confirmed ready and startup recovery actually ran;
+/// returns `false` when skipped because backend readiness is still unknown.
+pub(crate) fn run_startup_recovery_once(svc: &BotsService, now: u64) -> bool {
+    run_startup_recovery_once_with_query(
+        svc,
+        now,
+        |s| s.query_authoritative_workers(),
+        mt_host::host_spi::parent_session_state,
+        mt_host::host_spi::send_prompt,
+    )
+}
+
+pub(crate) fn run_startup_recovery_once_with_query<Q, P, S>(
+    svc: &BotsService,
+    now: u64,
+    query: Q,
+    probe_state: P,
+    send_fn: S,
+) -> bool
+where
+    Q: Fn(&BotsService) -> Option<(Vec<HostWorkerRecord>, HostLiveWork)>,
+    P: Fn(&str) -> HostSessionState,
+    S: Fn(&str, &str, &str) -> Result<(), String>,
+{
+    if svc.recover_with_worker_query(now, &query).is_none() {
+        log("bots", "startup recovery deferred: worker backend not ready yet", None);
+        return false;
+    }
+    svc.rehome_orphaned_deliveries();
+    svc.flush_delivery_queue_with(&probe_state, &send_fn);
+    let _ = svc.sweep_orphaned_items_with_query(now, &query, probe_state, send_fn);
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Read-only orchestration backend readiness & worker-list probes
+// ---------------------------------------------------------------------------
+
+const AGENT_HOST_PROTOCOL_VERSION: u64 = 2;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const MAX_PROBE_REPLY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_HEALTH_BYTES: u64 = 64 * 1024;
+
+/// Query a live agent host over NDJSON for the real orchestration worker list and live
+/// work stats. Returns `Ok(None)` when there is no usable discovery file (local mode),
+/// and `Err` on connect/handshake/RPC failure (caller must treat `Err` as Unknown, never `[]`).
+pub(crate) fn probe_agent_host_registry(data_dir: &Path) -> Result<Option<(Vec<HostWorkerRecord>, HostLiveWork)>, String> {
+    let Ok(text) = std::fs::read_to_string(data_dir.join("agent-host.json")) else {
+        return Ok(None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    if val.get("protocol").and_then(serde_json::Value::as_u64) != Some(AGENT_HOST_PROTOCOL_VERSION) {
+        return Ok(None);
+    }
+    let addr_raw = val.get("addr").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+    let token = val.get("token").and_then(serde_json::Value::as_str).unwrap_or("");
+    if addr_raw.is_empty() || token.is_empty() {
+        return Ok(None);
+    }
+    let addr: SocketAddr = addr_raw.parse().map_err(|e| format!("invalid agent host addr '{addr_raw}': {e}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    let read_half = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(read_half);
+
+    write_probe_line(&mut stream, &serde_json::json!({
+        "type": "hello",
+        "protocol": AGENT_HOST_PROTOCOL_VERSION,
+        "token": token,
+        "clientId": format!("bots-recovery-{}", std::process::id()),
+        "role": "controller",
+    }))?;
+    let hello = read_probe_line(&mut reader)?;
+    if hello.get("type").and_then(serde_json::Value::as_str) != Some("ready")
+        || hello.get("protocol").and_then(serde_json::Value::as_u64) != Some(AGENT_HOST_PROTOCOL_VERSION)
+    {
+        return Err("agent host hello did not return compatible ready response".into());
+    }
+
+    write_probe_line(&mut stream, &serde_json::json!({
+        "type": "req", "rid": 1, "op": "orch", "orchOp": "list_workers", "payload": {},
+    }))?;
+    let list_reply = read_probe_reply(&mut reader, 1)?;
+    let workers = parse_host_workers(&list_reply)?;
+
+    write_probe_line(&mut stream, &serde_json::json!({
+        "type": "req", "rid": 2, "op": "stats",
+    }))?;
+    let stats_reply = read_probe_reply(&mut reader, 2)?;
+    if !stats_reply.is_object() {
+        return Err("agent host stats reply is not an object".into());
+    }
+    let live = HostLiveWork {
+        worker_ids: json_string_array(stats_reply.get("liveWorkerIds")),
+        automation_run_ids: json_string_array(stats_reply.get("liveAutomationRunIds")),
+    };
+    Ok(Some((workers, live)))
+}
+
+fn write_probe_line(stream: &mut TcpStream, value: &serde_json::Value) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes).and_then(|()| stream.flush()).map_err(|e| e.to_string())
+}
+
+fn read_probe_line<R: BufRead>(reader: &mut R) -> Result<serde_json::Value, String> {
+    let mut limited = reader.take(MAX_PROBE_REPLY_BYTES);
+    let mut line = String::new();
+    let n = limited.read_line(&mut line).map_err(|e| e.to_string())?;
+    if n == 0 || !line.ends_with('\n') {
+        return Err("agent host closed connection or truncated reply line".into());
+    }
+    serde_json::from_str(line.trim_end()).map_err(|e| format!("invalid agent host json reply: {e}"))
+}
+
+fn read_probe_reply<R: BufRead>(reader: &mut R, expected_rid: u64) -> Result<serde_json::Value, String> {
+    let reply = read_probe_line(reader)?;
+    if reply.get("type").and_then(serde_json::Value::as_str) != Some("reply")
+        || reply.get("rid").and_then(serde_json::Value::as_u64) != Some(expected_rid)
+    {
+        return Err("unexpected agent host reply frame".into());
+    }
+    if reply.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("agent host reply reported ok=false".into());
+    }
+    Ok(reply.get("result").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+fn json_string_array(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).map(ToOwned::to_owned).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_host_workers(result: &serde_json::Value) -> Result<Vec<HostWorkerRecord>, String> {
+    let arr = result.as_array().ok_or_else(|| "list_workers result is not an array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("worker entry in list_workers reply is missing id".into());
+        };
+        let status = match item.get("status").and_then(serde_json::Value::as_str).unwrap_or("") {
+            "running" => HostWorkerStatus::Running,
+            "waiting_answer" => HostWorkerStatus::WaitingAnswer,
+            "completed" => HostWorkerStatus::Completed,
+            "failed" => HostWorkerStatus::Failed,
+            "cancelled" => HostWorkerStatus::Cancelled,
+            _ => HostWorkerStatus::Interrupted,
+        };
+        out.push(HostWorkerRecord {
+            id: id.to_string(),
+            title: item.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+            status,
+            parent_session_id: item.get("parentSessionId").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+            bot_item_id: item
+                .get("botItemId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+        });
+    }
+    Ok(out)
+}
+
+fn http_health_ok(base_url: &str, token: &str) -> bool {
+    if token.trim().is_empty() || token.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some(rest) = base_url.trim().strip_prefix("http://") else { return false };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains(['\r', '\n']) {
+        return false;
+    }
+    let Ok(mut addrs) = host_port.to_socket_addrs() else { return false };
+    let Some(addr) = addrs.next() else { return false };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1200)));
+    let req = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if (&mut stream).take(MAX_HEALTH_BYTES).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&buf) else { return false };
+    let Some(first_line) = text.lines().next() else { return false };
+    first_line.starts_with("HTTP/1.1 200") || first_line.starts_with("HTTP/1.0 200")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,7 +704,7 @@ mod tests {
         }
 
         let now = now_ms();
-        assert_eq!(svc.recover_after_restart(now), 1);
+        assert_eq!(svc.recover_after_restart_with_workers(now, &[]), 1);
 
         let snap = svc.snapshot();
         let run = snap.runs.iter().find(|r| r.id == "run_orphan").unwrap();
@@ -1018,8 +1289,23 @@ mod tests {
         sync_task_worker(&svc, &bot_id, &main_sid, "wrk-direct", "waiting");
         backdate_item(&svc, &item_task_session, stale_ts);
 
+        let orch_workers: Vec<mt_host::host_spi::HostWorkerRecord> = [
+            ("wrk-run", mt_host::host_spi::HostWorkerStatus::Running),
+            ("wrk-wait", mt_host::host_spi::HostWorkerStatus::WaitingAnswer),
+            ("wrk-direct", mt_host::host_spi::HostWorkerStatus::WaitingAnswer),
+        ]
+        .into_iter()
+        .map(|(id, status)| mt_host::host_spi::HostWorkerRecord {
+            id: id.to_string(),
+            title: id.to_string(),
+            status,
+            parent_session_id: main_sid.clone(),
+            bot_item_id: None,
+        })
+        .collect();
+
         // None of the three items with active task workers should trigger orphan recovery.
-        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+        assert_eq!(svc.sweep_orphaned_items_with_workers(now, &orch_workers, idle, idle_send), 0);
         for id in [&item_running, &item_waiting, &item_task_session] {
             let item = svc.get_item(id).unwrap();
             assert!(!item.updates.iter().any(|u| u.text == ORPHAN_NOTE));
@@ -1049,7 +1335,7 @@ mod tests {
             sent_ref.lock().unwrap().push(prompt.to_string());
             Ok(())
         };
-        assert_eq!(svc.sweep_orphaned_items_with(now, idle, send), 1);
+        assert_eq!(svc.sweep_orphaned_items_with_workers(now, &orch_workers, idle, send), 1);
         let prompts = sent.lock().unwrap();
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].contains(&unrelated_id));
@@ -1057,7 +1343,21 @@ mod tests {
 
     #[test]
     fn finished_stopped_or_archived_task_worker_triggers_orphan_recovery() {
-        for status in ["completed", "failed", "cancelled", "stopped", "interrupted"] {
+        use mt_host::host_spi::{HostWorkerRecord, HostWorkerStatus};
+        let orch_worker = |id: &str, status: HostWorkerStatus, parent: &str| HostWorkerRecord {
+            id: id.to_string(),
+            title: id.to_string(),
+            status,
+            parent_session_id: parent.to_string(),
+            bot_item_id: None,
+        };
+        for (status, orch_status) in [
+            ("completed", HostWorkerStatus::Completed),
+            ("failed", HostWorkerStatus::Failed),
+            ("cancelled", HostWorkerStatus::Cancelled),
+            ("stopped", HostWorkerStatus::Cancelled),
+            ("interrupted", HostWorkerStatus::Interrupted),
+        ] {
             let dir = temp_dir(&format!("terminal-worker-{status}"));
             let svc = BotsService::new_for_test(dir, Arc::new(NoopRunner));
             let now = now_ms();
@@ -1071,11 +1371,24 @@ mod tests {
             sync_task_worker(&svc, &bot_id, &main_sid, &wid, "running");
             svc.link_worker_to_item(&bot_id, &item_id, &wid, None).unwrap();
             backdate_item(&svc, &item_id, stale_ts);
-            assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+            assert_eq!(
+                svc.sweep_orphaned_items_with_workers(
+                    now,
+                    &[orch_worker(&wid, HostWorkerStatus::Running, &main_sid)],
+                    idle,
+                    idle_send,
+                ),
+                0
+            );
 
             sync_task_worker(&svc, &bot_id, &main_sid, &wid, status);
             assert_eq!(
-                svc.sweep_orphaned_items_with(now, idle, idle_send),
+                svc.sweep_orphaned_items_with_workers(
+                    now,
+                    &[orch_worker(&wid, orch_status, &main_sid)],
+                    idle,
+                    idle_send,
+                ),
                 1,
                 "status={status} should allow orphan recovery"
             );
@@ -1094,7 +1407,15 @@ mod tests {
         sync_task_worker(&svc, &bot_id, &main_sid, "wrk-arch", "running");
         svc.link_worker_to_item(&bot_id, &item_id, "wrk-arch", None).unwrap();
         backdate_item(&svc, &item_id, stale_ts);
-        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 0);
+        assert_eq!(
+            svc.sweep_orphaned_items_with_workers(
+                now,
+                &[orch_worker("wrk-arch", HostWorkerStatus::Running, &main_sid)],
+                idle,
+                idle_send,
+            ),
+            0
+        );
 
         {
             let mut inner = svc.inner.lock_or_recover();
@@ -1105,7 +1426,7 @@ mod tests {
                 .unwrap();
             sess.archived = true;
         }
-        assert_eq!(svc.sweep_orphaned_items_with(now, idle, idle_send), 1);
+        assert_eq!(svc.sweep_orphaned_items_with_workers(now, &[], idle, idle_send), 1);
     }
 
     #[test]
@@ -1192,9 +1513,9 @@ mod tests {
         }
         drop(svc);
 
-        // Simulate app restart by reloading from disk.
+        // Simulate app restart by reloading from disk. Worker list known and empty (`&[]`).
         let reloaded = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
-        assert_eq!(reloaded.recover_after_restart(now), 3);
+        assert_eq!(reloaded.recover_after_restart_with_workers(now, &[]), 3);
 
         let bot = reloaded.get_bot(&bot_id).unwrap();
         for wid in ["wrk-stale-run", "wrk-stale-wait", "wrk-stale-arch"] {
@@ -1222,7 +1543,7 @@ mod tests {
         // Interrupted status survives another reload and is not re-recovered.
         drop(reloaded);
         let reloaded_again = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
-        assert_eq!(reloaded_again.recover_after_restart(now + 1_000), 0);
+        assert_eq!(reloaded_again.recover_after_restart_with_workers(now + 1_000, &[]), 0);
         let bot_again = reloaded_again.get_bot(&bot_id).unwrap();
         assert_eq!(
             bot_again

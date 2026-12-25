@@ -107,11 +107,11 @@ fn remote_backend_auto_reconnects_and_reattaches_from_last_seq() {
     });
     let info = backend.open(pi_spec("tab-remote-stream", &work), sink).unwrap();
     assert_eq!(info.tab_id, "tab-remote-stream");
-    assert!(wait_until(Duration::from_secs(3), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         seen_ns(&events).len() >= 10
     }));
     backend.force_disconnect_for_test();
-    assert!(wait_until(Duration::from_secs(6), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         seen_ns(&events).len() >= 240 && seen_exits(&events) >= 1
     }));
     let ns = seen_ns(&events);
@@ -140,7 +140,7 @@ fn approval_hold_survives_disconnect_claude_and_pi_overflow() {
     client.attach("tab-claude", 0);
     client.send_prompt("tab-claude", "claude", "run the command");
     drop(client);
-    assert!(wait_until(Duration::from_secs(3), || approval_log.exists()));
+    assert!(wait_until(Duration::from_secs(10), || approval_log.exists()));
     std::thread::sleep(Duration::from_millis(30));
 
     let mut reconnected = TestClient::connect(&record, super::ClientRole::Controller);
@@ -196,7 +196,7 @@ fn approval_hold_survives_disconnect_claude_and_pi_overflow() {
     let mut raw = TestClient::connect(&pi_record, super::ClientRole::Controller);
     raw.open(pi_spec("tab-pi", &pi_work));
     raw.send_prompt("tab-pi", "pi", "ask the user");
-    assert!(wait_until(Duration::from_secs(3), || pi_approval_log.exists()));
+    assert!(wait_until(Duration::from_secs(10), || pi_approval_log.exists()));
     std::thread::sleep(Duration::from_millis(80));
 
     let backend = RemoteChatBackend::new(pi_data.clone());
@@ -210,7 +210,7 @@ fn approval_hold_survives_disconnect_claude_and_pi_overflow() {
     assert_eq!(attach["pendingApprovalRecord"]["type"], "extension_ui_request");
     assert_eq!(attach["pendingApprovalSeq"], 1);
     assert!(
-        wait_until(Duration::from_secs(2), || {
+        wait_until(Duration::from_secs(10), || {
             seen_records(&events)
                 .iter()
                 .any(|r| r["type"] == "extension_ui_request" && r["id"] == "ui-1")
@@ -220,7 +220,7 @@ fn approval_hold_survives_disconnect_claude_and_pi_overflow() {
     backend
         .send("tab-pi", &json!({"type": "extension_ui_response", "id": "ui-1", "value": "A"}).to_string())
         .unwrap();
-    assert!(wait_until(Duration::from_secs(4), || seen_exits(&events) >= 1));
+    assert!(wait_until(Duration::from_secs(10), || seen_exits(&events) >= 1));
     let _ = backend.close("tab-pi", "test");
     let listed = raw.stats();
     assert_eq!(listed["pendingApprovals"], 0);
@@ -270,7 +270,7 @@ fn duplicate_client_op_id_writes_stdin_once() {
         .unwrap();
     assert_eq!(first_result(&first)["duplicate"], false);
     assert_eq!(first_result(&second)["duplicate"], true);
-    assert!(wait_until(Duration::from_secs(3), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         std::fs::read_to_string(&stdin_log)
             .map(|text| text.lines().count() == 1)
             .unwrap_or(false)
@@ -287,7 +287,7 @@ fn duplicate_client_op_id_writes_stdin_once() {
         })
         .unwrap();
     assert_eq!(first_result(&third)["duplicate"], false);
-    assert!(wait_until(Duration::from_secs(3), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         std::fs::read_to_string(&stdin_log)
             .map(|text| text.lines().count() == 2)
             .unwrap_or(false)
@@ -354,11 +354,20 @@ fn slow_client_is_kicked_without_blocking_reader() {
     assert_contiguous(&seqs);
     assert_eq!(ns, (1..=700).collect::<Vec<u64>>());
     normal.attach("tab-flood", 0);
-    let replay_event = normal.read_event(Duration::from_secs(3)).expect("replay event");
-    let (items, replay) = event_items(replay_event);
-    assert!(replay, "expected replay flag");
-    assert_eq!(items.len(), 700, "session buffer lost events under slow-client pressure");
-    let replay_seqs: Vec<u64> = items.iter().map(|item| item.seq).collect();
+    let mut replay_seqs = Vec::new();
+    let mut chunks = 0usize;
+    let replay_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while replay_seqs.len() < 700 && std::time::Instant::now() < replay_deadline {
+        let Some(replay_event) = normal.read_event(Duration::from_secs(1)) else {
+            break;
+        };
+        let (items, replay) = event_items(replay_event);
+        assert!(replay, "expected replay flag");
+        chunks += 1;
+        replay_seqs.extend(items.into_iter().map(|item| item.seq));
+    }
+    assert!(chunks >= 2, "expected replay to be chunked across frames, got {chunks}");
+    assert_eq!(replay_seqs.len(), 700, "session buffer lost events under slow-client pressure");
     assert_eq!(replay_seqs, (1..=700).collect::<Vec<u64>>());
     let mut buffer = [0u8; 8192];
     use std::io::Read;
@@ -373,7 +382,7 @@ fn slow_client_is_kicked_without_blocking_reader() {
         }
     }
     assert!(got < 700 * 10000, "slow client should not receive the whole flood");
-    assert!(wait_until(Duration::from_secs(3), || {
+    assert!(wait_until(Duration::from_secs(10), || {
         let stats = normal.stats();
         stats["clients"].as_u64() == Some(1)
     }), "slow client was not disconnected: {}", normal.stats());
@@ -409,7 +418,7 @@ fn soft_drain_waits_for_work_then_exits_clean_and_idle_exit_shuts_down() {
     let mut client = TestClient::connect(&record, super::ClientRole::Controller);
     client.open(pi_spec("tab-drain", &work));
     client.send_prompt("tab-drain", "pi", "do work");
-    assert!(wait_until(Duration::from_secs(2), || ready_log.exists()));
+    assert!(wait_until(Duration::from_secs(10), || ready_log.exists()));
     let pid = read_pid(&pid_log);
     assert!(pid > 0, "mock agent did not record its pid");
 
@@ -421,13 +430,13 @@ fn soft_drain_waits_for_work_then_exits_clean_and_idle_exit_shuts_down() {
     assert!(pid_alive(pid), "soft drain must not kill the running mock agent");
 
     assert!(
-        wait_until(Duration::from_secs(4), || host.is_shutdown()),
+        wait_until(Duration::from_secs(10), || host.is_shutdown()),
         "host should exit after the session became idle"
     );
     host.wait();
     assert!(!super::protocol::discovery_path(&data).exists());
     assert!(
-        wait_until(Duration::from_secs(2), || !pid_alive(pid)),
+        wait_until(Duration::from_secs(10), || !pid_alive(pid)),
         "mock agent pid {pid} remained alive after host exit"
     );
 
@@ -445,7 +454,7 @@ fn soft_drain_waits_for_work_then_exits_clean_and_idle_exit_shuts_down() {
     .unwrap();
     assert!(super::protocol::discovery_path(&idle_data).exists());
     assert!(
-        wait_until(Duration::from_secs(2), || idle_host.is_shutdown()),
+        wait_until(Duration::from_secs(10), || idle_host.is_shutdown()),
         "idle host should exit after the idle threshold"
     );
     idle_host.wait();

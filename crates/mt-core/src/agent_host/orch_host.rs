@@ -74,11 +74,13 @@ impl OrchRuntime for HostOrchRuntime {
 
     fn spawn_worker_process(&self, launch: &WorkerLaunch) -> Result<(), String> {
         let spec = crate::orchestration::build_worker_spec(launch)?;
+        let shared = self.shared.upgrade();
+        let _open_work = shared.as_ref().map(|s| s.open_work_guard());
         chat_process::open_headless_validated(
             spec,
             LaunchContext::worker(&launch.session_id, &launch.worker_id),
         )?;
-        if let Some(shared) = self.shared.upgrade() {
+        if let Some(shared) = shared {
             shared.register_live_worker(&launch.worker_id, &launch.tab_id);
         }
         Ok(())

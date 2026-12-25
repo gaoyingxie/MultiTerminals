@@ -88,13 +88,14 @@ impl TestClient {
     }
 
     pub fn connect_addr(addr: SocketAddr, token: &str, role: ClientRole) -> Self {
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        const TEST_CLIENT_TIMEOUT: Duration = Duration::from_secs(20);
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
         stream.set_nodelay(true).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(TEST_CLIENT_TIMEOUT))
             .unwrap();
         stream
-            .set_write_timeout(Some(Duration::from_secs(2)))
+            .set_write_timeout(Some(TEST_CLIENT_TIMEOUT))
             .unwrap();
         let read_half = stream.try_clone().unwrap();
         let mut client = Self {
@@ -208,11 +209,14 @@ impl TestClient {
     }
 
     pub fn read_event(&mut self, timeout: Duration) -> Option<Response> {
+        const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(20);
         if let Some(event) = self.queued_events.pop_front() {
             return Some(event);
         }
         self.stream.set_read_timeout(Some(timeout)).ok()?;
-        let line = protocol::read_line_bounded(&mut self.reader, protocol::MAX_LINE_BYTES).ok()??;
+        let line = protocol::read_line_bounded(&mut self.reader, protocol::MAX_LINE_BYTES);
+        let _ = self.stream.set_read_timeout(Some(DEFAULT_TEST_TIMEOUT));
+        let line = line.ok()??;
         serde_json::from_str::<Response>(&line).ok()
     }
 

@@ -41,6 +41,7 @@ pub use api::*;
 #[cfg(test)] mod coordinator_tests;
 
 #[cfg(test)] mod answer_delivery_tests;
+#[cfg(test)] mod recovery_orphan_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

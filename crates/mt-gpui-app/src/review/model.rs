@@ -719,6 +719,9 @@ impl ReviewViewState {
         if self.cancel_resume_confirmation() {
             return true;
         }
+        if self.cancel_clean_force_confirmation() {
+            return true;
+        }
         self.close_merge_panel()
     }
 
@@ -781,10 +784,59 @@ impl ReviewViewState {
     }
 
     pub fn begin_clean_worktree(&mut self) -> Option<String> {
+        self.begin_clean_worktree_with_force(false)
+    }
+
+    pub fn begin_clean_worktree_with_force(&mut self, force: bool) -> Option<String> {
+        if self.merge.clean_busy || self.merge.busy {
+            return None;
+        }
+        if self.worker_is_active == Some(true) {
+            self.merge.clean_force_confirm = None;
+            self.merge.clean_notice = None;
+            self.merge.error = Some(
+                "Worker is still active; stop the worker before cleaning its worktree.".to_string(),
+            );
+            return None;
+        }
+        let worker_id = self.target_worker_id()?.to_string();
+        self.merge.clean_busy = true;
+        self.merge.error = None;
+        self.merge.clean_notice = None;
+        if !force {
+            self.merge.clean_force_confirm = None;
+        }
+        Some(worker_id)
+    }
+
+    pub fn require_clean_force_confirmation(&mut self, reason: &str) {
+        self.merge.clean_busy = false;
+        self.merge.error = None;
+        self.merge.clean_notice = None;
+        self.merge.clean_force_confirm = Some(reason.to_string());
+    }
+
+    pub fn cancel_clean_force_confirmation(&mut self) -> bool {
+        self.merge.clean_force_confirm.take().is_some()
+    }
+
+    pub fn confirm_force_clean_worktree(&mut self) -> Option<String> {
+        if self.merge.clean_force_confirm.is_none() {
+            return None;
+        }
+        if self.worker_is_active == Some(true) {
+            self.merge.clean_busy = false;
+            self.merge.clean_force_confirm = None;
+            self.merge.error = Some(
+                "Worker is still active; stop the worker before cleaning its worktree.".to_string(),
+            );
+            return None;
+        }
         if self.merge.clean_busy || self.merge.busy {
             return None;
         }
         let worker_id = self.target_worker_id()?.to_string();
+        self.merge.clean_force_confirm = None;
         self.merge.clean_busy = true;
         self.merge.error = None;
         self.merge.clean_notice = None;
@@ -793,6 +845,7 @@ impl ReviewViewState {
 
     pub fn apply_clean_success(&mut self) {
         self.merge.clean_busy = false;
+        self.merge.clean_force_confirm = None;
         if let Some(snap) = self.snapshot.as_mut() {
             snap.cleaned = true;
         }
@@ -804,6 +857,7 @@ impl ReviewViewState {
 
     pub fn apply_clean_error(&mut self, err: impl Into<String>) {
         self.merge.clean_busy = false;
+        self.merge.clean_force_confirm = None;
         self.merge.error = Some(format!("Worktree cleanup failed: {}", err.into()));
     }
 
@@ -1041,7 +1095,7 @@ impl ReviewViewState {
                     self.focused_row = Some(next_hunk_row);
                     return Some(next_hunk_row);
                 }
-            } else if let Some(&first_hunk_row) = hunk_targets.get(1) {
+            } else if let Some(&first_hunk_row) = hunk_targets.first() {
                 self.focused_row = Some(first_hunk_row);
                 return Some(first_hunk_row);
             }
@@ -1056,6 +1110,9 @@ impl ReviewViewState {
                 self.focused_row = Some(target_row);
                 return Some(target_row);
             }
+        } else if let Some(&last_hunk_row) = hunk_targets.last() {
+            self.focused_row = Some(last_hunk_row);
+            return Some(last_hunk_row);
         }
 
         let file_count = self.snapshot.as_ref().map_or(0, |s| s.files.len());

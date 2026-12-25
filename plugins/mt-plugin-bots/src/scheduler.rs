@@ -15,7 +15,7 @@ use super::cron::{compute_next_run, local_offset_secs};
 use super::look_around::{
     self, build_look_around_prompt, ExecutionPolicy as GuardExecutionPolicy, SuggestionStore,
 };
-use super::preamble::build_preamble_with_peers;
+use super::preamble::{automation_rules, memory_tidy_up_rules};
 use super::retry::{classify_error, sleep_interruptible, RetryPolicy};
 use super::transcript;
 use super::types::{
@@ -114,13 +114,11 @@ impl SchedulerHandle {
     pub fn start(service: Weak<BotsService>, stop: Arc<AtomicBool>, wake: Arc<(Mutex<()>, Condvar)>) -> Self {
         let (stop_bg, wake_bg) = (Arc::clone(&stop), Arc::clone(&wake));
         let handle = thread::Builder::new().name("mt-bots-scheduler".into()).spawn(move || {
+            let mut startup_recovery_done = false;
             if let Some(svc) = service.upgrade() {
                 if !svc.is_shutting_down() {
+                    startup_recovery_done = super::recovery::run_startup_recovery_once(&svc, now_ms());
                     let now = now_ms();
-                    svc.recover_after_restart(now);
-                    svc.rehome_orphaned_deliveries();
-                    svc.flush_delivery_queue();
-                    svc.sweep_orphaned_items(now);
                     for item in prepare_startup_catchup(&svc, now) { spawn_execution(Arc::clone(&svc), item); }
                     svc.process_due_usage_limit_resumes(now);
                     svc.sweep_expired_snoozes(now);
@@ -139,11 +137,19 @@ impl SchedulerHandle {
                 let Some(svc) = service.upgrade() else { break };
                 if svc.is_shutting_down() { break; }
                 let now = now_ms();
+                if !startup_recovery_done {
+                    // Deferred at boot because orchestration backend was not ready yet: retry on ticks
+                    // until confirmed ready, then run startup recovery once.
+                    startup_recovery_done = super::recovery::run_startup_recovery_once(&svc, now);
+                    if startup_recovery_done {
+                        last_recovery_sweep = Instant::now();
+                    }
+                }
                 for item in prepare_due_tick(&svc, now) { spawn_execution(Arc::clone(&svc), item); }
                 for item in prepare_due_look_around(&svc, now) { spawn_execution(Arc::clone(&svc), item); }
                 svc.process_due_usage_limit_resumes(now);
                 svc.sweep_expired_snoozes(now);
-                if last_recovery_sweep.elapsed() >= Duration::from_secs(super::recovery::RECOVERY_SWEEP_INTERVAL_SECS) {
+                if startup_recovery_done && last_recovery_sweep.elapsed() >= Duration::from_secs(super::recovery::RECOVERY_SWEEP_INTERVAL_SECS) {
                     last_recovery_sweep = Instant::now();
                     svc.rehome_orphaned_deliveries();
                     svc.flush_delivery_queue();
@@ -223,21 +229,20 @@ fn commit_runs_and_prune(inner: &mut BotsInner, new_runs: Vec<BotAutomationRun>)
     prune_evicted_transcripts(&inner.bots, &inner.runs, &evicted_bots);
 }
 
-pub(crate) fn build_automation_prompt(
-    bot: &BotRecord,
-    peers: &[BotRecord],
-    automation: &BotAutomation,
-    trigger: BotAutomationTrigger,
-    bot_cmd: Option<&str>,
-) -> String {
-    let preamble = build_preamble_with_peers(bot, peers, bot_cmd, true, automation.kind == BotAutomationKind::TidyUp);
+pub(crate) fn build_automation_prompt(automation: &BotAutomation, trigger: BotAutomationTrigger) -> String {
     let trigger_label = match trigger {
         BotAutomationTrigger::Schedule => "scheduled",
         BotAutomationTrigger::Manual => "manual",
         BotAutomationTrigger::Catchup => "startup catch-up",
     };
+    let tidy = if automation.kind == BotAutomationKind::TidyUp {
+        memory_tidy_up_rules()
+    } else {
+        ""
+    };
     format!(
-        "{preamble}\n\n## Automation Run\n- Title: {}\n- Automation ID: {}\n- Trigger: {trigger_label}\n- Schedule: {:?} `{}`\n\n### Task\n{}\n",
+        "{}{tidy}\n## Automation Run\n- Title: {}\n- Automation ID: {}\n- Trigger: {trigger_label}\n- Schedule: {:?} `{}`\n\n### Task\n{}\n",
+        automation_rules(automation.kind == BotAutomationKind::TidyUp),
         automation.title, automation.id, automation.schedule_kind, automation.schedule_expr, automation.prompt.trim()
     )
 }
@@ -252,7 +257,7 @@ pub(crate) fn prepare_due_tick(service: &BotsService, now: u64) -> Vec<PendingDi
 }
 
 fn prepare_scheduled_automations(service: &BotsService, now: u64, is_catchup: bool) -> Vec<PendingDispatch> {
-    let (mut dispatches, mut changed, bot_cmd) = (Vec::new(), false, service.bot_cmd());
+    let (mut dispatches, mut changed) = (Vec::new(), false);
     let trigger = if is_catchup { BotAutomationTrigger::Catchup } else { BotAutomationTrigger::Schedule };
     {
         let mut inner = service.inner.lock_or_recover();
@@ -321,7 +326,7 @@ fn prepare_scheduled_automations(service: &BotsService, now: u64, is_catchup: bo
                 let policy = execution_policy_for_automation(automation);
                 new_runs.push(make_running_run(&run_id, &automation.id, &automation.bot_id, trigger, now, run_kind_for_automation(automation)));
                 in_flight.insert(automation.id.clone());
-                let prompt = build_automation_prompt(bot, bots, automation, trigger, Some(&bot_cmd));
+                let prompt = build_automation_prompt(automation, trigger);
                 dispatches.push(make_dispatch(bot.clone(), automation.clone(), run_id, policy, prompt));
             }
         }
@@ -343,7 +348,6 @@ pub(crate) fn prepare_manual_run(
     automation_id: &str,
     now: u64,
 ) -> Result<(BotAutomationRun, PendingDispatch), String> {
-    let bot_cmd = service.bot_cmd();
     let (run, dispatch) = {
         let mut inner = service.inner.lock_or_recover();
         let automation = inner.automations.iter().find(|a| a.id == automation_id).cloned()
@@ -364,7 +368,7 @@ pub(crate) fn prepare_manual_run(
         inner.in_flight.insert(automation.id.clone());
         commit_runs_and_prune(&mut inner, vec![run.clone()]);
         service.persist_automations_locked(&inner)?;
-        let prompt = build_automation_prompt(&bot, &inner.bots, &automation, BotAutomationTrigger::Manual, Some(&bot_cmd));
+        let prompt = build_automation_prompt(&automation, BotAutomationTrigger::Manual);
         (run, make_dispatch(bot, automation, run_id, policy, prompt))
     };
     service.emit_changed("automation_run_started");
@@ -382,7 +386,7 @@ fn build_synthetic_look_around_automation(bot: &BotRecord, now: u64) -> BotAutom
     }
 }
 
-fn build_full_look_around_prompt(bot: &BotRecord, peers: &[BotRecord], bot_cmd: &str, now: u64) -> String {
+fn build_full_look_around_prompt(bot: &BotRecord, bot_cmd: &str, now: u64) -> String {
     let (mut open_titles, mut dismissed_titles) = (Vec::new(), Vec::new());
     let home = Path::new(&bot.home_path);
     if home.is_dir() {
@@ -396,9 +400,8 @@ fn build_full_look_around_prompt(bot: &BotRecord, peers: &[BotRecord], bot_cmd: 
             }
         }
     }
-    let preamble = build_preamble_with_peers(bot, peers, Some(bot_cmd), true, false);
     let body = build_look_around_prompt(&bot.name, &bot.linked_projects, &open_titles, &dismissed_titles);
-    format!("{preamble}\n\n{body}\n\nUse `{bot_cmd} suggest --title \"...\" --rationale \"...\" [--project \"...\"] [--priority normal|high]` to submit suggestions.")
+    format!("{}\n\n{body}\n\nUse `{bot_cmd} suggest --title \"...\" --rationale \"...\" [--project \"...\"] [--priority normal|high]` to submit suggestions.", automation_rules(false))
 }
 
 pub(crate) fn prepare_due_look_around(service: &BotsService, now: u64) -> Vec<PendingDispatch> {
@@ -406,7 +409,6 @@ pub(crate) fn prepare_due_look_around(service: &BotsService, now: u64) -> Vec<Pe
     let tz_offset_minutes = (local_offset_secs() / 60) as i32;
     {
         let mut inner = service.inner.lock_or_recover();
-        let bots_snapshot = inner.bots.clone();
         let usage_limits_list = inner.usage_limits.list();
         let (mut new_runs, mut registry_dirty) = (Vec::new(), false);
         {
@@ -422,7 +424,7 @@ pub(crate) fn prepare_due_look_around(service: &BotsService, now: u64) -> Vec<Pe
                 }
                 let run_id = mt_host::mint_id("run");
                 let synthetic_auto = build_synthetic_look_around_automation(bot, now);
-                let prompt = build_full_look_around_prompt(bot, &bots_snapshot, &bot_cmd, now);
+                let prompt = build_full_look_around_prompt(bot, &bot_cmd, now);
                 new_runs.push(make_running_run(&run_id, &auto_id, &bot.id, BotAutomationTrigger::Schedule, now, "look_around".into()));
                 in_flight.insert(auto_id);
                 bot.look_around.last_seen_at = Some(now);
@@ -450,8 +452,6 @@ pub(crate) fn prepare_due_look_around(service: &BotsService, now: u64) -> Vec<Pe
 
 pub(crate) struct TriggerRunDispatch<'a> {
     pub(crate) bot: &'a BotRecord,
-    pub(crate) bots_snapshot: &'a [BotRecord],
-    pub(crate) bot_cmd: &'a str,
     pub(crate) trigger: &'a BotTrigger,
     pub(crate) prompt: String,
     pub(crate) run_trigger: BotAutomationTrigger,
@@ -462,7 +462,7 @@ pub(crate) fn enqueue_trigger_run_locked(
     inner: &mut BotsInner,
     dispatch: TriggerRunDispatch<'_>,
 ) -> Option<(String, PendingDispatch)> {
-    let TriggerRunDispatch { bot, bots_snapshot, bot_cmd, trigger, prompt, run_trigger, now } = dispatch;
+    let TriggerRunDispatch { bot, trigger, prompt, run_trigger, now } = dispatch;
     let auto_id = super::triggers::trigger_automation_id(&trigger.id);
     if inner.in_flight.contains(&auto_id) { return None; }
     let synthetic_auto = BotAutomation {
@@ -473,7 +473,7 @@ pub(crate) fn enqueue_trigger_run_locked(
         next_run_at: None, last_status: None, last_summary: None,
         created_at: trigger.created_at, updated_at: now, extra: serde_json::Map::new(),
     };
-    let full_prompt = format!("{}\n\n{prompt}", build_preamble_with_peers(bot, bots_snapshot, Some(bot_cmd), true, false));
+    let full_prompt = format!("{}\n\n{prompt}", automation_rules(false));
     let run_id = mt_host::mint_id("run");
     let run = make_running_run(&run_id, &auto_id, &bot.id, run_trigger, now, "trigger".into());
     inner.in_flight.insert(auto_id);
@@ -489,7 +489,6 @@ pub(crate) fn prepare_manual_look_around(
     let bot_cmd = service.bot_cmd();
     let (run, dispatch) = {
         let mut inner = service.inner.lock_or_recover();
-        let bots_snapshot = inner.bots.clone();
         let auto_id = look_around_automation_id(bot_id);
         if inner.in_flight.contains(&auto_id) {
             return Err("look around already has a run in progress for this bot".into());
@@ -498,7 +497,7 @@ pub(crate) fn prepare_manual_look_around(
             .ok_or_else(|| format!("bot not found: {bot_id}"))?;
         let run_id = mt_host::mint_id("run");
         let synthetic_auto = build_synthetic_look_around_automation(bot, now);
-        let prompt = build_full_look_around_prompt(bot, &bots_snapshot, &bot_cmd, now);
+        let prompt = build_full_look_around_prompt(bot, &bot_cmd, now);
         let run = make_running_run(&run_id, &auto_id, &bot.id, BotAutomationTrigger::Manual, now, "look_around".into());
         bot.look_around.last_manual_run_at = Some(now);
         bot.updated_at = now;
@@ -1256,6 +1255,51 @@ mod tests {
         let after = svc.list_memory_history(&bot.id).unwrap();
         assert_eq!(after.len(), 1);
         assert!(after[0].undone);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automation_prompt_has_no_duplicated_bot_preamble() {
+        let dir = temp_dir("no-duplicate-preamble");
+        let (runner, _, _) = FakeRunner::new("NO_REPLY");
+        let svc = make_service(&dir, runner);
+        let bot = create_test_bot(&svc, "No Dup Bot");
+        std::fs::write(Path::new(&bot.home_path).join("SOUL.md"), "SOUL-MARKER").unwrap();
+        std::fs::write(Path::new(&bot.home_path).join("MEMORY.md"), "MEMORY-MARKER").unwrap();
+
+        let auto = svc
+            .create_automation(BotAutomationCreateInput {
+                bot_id: bot.id.clone(),
+                title: "Check".to_string(),
+                prompt: "Inspect".to_string(),
+                kind: None,
+                schedule_kind: BotScheduleKind::Interval,
+                schedule_expr: "1h".to_string(),
+                enabled: Some(true),
+            })
+            .unwrap();
+        let (_, dispatch) = prepare_manual_run(&svc, &auto.id, 2_000_000_000_000).unwrap();
+        let user_prompt = &dispatch.req.prompt;
+        assert!(!user_prompt.contains("## MultiTerminals Bot Identity"));
+        assert!(!user_prompt.contains("## SOUL.md"));
+        assert!(!user_prompt.contains("## MEMORY.md"));
+        assert!(!user_prompt.contains("Bot CLI:"));
+        assert!(user_prompt.contains("## Automation Run"));
+        assert!(user_prompt.contains("### Task\nInspect"));
+        assert!(user_prompt.contains("## Headless Automation Rules (Quiet Protocol)"));
+
+        let system = svc.preamble_for_bot(&bot.id, false).unwrap();
+        let combined = format!("{system}\n\n{user_prompt}");
+        assert_eq!(combined.matches("## MultiTerminals Bot Identity").count(), 1);
+        assert_eq!(combined.matches("SOUL-MARKER").count(), 1);
+        assert_eq!(combined.matches("MEMORY-MARKER").count(), 1);
+        assert_eq!(combined.matches("Bot CLI:").count(), 1);
+
+        let tidy = create_tidy_automation(&svc, &bot.id);
+        let (_, tidy_dispatch) = prepare_manual_run(&svc, &tidy.id, 2_000_000_000_000).unwrap();
+        assert!(tidy_dispatch.req.prompt.contains("## Memory Tidy-up Rules"));
+        assert!(tidy_dispatch.req.prompt.contains("## Headless Automation Rules (Quiet Protocol)"));
+        assert!(!tidy_dispatch.req.prompt.contains("## MultiTerminals Bot Identity"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
