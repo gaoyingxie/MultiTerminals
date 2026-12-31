@@ -18,7 +18,6 @@ impl ChatView {
     pub fn toggle_find_case(&mut self, cx: &mut Context<Self>) {
         let next = !self.state.find().is_case_sensitive();
         self.state.set_find_case_sensitive(next);
-        self.timeline_scroll.remeasure_all();
         if let Some(row) = self.state.find().current_row() { self.reveal_find_row(row); }
         cx.notify();
     }

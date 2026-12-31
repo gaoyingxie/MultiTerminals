@@ -189,6 +189,12 @@ fn text_view_needs_refresh(
     true
 }
 
+fn hash_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl ChatView {
     pub(super) fn selection_kind(&self, item: &TimelineItem) -> SelectionRowKind {
         let has_sub = item
@@ -225,21 +231,32 @@ impl ChatView {
             format!("chat-row-{}-{ix}-part-{part_ix}", self.session_generation).into(),
         );
         let streaming = item.is_streaming();
-        let text_sig = text_view_source_sig(source, markdown, streaming, &self.cwd, self.home.as_deref(), self.path_probe_rev);
+        let probe_rev = if markdown && !streaming && (source.contains('/') || source.contains('\\')) { self.path_probe_rev } else { 0 };
+        let text_sig = text_view_source_sig(source, markdown, streaming, &self.cwd, self.home.as_deref(), probe_rev);
         let mut created = false;
         let created_misses = std::cell::RefCell::new(Vec::new());
+        let created_linked_hash = std::cell::Cell::new(0u64);
         let (path_cache, cwd_owned, home_owned) = (&self.path_exists_cache, self.cwd.clone(), self.home.clone());
         let entity = window.use_keyed_state(key, cx, |_window, cx| {
             created = true;
             let mut misses = created_misses.borrow_mut();
             let linked = link_text_from_cache(source, markdown, streaming, &cwd_owned, home_owned.as_deref(), path_cache, &mut misses);
-            TextViewState::markdown(linked.as_deref().unwrap_or(source), cx)
+            let next_text = linked.as_deref().unwrap_or(source);
+            created_linked_hash.set(hash_text(next_text));
+            TextViewState::markdown(next_text, cx)
         });
-        if text_view_needs_refresh(&mut self.row_text_sig, (ix, part_ix), text_sig) && !created {
+        if created {
+            self.row_text_sig.insert((ix, part_ix), text_sig);
+            self.row_linked_sig.insert((ix, part_ix), created_linked_hash.get());
+        } else if text_view_needs_refresh(&mut self.row_text_sig, (ix, part_ix), text_sig) {
             let mut update_misses = Vec::new();
             let linked = link_text_from_cache(source, markdown, streaming, &self.cwd, self.home.as_deref(), &self.path_exists_cache, &mut update_misses);
             created_misses.borrow_mut().extend(update_misses);
-            entity.update(cx, |state, cx| state.set_text(linked.as_deref().unwrap_or(source), cx));
+            let next_text = linked.as_deref().unwrap_or(source);
+            let next_hash = hash_text(next_text);
+            if self.row_linked_sig.insert((ix, part_ix), next_hash) != Some(next_hash) {
+                entity.update(cx, |state, cx| state.set_text(next_text, cx));
+            }
         }
         let misses = created_misses.into_inner();
         self.queue_path_probes(misses, cx);

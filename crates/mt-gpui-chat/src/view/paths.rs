@@ -416,10 +416,11 @@ impl ChatView {
                     this.path_probe_inflight.remove(&path);
                 }
                 this.path_probe_running = false;
-                this.path_probe_rev = this.path_probe_rev.wrapping_add(1);
-                if found { this.timeline_scroll.remeasure_all(); }
+                if found {
+                    this.path_probe_rev = this.path_probe_rev.wrapping_add(1);
+                    cx.notify();
+                }
                 this.pump_path_probes(cx);
-                cx.notify();
             });
         })
         .detach();

@@ -99,11 +99,14 @@ fn reading_row(visible_range: &Range<usize>) -> usize {
     }
 }
 
-pub fn active_mark(marks: &[RailMark], visible_range: &Range<usize>, pinned: bool) -> Option<usize> {
+pub fn active_mark_for_row(marks: &[RailMark], reading_row: usize, pinned: bool) -> Option<usize> {
     let first = marks.first()?;
     if pinned { return marks.last().map(|m| m.row_index); }
-    let reading = reading_row(visible_range);
-    Some(marks.iter().take_while(|m| m.row_index <= reading).last().unwrap_or(first).row_index)
+    Some(marks.iter().take_while(|m| m.row_index <= reading_row).last().unwrap_or(first).row_index)
+}
+
+pub fn active_mark(marks: &[RailMark], visible_range: &Range<usize>, pinned: bool) -> Option<usize> {
+    active_mark_for_row(marks, reading_row(visible_range), pinned)
 }
 
 pub fn next_question(marks: &[RailMark], active_row: usize) -> Option<usize> {
@@ -112,11 +115,14 @@ pub fn next_question(marks: &[RailMark], active_row: usize) -> Option<usize> {
 
 /// Height-independent next-question target for the status bar's
 /// "Jump to this question" button, computed directly from cached question rows.
-pub fn next_question_after_reading(questions: &[QuestionRow], visible_range: &Range<usize>) -> Option<usize> {
+pub fn next_question_after_row(questions: &[QuestionRow], reading_row: usize) -> Option<usize> {
     if questions.len() < RAIL_MIN_QUESTIONS { return None; }
-    let reading = reading_row(visible_range);
-    let active = questions.iter().take_while(|q| q.row_index <= reading).last().unwrap_or(&questions[0]);
+    let active = questions.iter().take_while(|q| q.row_index <= reading_row).last().unwrap_or(&questions[0]);
     questions.iter().find(|q| q.row_index > active.row_index).map(|q| q.row_index)
+}
+
+pub fn next_question_after_reading(questions: &[QuestionRow], visible_range: &Range<usize>) -> Option<usize> {
+    next_question_after_row(questions, reading_row(visible_range))
 }
 
 #[cfg(test)]

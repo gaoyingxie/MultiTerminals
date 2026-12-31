@@ -10,6 +10,16 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.12
+
+Chat timeline scrolling stability and question rail synchronization fixes.
+
+- **No scroll-time page jumps from async path probes**: asynchronous path probing no longer triggers `Proportional` full-list remeasurement during scrolling, eliminating sudden page jumps.
+- **In-place timeline updates**: active-session `ToolRun` updates and turn folding now update in place or via incremental `splice`, preserving measured row heights instead of resetting layout.
+- **Live `question_rail` sync**: rebuilt the left `question_rail` to read real viewport snapshots directly, keeping the scrollbar thumb and mouse-wheel position synchronized in real time.
+- **Near-bottom dot jump & residual wheel guard**: jumping from a near-bottom question dot switches to `FollowMode::Normal` so the view is not pulled back to the bottom, and leftover wheel events before the first jumped frame are intercepted.
+- **Larger scroll overdraw**: increased list `overdraw` to `1600px` for smoother scrolling.
+
 ## 1.0.11
 
 (2026-12-31) Chat timeline scrollbar & scroll-jump fixes, plus Bot continuation directory and tab-stability fixes.

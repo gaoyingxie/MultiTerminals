@@ -333,31 +333,14 @@ fn streaming_new_assistant_marks_back_to_bottom_state() {
 }
 
 #[test]
-fn scroll_handler_does_not_touch_scroll_state() {
+fn viewport_sync_replaces_stale_scroll_handler_and_rail_active() {
     let source = include_str!("mod.rs");
-    let start = source.find("set_scroll_handler").expect("handler installed");
-    let open = source[start..].find('{').expect("closure body") + start;
-    let mut depth = 0usize;
-    let mut end = open;
-    for (offset, ch) in source[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = open + offset;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let body = &source[open..=end];
-    assert!(!body.contains("list_state"), "scroll handler would re-borrow");
-    assert!(
-        !body.contains("timeline_scroll"),
-        "scroll handler would re-borrow the scroll state"
-    );
+    assert!(!source.contains("set_scroll_handler"), "must not rely on stale 1-frame-lag scroll_handler");
+    assert!(!source.contains("rail_active"), "stale rail_active must not override computed active_mark");
+    let snap_pos = source.find("viewport_snapshot(&list_for_canvas)").expect("canvas viewport snapshot");
+    let hint_pos = source.find("apply_height_hints(&list_for_canvas)").expect("width-change hint recovery");
+    assert!(snap_pos < hint_pos, "snapshot must read measured bounds before width-change hint downgrade");
+    assert!(source.contains("sync_viewport_snapshot"), "canvas prepaint must defer viewport sync");
 }
 
 #[test]
@@ -522,6 +505,7 @@ fn chat_view_scrollbar_overlay_and_remeasure_wiring_invariants() {
     let thinking = include_str!("thinking.rs");
     let paths = include_str!("paths.rs");
     let find_bar = include_str!("find_bar.rs");
+    let scroll_src = include_str!("timeline_scroll.rs");
 
     // 1. Scrollbar attached to ChatView's list wrapper; post-list canvas restores hints before scrollbar.
     let child_list = view_mod.find(".child(list)").expect("list child");
@@ -535,11 +519,18 @@ fn chat_view_scrollbar_overlay_and_remeasure_wiring_invariants() {
     // 2. Question rail stays on the left edge, horizontally disjoint from the right-edge scrollbar.
     assert!(panels.contains(".left(px(1.))"), "question rail must stay on the left edge");
 
-    // 3. In-place row height changes remeasure without shifting DisplayRow count.
+    // 3. Only true height-changing mutations remeasure, and always with Absolute (never Proportional).
     assert!(thinking.contains("toggle_reasoning") && thinking.contains("remeasure_row"));
-    assert!(paths.contains("path_probe_rev") && paths.contains("remeasure_all"));
-    assert!(find_bar.contains("toggle_find_case") && find_bar.contains("remeasure_all"));
-    for method in ["fn toggle_code_wrap", "fn toggle_visual_source", "fn set_chat_width", "fn set_zoom", "fn close_find", "fn set_find_query"] {
+    assert!(!paths.contains("remeasure_all"), "async path probe linkification must not trigger remeasure_all");
+    assert!(!find_bar.contains("remeasure_all"), "find case highlight toggle must not trigger remeasure_all");
+    assert!(!scroll_src.contains("self.list.remeasure()"), "must never call ListState::remeasure() (Proportional)");
+    assert!(scroll_src.contains("self.list.remeasure_items(0..count)"));
+    for method in ["fn close_find", "fn set_find_query"] {
+        let start = view_mod.find(method).expect(method);
+        let snippet = &view_mod[start..(start + 260).min(view_mod.len())];
+        assert!(!snippet.contains("remeasure_all"), "{method} highlight change must not remeasure timeline rows");
+    }
+    for method in ["fn toggle_code_wrap", "fn toggle_visual_source", "fn set_chat_width", "fn set_zoom", "fn collapse_tool_expansions"] {
         let start = view_mod.find(method).expect(method);
         let snippet = &view_mod[start..(start + 360).min(view_mod.len())];
         assert!(snippet.contains("remeasure_all"), "{method} must remeasure timeline rows");
@@ -557,4 +548,300 @@ fn chat_view_scrollbar_overlay_and_remeasure_wiring_invariants() {
     assert!(!status_body.contains("Back to bottom"), "Back to bottom must not live in flow status_bars");
     assert!(overlay_body.contains("Back to bottom"));
     assert!(overlay_body.contains(".absolute()") && overlay_body.contains(".bottom(px(12.))"));
+}
+
+#[test]
+fn paths_probe_only_bumps_rev_on_found_and_skips_unchanged_text_views() {
+    let paths = include_str!("paths.rs");
+    let row = include_str!("timeline_row.rs");
+    let probe_fn = &paths[paths.find("fn pump_path_probes").expect("pump_path_probes")..];
+    let found_guard = probe_fn.find("if found").expect("found guard");
+    let rev_bump = probe_fn.find("path_probe_rev = this.path_probe_rev.wrapping_add(1)").expect("rev bump");
+    assert!(found_guard < rev_bump, "path_probe_rev must only increment when a probe actually found an existing path");
+    assert!(!probe_fn.contains("remeasure_all"), "path probe completion must never call remeasure_all");
+    assert!(row.contains("source.contains('/') || source.contains('\\\\')"), "rows without path separators must ignore path_probe_rev");
+    assert!(row.contains("row_linked_sig"), "TextViewState::set_text must be skipped when linked markdown did not change");
+}
+
+#[test]
+fn tool_run_append_updates_in_place_without_reset_and_preserves_anchor() {
+    let mut state = ChatState::new();
+    let mut t1 = ChatToolState::new("t1", "read");
+    t1.running = false;
+    let mut t2 = ChatToolState::new("t2", "grep");
+    t2.running = false;
+    let mut messages = vec![
+        ChatMessage::new(Role::User, "first question").with_id("u1"),
+        ChatMessage::new(Role::Assistant, "first answer").with_id("a1"),
+        ChatMessage::new(Role::User, "second question").with_id("u2"),
+        ChatMessage::new(Role::Tool, "Tool: read").with_tool(t1).with_id("m-t1"),
+        ChatMessage::new(Role::Tool, "Tool: grep").with_tool(t2).with_id("m-t2"),
+    ];
+    state.set_messages(messages.clone());
+    state.set_busy(true);
+    let mut scroll = loaded_scroll(&state);
+    let baseline_resets = scroll.reset_count.get();
+    place_at(&scroll, 1, 18.0);
+    let row_count_before = state.display_rows().len();
+
+    // Appending a 3rd tool to the same folded ToolRun changes `item_indices` but keeps `id`.
+    let mut t3 = ChatToolState::new("t3", "bash");
+    t3.running = true;
+    messages.push(ChatMessage::new(Role::Tool, "Tool: bash").with_tool(t3).with_id("m-t3"));
+    let prefix = messages.len() - 1;
+    state.patch_messages(prefix, messages[prefix..].to_vec());
+    assert_eq!(state.display_rows().len(), row_count_before);
+    assert_eq!(scroll.sync_patch(&state, prefix), SyncOutcome::Preserved);
+    assert_eq!(scroll.reset_count.get(), baseline_resets, "ToolRun append must update in place, never reset_items");
+    assert_eq!(top(&scroll), (1, 18.0));
+    assert!(!scroll.is_following());
+
+    // Appending a 4th tool via full set_messages/sync_replace also stays in place with 0 resets.
+    let mut t4 = ChatToolState::new("t4", "edit");
+    t4.running = false;
+    messages.push(ChatMessage::new(Role::Tool, "Tool: edit").with_tool(t4).with_id("m-t4"));
+    state.set_messages(messages);
+    assert_eq!(scroll.sync_replace(&state), SyncOutcome::Preserved);
+    assert_eq!(scroll.reset_count.get(), baseline_resets, "sync_replace on ToolRun append must not reset_items");
+    assert_eq!(top(&scroll), (1, 18.0));
+}
+
+#[test]
+fn set_busy_false_collapses_tail_via_splice_without_reset_or_hint_downgrade() {
+    let mut state = ChatState::new();
+    let mut t1 = ChatToolState::new("t1", "bash");
+    t1.running = false;
+    state.set_messages(vec![
+        ChatMessage::new(Role::User, "q1").with_id("q1"),
+        ChatMessage::new(Role::Assistant, "a1").with_id("a1"),
+        ChatMessage::new(Role::User, "q2").with_id("q2"),
+        ChatMessage::new(Role::Reasoning, "thinking step").with_id("r1"),
+        ChatMessage::new(Role::Tool, "Tool: bash").with_tool(t1).with_id("t1"),
+        ChatMessage::new(Role::Assistant, "final answer").with_id("a2"),
+    ]);
+    state.set_busy(true);
+    let mut scroll = loaded_scroll(&state);
+    let baseline_resets = scroll.reset_count.get();
+    let rows_before = state.display_rows().len();
+
+    // Off-bottom reading above the collapsing tail preserves anchor with 0 resets.
+    place_at(&scroll, 1, 27.0);
+    let anchor = capture(&scroll.list);
+    assert!(!scroll.needs_height_hints_after_splice(&(3..5), 0, &anchor), "collapse must not downgrade Measured rows");
+    state.set_busy(false);
+    assert!(state.display_rows().len() < rows_before);
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(scroll.reset_count.get(), baseline_resets, "set_busy(false) tail collapse must splice, not reset_items");
+    assert_eq!(top(&scroll), (1, 27.0));
+    assert!(!scroll.is_following());
+
+    // While following tail, set_busy(false) collapse also uses splice (0 resets) and stays pinned.
+    state.set_busy(true);
+    let _ = scroll.sync_general(&state);
+    scroll.follow_tail();
+    let resets_before_tail_collapse = scroll.reset_count.get();
+    state.set_busy(false);
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Following);
+    assert_eq!(scroll.reset_count.get(), resets_before_tail_collapse, "following-tail collapse must splice, not reset_items");
+    assert!(scroll.is_following());
+    assert_eq!(scroll.list.logical_scroll_top().item_ix, state.display_rows().len());
+}
+
+#[test]
+fn prefix_insert_and_turn_fold_use_splice_without_reset() {
+    let mut state = loaded_state(10);
+    let mut scroll = loaded_scroll(&state);
+    let baseline_resets = scroll.reset_count.get();
+    place_at(&scroll, 4, 22.0);
+
+    let mut messages = vec![
+        ChatMessage::new(Role::System, "older 0"),
+        ChatMessage::new(Role::System, "older 1"),
+        ChatMessage::new(Role::System, "older 2"),
+    ];
+    messages.extend(conversation(10, "question"));
+    state.set_messages(messages);
+    assert_eq!(scroll.sync_replace(&state), SyncOutcome::Preserved);
+    assert_eq!(scroll.reset_count.get(), baseline_resets, "prefix insert must splice via common suffix, not reset_items");
+    assert_eq!(top(&scroll), (7, 22.0));
+
+    // Folding an earlier turn shrinks rows via splice and keeps surviving anchor offset.
+    let mut fold_state = ChatState::new();
+    fold_state.set_messages(vec![
+        ChatMessage::new(Role::User, "turn 1 q").with_id("u1"),
+        ChatMessage::new(Role::Assistant, "turn 1 a").with_id("a1"),
+        ChatMessage::new(Role::User, "turn 2 q").with_id("u2"),
+        ChatMessage::new(Role::Assistant, "turn 2 a").with_id("a2"),
+    ]);
+    let mut fold_scroll = loaded_scroll(&fold_state);
+    let fold_resets = fold_scroll.reset_count.get();
+    place_at(&fold_scroll, 2, 14.0);
+    fold_state.toggle_turn_fold(0);
+    assert_eq!(fold_scroll.sync_general(&fold_state), SyncOutcome::Preserved);
+    assert_eq!(fold_scroll.reset_count.get(), fold_resets, "turn fold must splice, not reset_items");
+    assert_eq!(top(&fold_scroll), (1, 14.0));
+}
+
+#[test]
+fn cross_row_remap_zeroes_offset_in_item_while_exact_match_keeps_it() {
+    let mut state = ChatState::new();
+    state.set_messages(vec![
+        ChatMessage::new(Role::User, "turn 1 question").with_id("u1"),
+        ChatMessage::new(Role::Assistant, "very tall turn 1 answer\n".repeat(30)).with_id("a1"),
+        ChatMessage::new(Role::User, "turn 2 question").with_id("u2"),
+        ChatMessage::new(Role::Assistant, "turn 2 answer").with_id("a2"),
+    ]);
+    let mut scroll = loaded_scroll(&state);
+    // Anchor deep inside row 1 (a1), which disappears when turn 1 is folded.
+    place_at(&scroll, 1, 240.0);
+    state.toggle_turn_fold(0);
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(
+        top(&scroll),
+        (0, 0.0),
+        "when the anchored row disappears and remaps to a neighbor, offset_in_item must reset to 0"
+    );
+
+    // Fallback full-replacement path (prefix=0, suffix=0) also zeroes offset when anchor key disappears.
+    let mut fallback = ChatState::new();
+    fallback.set_messages(vec![
+        ChatMessage::new(Role::User, "old head").with_id("h-old"),
+        ChatMessage::new(Role::Assistant, "surviving middle").with_id("mid"),
+        ChatMessage::new(Role::User, "old tail").with_id("t-old"),
+    ]);
+    let mut fb_scroll = loaded_scroll(&fallback);
+    place_at(&fb_scroll, 0, 190.0);
+    fallback.set_messages(vec![
+        ChatMessage::new(Role::User, "new head").with_id("h-new"),
+        ChatMessage::new(Role::Assistant, "surviving middle").with_id("mid"),
+        ChatMessage::new(Role::User, "new tail").with_id("t-new"),
+    ]);
+    assert_eq!(fb_scroll.sync_replace(&fallback), SyncOutcome::Preserved);
+    assert_eq!(top(&fb_scroll), (1, 0.0));
+}
+
+#[test]
+fn question_rail_tracks_real_viewport_and_survives_height_resampling() {
+    use crate::view::question_rail::{
+        active_mark_for_row, collect_display_questions, next_question_after_row, rail_model,
+    };
+    let state = loaded_state(24); // 12 user prompts at rows 0, 2, 4, ..., 22
+    let scroll = loaded_scroll(&state);
+    let questions = collect_display_questions(state.timeline(), state.display_rows());
+    assert_eq!(questions.len(), 12);
+
+    // Tall window shows all 12 marks; scrolling/jumping updates viewport_snapshot & active_mark monotonically.
+    let tall = rail_model(&questions, 480.0);
+    assert_eq!(tall.marks.len(), 12);
+    let mut prev_mark = 0usize;
+    for target in [0, 3, 6, 11, 16, 20, 22] {
+        scroll.jump_to_row(target);
+        let snap = viewport_snapshot(&scroll.handle());
+        assert_eq!(snap.top_item, target);
+        assert_eq!(snap.reading_row, target);
+        assert!(!snap.following_tail);
+        let active = active_mark_for_row(&tall.marks, snap.reading_row, false).expect("active mark");
+        assert!(active >= prev_mark, "active mark must advance monotonically: {prev_mark} -> {active}");
+        assert!(tall.marks.iter().any(|m| m.row_index == active));
+        let next = next_question_after_row(&questions, snap.reading_row);
+        if target < 22 { assert!(next.is_some_and(|n| n > active)); } else { assert_eq!(next, None); }
+        prev_mark = active;
+    }
+
+    // Shrinking window height resamples marks (step > 1); previously active row 6 is no longer a mark,
+    // yet active_mark_for_row must still match the nearest visible mark (never all dots dark).
+    let short = rail_model(&questions, 64.0);
+    assert!(short.step > 1);
+    assert!(!short.marks.iter().any(|m| m.row_index == 8));
+    let resampled_active = active_mark_for_row(&short.marks, 8, false).expect("resampled active mark");
+    assert!(short.marks.iter().any(|m| m.row_index == resampled_active), "active dot must always exist in resampled marks");
+}
+
+#[test]
+fn jump_to_row_enters_normal_mode_and_manual_follow_restores_tail() {
+    let state = loaded_state(20);
+    let scroll = loaded_scroll(&state);
+    assert!(scroll.is_following());
+
+    // Jumping to a question near the bottom switches FollowMode::Normal so layout backfill
+    // never snaps back to FollowMode::Tail or the last rail dot.
+    scroll.jump_to_row(18);
+    assert!(!scroll.is_following());
+    assert_eq!(top(&scroll), (18, 0.0));
+    let src = include_str!("timeline_scroll.rs");
+    let jump_body = &src[src.find("pub fn jump_to_row").expect("jump_to_row")..src.find("pub fn reset_session").expect("reset_session")];
+    assert!(jump_body.contains("FollowMode::Normal"), "jump_to_row must enter FollowMode::Normal");
+    assert!(!jump_body.contains("pause_following_tail"), "pause_following_tail gets re-captured by GPUI layout_items");
+
+    // Clicking Back to bottom or manually scrolling back to bottom restores FollowMode::Tail cleanly.
+    scroll.follow_tail();
+    assert!(scroll.is_following());
+    assert_eq!(top(&scroll), (20, 0.0));
+}
+
+#[test]
+fn programmatic_jump_suppresses_stale_wheel_until_next_paint() {
+    let view_mod = include_str!("mod.rs");
+    let panels = include_str!("panels.rs");
+
+    // Every programmatic jump entry must arm one-shot wheel suppression.
+    let jump_q = &panels[panels.find("fn jump_to_question").expect("jump_to_question")..panels.find("fn render_status_bars").expect("status bars")];
+    assert!(jump_q.contains("begin_programmatic_jump()"));
+    let reveal = &view_mod[view_mod.find("fn reveal_find_row").expect("reveal_find_row")..view_mod.find("fn sync_viewport_snapshot").expect("sync_viewport_snapshot")];
+    assert!(reveal.contains("begin_programmatic_jump()"));
+    let back = &view_mod[view_mod.find("fn back_to_bottom_and_follow").expect("back_to_bottom")..view_mod.find("fn effective_reading_row").expect("effective_reading_row")];
+    assert!(back.contains("begin_programmatic_jump()"));
+
+    // Canvas paint clears suppression once the new List::paint has run, and intercepts stale ScrollEvents in Capture phase.
+    assert!(view_mod.contains("suppress_wheel_until_paint: Rc::new(Cell::new(false))"), "normal scrolling starts unsuppressed");
+    assert!(view_mod.contains("suppress_wheel.set(false);"));
+    assert!(view_mod.contains("DispatchPhase::Capture && suppress.get() && bounds.contains(&event.position)"));
+    assert!(view_mod.contains("cx.stop_propagation();"));
+}
+
+#[test]
+fn overdraw_1600px_supports_large_upward_scroll_without_jumping() {
+    assert_eq!(TIMELINE_OVERDRAW_PX, 1600.0);
+    let mut messages = Vec::new();
+    for i in 0..60 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        let body = if i % 2 == 1 { format!("long reply {i}\n{}", "detailed line of output\n".repeat(16)) } else { format!("prompt {i}") };
+        messages.push(ChatMessage::new(role, body).with_id(format!("m-{i}")));
+    }
+    let mut state = ChatState::new();
+    state.set_messages(messages);
+    let scroll = loaded_scroll(&state);
+    place_at(&scroll, 55, 0.0);
+
+    // Large single-step upward scrolls exceeding the old 400px overdraw step smoothly without jumping to 0 or tail.
+    let mut prev_ix = 55usize;
+    for step in [-500.0_f32, -800.0, -1200.0] {
+        scroll.scroll_by(step);
+        let cur = scroll.handle().logical_scroll_top().item_ix;
+        assert!(cur < prev_ix, "large upward scroll {step}px must move upward: {prev_ix} -> {cur}");
+        assert!(cur > 0, "large upward scroll {step}px must not jump straight to row 0");
+        prev_ix = cur;
+    }
+}
+
+#[test]
+fn tail_resume_policy_never_swallows_near_bottom_rail_jump_and_resumes_after_manual_return() {
+    let mut left_bottom = false;
+    // Near-bottom dot jump settles while already at bottom: must NOT snap back to Tail.
+    assert!(!resolve_tail_resume(true, true, false, &mut left_bottom));
+    assert!(!left_bottom);
+    // Subsequent repaint while idle at bottom still does NOT snap back to Tail.
+    assert!(!resolve_tail_resume(false, true, false, &mut left_bottom));
+    // User scrolls/drags away from bottom.
+    assert!(!resolve_tail_resume(false, false, false, &mut left_bottom));
+    assert!(left_bottom);
+    // User drags scrollbar or scrolls back to bottom: cleanly resumes FollowMode::Tail.
+    assert!(resolve_tail_resume(false, true, false, &mut left_bottom));
+    assert!(!left_bottom);
+
+    // Mid-list dot jump settles away from bottom -> marks left_bottom, so dragging straight to bottom resumes Tail.
+    let mut mid_left_bottom = false;
+    assert!(!resolve_tail_resume(true, false, false, &mut mid_left_bottom));
+    assert!(mid_left_bottom);
+    assert!(resolve_tail_resume(false, true, false, &mut mid_left_bottom));
 }

@@ -126,10 +126,11 @@ impl ChatView {
 
     pub(super) fn jump_to_question(&mut self, row: usize, cx: &mut Context<Self>) {
         self.state.set_pinned_to_bottom(false);
-        self.rail_active = Some(row);
+        self.rail_jump_target = Some(row);
         self.rail_hover = None;
         self.selection.clear();
         self.state.set_selection_quote(None);
+        self.begin_programmatic_jump();
         self.timeline_scroll.jump_to_row(row);
         cx.notify();
     }
@@ -162,8 +163,8 @@ impl ChatView {
         let show_back = self.state.new_messages() > 0 || !self.state.is_pinned_to_bottom();
         let jump_target = self.state.jump_target().or_else(|| {
             if self.state.is_pinned_to_bottom() { return None; }
-            let visible_range = self.visible_range.clone();
-            question_rail::next_question_after_reading(self.display_questions(), &visible_range)
+            let reading = self.effective_reading_row();
+            question_rail::next_question_after_row(self.display_questions(), reading)
         });
         if !show_back && jump_target.is_none() { return None; }
         let (theme, hover_bg) = (self.theme, self.theme.row_hover.to_hsla());
@@ -183,10 +184,7 @@ impl ChatView {
                     .child(Icon::new(IconName::ArrowDown).with_size(px(ICON_SM)).text_color(theme.fg_dim.to_hsla()))
                     .child(text)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.state.back_to_bottom();
-                        this.rail_active = None;
-                        this.timeline_scroll.follow_tail();
-                        cx.notify();
+                        this.back_to_bottom_and_follow(cx);
                     })),
             );
         }
