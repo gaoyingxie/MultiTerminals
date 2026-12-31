@@ -212,6 +212,81 @@ impl ChatView {
             Role::System => SelectionRowKind::System,
         }
     }
+    /// Prewarms `TextViewState` creation and >4KB async markdown parsing for
+    /// 1–2 display rows directly above `scroll_top.item_ix` (plus any row
+    /// currently referenced by `pending_upward_anchor`).
+    ///
+    /// Why: `gpui::List` sets `leading_overdraw = scroll_top.offset_in_item`, so
+    /// while the user reads inside a tall (>1600px) message, GPUI skips rendering
+    /// rows above `scroll_top.item_ix`. Triggering `TextViewState` creation here
+    /// lets background markdown parsing finish *before* the user scrolls across
+    /// the top boundary, while keeping the prewarm window strictly bounded to 2
+    /// rows so long sessions never bloat memory or stall layout.
+    pub(super) fn prewarm_rows_above_viewport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let list = self.timeline_scroll.handle();
+        let count = self.state.display_rows().len();
+        if count == 0 {
+            return;
+        }
+        let top_row = list.logical_scroll_top().item_ix.min(count);
+        let start = top_row.saturating_sub(2);
+        let mut targets: [Option<usize>; 3] = [None, None, None];
+        let mut len = 0usize;
+        for row_ix in start..top_row {
+            targets[len] = Some(row_ix);
+            len += 1;
+        }
+        if let Some(pending) = self.pending_upward_anchor.get() {
+            if pending.row < count && !targets[..len].contains(&Some(pending.row)) {
+                targets[len] = Some(pending.row);
+                len += 1;
+            }
+        }
+        for row_ix in targets[..len].iter().flatten().copied() {
+            let Some(row) = self.state.display_rows().get(row_ix).cloned() else {
+                continue;
+            };
+            match row {
+                DisplayRow::Item { item_index } => self.prewarm_timeline_item(item_index, window, cx),
+                DisplayRow::ToolRun { item_indices, .. }
+                | DisplayRow::SubagentRun { item_indices, .. } => {
+                    for item_index in item_indices {
+                        self.prewarm_timeline_item(item_index, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prewarm_timeline_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.row_text_views.contains_key(&ix) {
+            return;
+        }
+        let Some(item) = self.state.timeline().get(ix).cloned() else {
+            return;
+        };
+        if !item.is_markdown() || item.text.is_empty() {
+            return;
+        }
+        let primary_index = item.indices.first().copied().unwrap_or(0);
+        if self.state.find_segments(primary_index).is_some() {
+            return;
+        }
+        let mut views = Vec::new();
+        let mut part_ix = 0usize;
+        for part in split_visual_parts(&item.text, crate::view::visual::MAX_VISUALS_PER_MESSAGE) {
+            if let MessagePart::Text(text) = part {
+                let (entity, _el) = self.render_text_view_part(
+                    ix, part_ix, &text, true, &item, None, &[], window, cx,
+                );
+                views.push(entity);
+                part_ix += 1;
+            }
+        }
+        if !views.is_empty() {
+            self.row_text_views.insert(ix, views);
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_text_view_part(

@@ -10,6 +10,15 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.14
+
+Chat timeline anti-flash scrolling and wheel precision fixes.
+
+- **No flash-jumps during scroll settling**: eliminated chat timeline scroll flash-jumps via a custom `SettlingTimelineList` wrapper that resolves unmeasured/async-parsing upward anchors inside a bounded same-frame `prepaint` loop before `paint()` executes, with safe parking for still-parsing `>4 KB` markdown rows.
+- **Precise capture-phase wheel scrolling**: took over vertical mouse-wheel scrolling in the Capture phase inside the list hitbox to prevent `gpui::List`'s `98px` hint from overshooting or skipping tall unmeasured messages (covering Windows 120px ticks, rapid multi-tick bursts, measured short + unmeasured tall row crossings, and downward nudges during async parsing while preserving horizontal code-block/table scrolling and external controls).
+- **Proactive prewarm & width-guard fix**: proactively prewarm `TextViewState` for the 1–2 rows directly above `scroll_top.item_ix` even deep inside tall messages (`offset_in_item >= 1600px`), and fixed the first-paint width-guard erroneously downgrading measured rows back to `Unmeasured`.
+- **Hidden-window visual E2E coverage**: added hidden-window (`MT_HEADLESS=1`) real-`ChatView` frame-by-frame visual invariant E2E tests covering 8 scroll, rail, scrollbar, streaming, and resize scenarios with `0.00px` jump error.
+
 ## 1.0.13
 
 Chat timeline scrolling, follow-state, and question rail reliability fixes.

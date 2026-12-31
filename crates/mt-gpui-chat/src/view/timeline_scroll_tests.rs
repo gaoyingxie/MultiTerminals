@@ -861,7 +861,7 @@ fn upward_scroll_into_long_unmeasured_message_reproduces_top_jump_and_fix_lands_
     assert!(f32::from(raw_after.offset_in_item) < ROW_HEIGHT_HINT, "old behavior lands near top of 4500px message");
 
     // Fix: detect_unmeasured_upward_entry captures exact used_height & from_bottom, then compensates once 4500px is measured.
-    let pending = detect_unmeasured_upward_entry(&raw, Some(pre)).expect("unmeasured upward entry detected");
+    let pending = detect_unmeasured_upward_entry(&raw, Some(pre), None).expect("unmeasured upward entry detected");
     assert_eq!(pending.row, 10);
     assert!((pending.used_height - ROW_HEIGHT_HINT).abs() < 0.01);
     assert!((pending.from_bottom - 40.0).abs() < 0.01);
@@ -890,9 +890,10 @@ fn upward_scroll_into_long_unmeasured_message_reproduces_top_jump_and_fix_lands_
     raw.scroll_to(ListOffset { item_ix: 28, offset_in_item: px(0.) });
     let pre_flick = (28usize, 0.0_f32, -f32::from(raw.scroll_px_offset_for_scrollbar().y));
     raw.scroll_by(px(-1800.));
-    let flick_pending = detect_unmeasured_upward_entry(&raw, Some(pre_flick)).expect("fast flick detects unmeasured row");
+    let flick_pending = detect_unmeasured_upward_entry(&raw, Some(pre_flick), None).expect("fast flick detects unmeasured row");
+    assert_eq!(flick_pending.row, 27);
     let flick_off = compensate_upward_unmeasured(flick_pending, 6000.0).expect("must compensate 6000px row");
-    assert!(flick_off > 5900.0, "fast flick into 6000px message must land near its bottom, got {flick_off}");
+    assert!((flick_off - (6000.0 - 1800.0)).abs() < 1.0, "fast flick into 6000px message must land 1800px from its bottom, got {flick_off}");
 }
 
 #[test]
@@ -976,4 +977,162 @@ fn local_row_ids_stay_monotonic_and_preserve_offset_during_streaming_without_ser
     let new_min_id = (0..state.messages().len()).filter_map(|i| state.message_local_id(i)).min().unwrap();
     assert!(new_min_id > prev_max_id, "local IDs must be strictly monotonic across sessions");
     assert_eq!(scroll.sync_replace(&state), SyncOutcome::ResetToBottom);
+}
+
+#[test]
+fn windows_120px_wheel_crossing_unmeasured_long_row_does_not_skip_row() {
+    // Repro Root Cause A: from row 11 offset 10px, a single 120px upward Windows wheel tick
+    // crosses unmeasured row 10 (hint ~98px) and lands in row 9. The old code anchored row 9
+    // and completely skipped 4500px row 10!
+    let raw = ListState::new(20, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
+        .with_uniform_item_height(px(ROW_HEIGHT_HINT));
+    raw.scroll_to(ListOffset { item_ix: 11, offset_in_item: px(10.) });
+    let pre = (11usize, 10.0_f32, -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+
+    raw.scroll_by(px(-120.));
+    let after = raw.logical_scroll_top();
+    assert_eq!(after.item_ix, 9, "120px step skips 98px hint of row 10 into row 9");
+
+    let pending = detect_unmeasured_upward_entry(&raw, Some(pre), None)
+        .expect("must anchor crossed unmeasured row 10");
+    assert_eq!(pending.row, 10, "must anchor crossed row 10, not overshot row 9");
+    assert!((pending.from_bottom - 110.0).abs() < 0.05, "remaining upward distance inside row 10 is 120 - 10 = 110px");
+
+    // On next prepaint, row 10 is unmeasured while scroll_top is at row 9: resolve pulls back to row 10 to force measurement.
+    let slot = std::cell::Cell::new(Some(pending));
+    assert!(resolve_pending_upward_anchor(&raw, &slot, |_| true));
+    assert_eq!(raw.logical_scroll_top(), ListOffset { item_ix: 10, offset_in_item: px(0.) });
+    assert_eq!(slot.get(), Some(pending), "pending anchor must survive until row 10 has real measured bounds");
+
+    // Once row 10 resolves to 4500px, compensation lands 110px above row 10's bottom (4390px).
+    let off = compensate_upward_unmeasured(pending, 4500.0).expect("must compensate 4500px row");
+    assert!((off - 4390.0).abs() < 0.1, "expected 4390px, got {off}");
+}
+
+#[test]
+fn rapid_multi_tick_and_downward_nudge_during_async_parse_preserve_pending_anchor() {
+    // Repro Root Causes B & C: while row 10 is still unmeasured (async >4KB markdown parse),
+    // consecutive upward ticks and minor downward nudges must accumulate from_bottom instead
+    // of wiping PendingUpwardAnchor.
+    let raw = ListState::new(20, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
+        .with_uniform_item_height(px(ROW_HEIGHT_HINT));
+    raw.scroll_to(ListOffset { item_ix: 11, offset_in_item: px(20.) });
+
+    // Tick 1: -60px enters unmeasured row 10 (from_bottom = 40px).
+    let pre1 = (11usize, 20.0_f32, -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+    raw.scroll_by(px(-60.));
+    let p1 = detect_unmeasured_upward_entry(&raw, Some(pre1), None).expect("tick 1");
+    assert_eq!(p1.row, 10);
+    assert!((p1.from_bottom - 40.0).abs() < 0.05);
+
+    // Tick 2 (same frame or before parse finishes): -30px stays inside row 10 (after.item_ix == pre_item).
+    let top2 = raw.logical_scroll_top();
+    let pre2 = (top2.item_ix, f32::from(top2.offset_in_item), -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+    raw.scroll_by(px(-30.));
+    let p2 = detect_unmeasured_upward_entry(&raw, Some(pre2), Some(p1)).expect("tick 2 must accumulate, not wipe");
+    assert_eq!(p2.row, 10);
+    assert!((p2.from_bottom - 70.0).abs() < 0.05);
+
+    // Tick 3: rapid upward -120px crosses row 10's small hint into row 9 before row 10 finishes parsing.
+    let top3 = raw.logical_scroll_top();
+    let pre3 = (top3.item_ix, f32::from(top3.offset_in_item), -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+    raw.scroll_by(px(-120.));
+    let p3 = detect_unmeasured_upward_entry(&raw, Some(pre3), Some(p2)).expect("tick 3 must keep row 10 pending");
+    assert_eq!(p3.row, 10);
+    assert!((p3.from_bottom - 190.0).abs() < 0.05);
+
+    // Downward nudge while anchored at row 10 subtracts from_bottom without wiping pending.
+    raw.scroll_to(ListOffset { item_ix: 10, offset_in_item: px(10.) });
+    let p4 = update_pending_upward_on_downward(&raw, Some(p3), 40.0).expect("downward nudge preserves pending");
+    assert_eq!(p4.row, 10);
+    assert!((p4.from_bottom - 150.0).abs() < 0.05);
+
+    // Final real height = 3600px (overestimated/underestimated placeholder resolved): lands at 3600 - 150 = 3450px.
+    let off = compensate_upward_unmeasured(p4, 3600.0).expect("compensates to real height");
+    assert!((off - 3450.0).abs() < 0.1, "expected 3450px, got {off}");
+}
+
+#[test]
+fn first_paint_does_not_wipe_measured_items_with_uniform_height_hints() {
+    // Repro Root Cause D: canvas::prepaint used `w > 0.0 && prev_w != w` which fired on the very
+    // first paint (prev_w == 0.0) and downgraded every freshly measured item back to Unmeasured.
+    let view_mod = include_str!("mod.rs");
+    assert!(
+        view_mod.contains("if w > 0.0 && prev_w > 0.0 && prev_w != w { timeline_scroll::TimelineScroll::apply_height_hints(&list_for_canvas); }"),
+        "apply_height_hints must only run on genuine width resize (prev_w > 0.0), never on first paint"
+    );
+    assert!(
+        view_mod.contains("pre_wheel.set(None);"),
+        "canvas paint must clear stale pre_wheel snapshot at frame boundary"
+    );
+}
+
+#[test]
+fn upward_scroll_crossing_measured_short_row_and_unmeasured_long_row_anchors_long_row() {
+    // Repro Review Bug #2: row 12 is at offset 10px, row 11 is a MEASURED short user row (40px),
+    // and row 10 is an UNMEASURED long assistant row (hint 98px, real 4500px).
+    // A 160px upward scroll crosses row 12 (10px) + row 11 (40px) + row 10's 98px hint into row 9.
+    // The downward scan from pre_item - 1 must subtract row 11's measured 40px and anchor row 10
+    // with from_bottom = 160 - 10 - 40 = 110px (NOT skip row 10 and anchor row 9!).
+    let pending = scan_crossed_upward_rows(9, 12, 160.0 - 10.0, |row| match row {
+        11 => Some(40.0), // short measured user row
+        10 => None,       // unmeasured 4500px long assistant row
+        _ => None,
+    })
+    .expect("must anchor first unmeasured row 10 behind measured short row 11");
+    assert_eq!(pending.row, 10, "must anchor row 10, not overshot row 9");
+    assert!(
+        (pending.from_bottom - 110.0).abs() < 0.05,
+        "expected from_bottom = 110px (160 - 10 - 40), got {}",
+        pending.from_bottom
+    );
+
+    // If multiple short measured rows sit above pre_item (e.g. row 11 = 40px, row 10 = 50px)
+    // and remain (80px) is fully absorbed inside row 10, no unmeasured row was crossed -> None.
+    assert_eq!(
+        scan_crossed_upward_rows(9, 12, 80.0, |row| match row {
+            11 => Some(40.0),
+            10 => Some(50.0),
+            _ => None,
+        }),
+        None
+    );
+
+    // Once row 10 is measured at 4500px, compensation lands at 4500 - 110 = 4390px.
+    let off = compensate_upward_unmeasured(pending, 4500.0).expect("must compensate 4500px row");
+    assert!((off - 4390.0).abs() < 0.1, "expected 4390px, got {off}");
+}
+
+#[test]
+fn resolve_pending_upward_anchor_waits_for_row_readiness_before_consuming() {
+    // Repro Review Bug #1: while async >4KB markdown parsing is still in flight
+    // (`is_row_ready(10) == false`), resolve_pending_upward_anchor must NEVER consume the
+    // pending anchor, and if scroll_top overshot above pending.row it pulls back to row 10
+    // while keeping the anchor armed until parsing finishes.
+    let raw = ListState::new(20, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
+        .with_uniform_item_height(px(ROW_HEIGHT_HINT));
+    raw.scroll_to(ListOffset { item_ix: 9, offset_in_item: px(20.) });
+
+    let pending = PendingUpwardAnchor {
+        row: 10,
+        used_height: ROW_HEIGHT_HINT,
+        from_bottom: 110.0,
+    };
+    let slot = std::cell::Cell::new(Some(pending));
+
+    // Not ready while overshot at row 9 -> pulls scroll_top back to row 10 and keeps slot armed.
+    assert!(resolve_pending_upward_anchor(&raw, &slot, |ix| ix != 10));
+    assert_eq!(raw.logical_scroll_top(), ListOffset { item_ix: 10, offset_in_item: px(0.) });
+    assert_eq!(slot.get(), Some(pending), "must not consume pending anchor before row 10 is ready");
+
+    // Still not ready while parked at row 10 -> no-op, keeps slot armed.
+    assert!(!resolve_pending_upward_anchor(&raw, &slot, |ix| ix != 10));
+    assert_eq!(slot.get(), Some(pending), "must remain armed until display_row_measurement_ready returns true");
+
+    // Verify mod.rs wires display_row_measurement_ready into resolve_pending_upward_anchor.
+    let view_mod = include_str!("mod.rs");
+    assert!(
+        view_mod.contains("this.display_row_measurement_ready(row, cx)"),
+        "canvas::prepaint must pass display_row_measurement_ready to resolve_pending_upward_anchor"
+    );
 }

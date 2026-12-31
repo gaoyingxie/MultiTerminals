@@ -100,30 +100,371 @@ pub fn should_highlight_last_mark(intent: FollowIntent, dist_from_bottom: Option
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PendingUpwardAnchor { pub row: usize, pub used_height: f32, pub from_bottom: f32 }
+pub struct PendingUpwardAnchor {
+    pub row: usize,
+    pub used_height: f32,
+    pub from_bottom: f32,
+}
 
-pub fn detect_unmeasured_upward_entry(list: &ListState, pre: Option<(usize, f32, f32)>) -> Option<PendingUpwardAnchor> {
+pub fn detect_unmeasured_upward_entry(
+    list: &ListState,
+    pre: Option<(usize, f32, f32)>,
+    existing: Option<PendingUpwardAnchor>,
+) -> Option<PendingUpwardAnchor> {
     let (pre_item, pre_offset, pre_y) = pre?;
     let after = list.logical_scroll_top();
-    if after.item_ix >= pre_item || list.bounds_for_item(after.item_ix).is_some() { return None; }
-    let (after_offset, after_y) = (f32::from(after.offset_in_item), -f32::from(list.scroll_px_offset_for_scrollbar().y));
-    let used_height = if after.item_ix + 1 == pre_item { ((pre_y - pre_offset) - (after_y - after_offset)).max(0.0) }
-        else { ROW_HEIGHT_HINT.max(after_offset) };
-    Some(PendingUpwardAnchor { row: after.item_ix, used_height, from_bottom: (used_height - after_offset).max(0.0) })
+    let after_offset = f32::from(after.offset_in_item);
+    let after_y = -f32::from(list.scroll_px_offset_for_scrollbar().y);
+    let moved_up = (pre_y - after_y).max(0.0);
+
+    // Preserve and accumulate into an active pending anchor while its row is still unmeasured.
+    if let Some(mut pending) = existing.filter(|p| p.row >= after.item_ix && p.row <= pre_item) {
+        if list.bounds_for_item(pending.row).is_some() {
+            return None;
+        }
+        pending.from_bottom += moved_up;
+        return Some(pending);
+    }
+
+    if after.item_ix >= pre_item {
+        return None;
+    }
+
+    // Single-row crossing: compute the exact height GPUI used for `after.item_ix`.
+    if after.item_ix + 1 == pre_item {
+        if list.bounds_for_item(after.item_ix).is_some() {
+            return None;
+        }
+        let used_height = ((pre_y - pre_offset) - (after_y - after_offset)).max(0.0);
+        return Some(PendingUpwardAnchor {
+            row: after.item_ix,
+            used_height,
+            from_bottom: (used_height - after_offset).max(0.0),
+        });
+    }
+
+    // Multi-row crossing (e.g. 120px Windows wheel or fast flick crossing short measured rows +
+    // an unmeasured long row): walk downward from `pre_item - 1` to `after.item_ix`, subtracting
+    // measured heights along the way, and anchor the FIRST unmeasured row encountered.
+    let remain = (moved_up - pre_offset).max(0.0);
+    if remain > 0.0 {
+        if let Some(pending) = scan_crossed_upward_rows(after.item_ix, pre_item, remain, |row| {
+            list.bounds_for_item(row).map(|b| f32::from(b.size.height))
+        }) {
+            return Some(pending);
+        }
+    }
+
+    if list.bounds_for_item(after.item_ix).is_some() {
+        return None;
+    }
+    let used_height = ROW_HEIGHT_HINT.max(after_offset);
+    Some(PendingUpwardAnchor {
+        row: after.item_ix,
+        used_height,
+        from_bottom: (used_height - after_offset).max(0.0),
+    })
+}
+
+pub(crate) fn scan_crossed_upward_rows(
+    after_item: usize,
+    pre_item: usize,
+    mut remain: f32,
+    measured_height: impl Fn(usize) -> Option<f32>,
+) -> Option<PendingUpwardAnchor> {
+    for row in (after_item..pre_item).rev() {
+        if let Some(measured_h) = measured_height(row) {
+            if remain <= measured_h {
+                return None;
+            }
+            remain -= measured_h;
+        } else {
+            return Some(PendingUpwardAnchor {
+                row,
+                used_height: ROW_HEIGHT_HINT,
+                from_bottom: remain,
+            });
+        }
+    }
+    None
+}
+
+pub fn update_pending_upward_on_downward(
+    list: &ListState,
+    existing: Option<PendingUpwardAnchor>,
+    down_px: f32,
+) -> Option<PendingUpwardAnchor> {
+    let mut pending = existing?;
+    if list.logical_scroll_top().item_ix != pending.row
+        || list.bounds_for_item(pending.row).is_some()
+    {
+        return None;
+    }
+    pending.from_bottom = (pending.from_bottom - down_px.max(0.0)).max(0.0);
+    Some(pending)
 }
 
 pub fn compensate_upward_unmeasured(pending: PendingUpwardAnchor, real_height: f32) -> Option<f32> {
-    if !real_height.is_finite() || (real_height - pending.used_height).abs() <= JUMP_ARRIVE_TOLERANCE_PX { return None; }
+    if !real_height.is_finite()
+        || (real_height - pending.used_height).abs() <= JUMP_ARRIVE_TOLERANCE_PX
+    {
+        return None;
+    }
     Some((real_height - pending.from_bottom).clamp(0.0, real_height))
 }
 
-pub fn resolve_pending_upward_anchor(list: &ListState, slot: &std::cell::Cell<Option<PendingUpwardAnchor>>) -> bool {
-    let Some(pending) = slot.get() else { return false };
-    if list.logical_scroll_top().item_ix != pending.row { slot.set(None); return false; }
-    let Some(b) = list.bounds_for_item(pending.row) else { return false };
+/// Applies a vertical wheel delta (`dy > 0` scrolls upward toward earlier rows,
+/// `dy < 0` scrolls downward toward newer rows) directly against `list` while
+/// avoiding `gpui::List::scroll`'s 98px height-hint overshoot into unmeasured or
+/// still-parsing rows.
+///
+/// When scrolling upward across the top boundary of the current row into an
+/// unmeasured or not-yet-ready (`is_parsing() == true`) row:
+/// - If the target row is already measured AND `is_row_ready(row) == true`,
+///   we step directly into its exact measured offset (`row_h - remain`) with no
+///   provisional anchor needed.
+/// - If the target row is still parsing (`!is_row_ready(row)`), we keep
+///   `scroll_top` parked on the safe anchor (`cur_row` at `0px` if entering from
+///   below) and arm/accumulate `PendingUpwardAnchor` so the screen never flashes
+///   a 0px blank top while parsing runs; as soon as parsing finishes,
+///   `resolve_pending_upward_anchor` places `scroll_top` at the exact offset in
+///   the same frame.
+/// - If the target row is ready (`is_row_ready(row)`) but not yet measured
+///   (`bounds_for_item(row).is_none()`), we arm `PendingUpwardAnchor` and scroll
+///   to `(row, 0px)` so `SettlingTimelineList::prepaint` measures it on Pass 1
+///   and immediately resolves the exact offset on Pass 2 *before* `paint()`.
+pub fn apply_vertical_wheel_step(
+    list: &ListState,
+    slot: &std::cell::Cell<Option<PendingUpwardAnchor>>,
+    dy: f32,
+    is_row_ready: impl Fn(usize) -> bool,
+) {
+    if !dy.is_finite() || dy == 0.0 || list.item_count() == 0 {
+        return;
+    }
+
+    if dy > 0.0 {
+        // Upward scroll (toward smaller item_ix / smaller offset_in_item).
+        if list.is_following_tail() {
+            list.set_follow_mode(FollowMode::Normal);
+        }
+        let step = dy;
+
+        // If an upward anchor is already pending (e.g. cold row still parsing or
+        // multiple wheel ticks arriving in the same frame before prepaint), just
+        // accumulate the upward distance into the existing anchor.
+        if let Some(mut pending) = slot.get() {
+            let top = list.logical_scroll_top();
+            if top.item_ix <= pending.row + 1 {
+                pending.from_bottom += step;
+                slot.set(Some(pending));
+                return;
+            }
+            slot.set(None);
+        }
+
+        let top = list.logical_scroll_top();
+        let count = list.item_count();
+        if top.item_ix >= count {
+            // Parked at virtual end (follow-tail just detached); let `scroll_by`
+            // enter the last item, then detect unmeasured upward entry if needed.
+            let pre = (
+                top.item_ix,
+                f32::from(top.offset_in_item),
+                -f32::from(list.scroll_px_offset_for_scrollbar().y),
+            );
+            list.scroll_by(px(-step));
+            if let Some(p) = detect_unmeasured_upward_entry(list, Some(pre), slot.get()) {
+                slot.set(Some(p));
+            }
+            return;
+        }
+
+        let cur_offset = f32::from(top.offset_in_item);
+        if step <= cur_offset {
+            list.scroll_to(ListOffset {
+                item_ix: top.item_ix,
+                offset_in_item: px((cur_offset - step).max(0.0)),
+            });
+            return;
+        }
+
+        // Crossed the top boundary of `top.item_ix`.
+        let mut remain = step - cur_offset;
+        if top.item_ix == 0 {
+            list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            return;
+        }
+
+        let mut row = top.item_ix - 1;
+        loop {
+            let ready = is_row_ready(row);
+            if ready {
+                if let Some(bounds) = list.bounds_for_item(row) {
+                    let row_h = f32::from(bounds.size.height);
+                    if remain <= row_h || row == 0 {
+                        list.scroll_to(ListOffset {
+                            item_ix: row,
+                            offset_in_item: px((row_h - remain).clamp(0.0, row_h)),
+                        });
+                        return;
+                    }
+                    remain -= row_h;
+                    row -= 1;
+                    continue;
+                }
+            }
+
+            // `row` is either still parsing (`!ready`) or unmeasured (`bounds == None`).
+            slot.set(Some(PendingUpwardAnchor {
+                row,
+                used_height: ROW_HEIGHT_HINT,
+                from_bottom: remain,
+            }));
+
+            if ready {
+                // Ready but unmeasured: move scroll_top to `row` so Pass 1 of
+                // `SettlingTimelineList::prepaint` measures it and Pass 2 settles
+                // the exact offset before `paint()` draws anything.
+                list.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
+            } else {
+                // Still parsing async >4KB markdown: park cleanly at the top of
+                // `row + 1` (never jumping into `row`'s 0px blank placeholder).
+                // `prewarm_above` keeps `row` parsing and observing completion, and
+                // once ready, `resolve_pending_upward_anchor` settles in the same frame.
+                list.scroll_to(ListOffset {
+                    item_ix: row + 1,
+                    offset_in_item: px(0.),
+                });
+            }
+            return;
+        }
+    } else {
+        // Downward scroll (toward larger item_ix / larger offset_in_item).
+        let step = -dy;
+        if let Some(mut pending) = slot.get() {
+            if step < pending.from_bottom {
+                pending.from_bottom -= step;
+                slot.set(Some(pending));
+                // If we were parked at `pending.row + 1` waiting for async parse,
+                // keep parked without flashing; otherwise let normal scroll adjust.
+                if list.logical_scroll_top().item_ix == pending.row + 1 && !is_row_ready(pending.row) {
+                    return;
+                }
+            } else {
+                let extra_down = step - pending.from_bottom;
+                slot.set(None);
+                if list.logical_scroll_top().item_ix == pending.row + 1 && !is_row_ready(pending.row) {
+                    if extra_down > 0.0 {
+                        list.scroll_by(px(extra_down));
+                    }
+                    return;
+                }
+            }
+        }
+        list.scroll_by(px(step));
+    }
+}
+
+pub fn resolve_pending_upward_anchor(
+    list: &ListState,
+    slot: &std::cell::Cell<Option<PendingUpwardAnchor>>,
+    is_row_ready: impl Fn(usize) -> bool,
+) -> bool {
+    let Some(pending) = slot.get() else {
+        return false;
+    };
+    let top = list.logical_scroll_top();
+    // Allow `top.item_ix == pending.row + 1` when parked below a still-parsing row
+    // so we don't flash its 0px placeholder while async markdown parsing is in flight.
+    if top.item_ix > pending.row + 1 {
+        slot.set(None);
+        return false;
+    }
+    if top.item_ix == pending.row + 1 && f32::from(top.offset_in_item) > 0.5 {
+        slot.set(None);
+        return false;
+    }
+    // Never consume the anchor while async markdown parsing is still in flight for `pending.row`.
+    if !is_row_ready(pending.row) {
+        if top.item_ix < pending.row {
+            list.scroll_to(ListOffset {
+                item_ix: pending.row,
+                offset_in_item: px(0.),
+            });
+            return true;
+        }
+        return false;
+    }
+    let Some(bounds) = list.bounds_for_item(pending.row) else {
+        // Row is now ready (parsing finished or never needed async parse), but not yet
+        // measured by `List`. Scroll to `pending.row` so the next same-frame prepaint
+        // pass measures it and resolves the exact offset before `paint()`.
+        if top.item_ix != pending.row {
+            list.scroll_to(ListOffset {
+                item_ix: pending.row,
+                offset_in_item: px(0.),
+            });
+            return true;
+        }
+        return false;
+    };
     slot.set(None);
-    let Some(off) = compensate_upward_unmeasured(pending, f32::from(b.size.height)) else { return false };
-    list.scroll_to(ListOffset { item_ix: pending.row, offset_in_item: px(off) });
+    let real_h = f32::from(bounds.size.height);
+
+    // If the user's accumulated upward distance exceeds this row's real height, hand off the
+    // remainder to `pending.row - 1` (scrolling to `prev` first so `bounds_for_item(prev)` can
+    // see its measured height if `leading_overdraw` already measured it).
+    if pending.from_bottom > real_h && pending.row > 0 {
+        let remain = pending.from_bottom - real_h;
+        let prev = pending.row - 1;
+        if is_row_ready(prev) {
+            if let Some(prev_bounds) = list.bounds_for_item(prev) {
+                let prev_h = f32::from(prev_bounds.size.height);
+                list.scroll_to(ListOffset {
+                    item_ix: prev,
+                    offset_in_item: px((prev_h - remain).clamp(0.0, prev_h)),
+                });
+                return true;
+            }
+            list.scroll_to(ListOffset {
+                item_ix: prev,
+                offset_in_item: px(0.),
+            });
+        } else {
+            // Keep parked at `pending.row` (top = 0px) while `prev` finishes async parsing.
+            list.scroll_to(ListOffset {
+                item_ix: pending.row,
+                offset_in_item: px(0.),
+            });
+        }
+        slot.set(Some(PendingUpwardAnchor {
+            row: prev,
+            used_height: ROW_HEIGHT_HINT,
+            from_bottom: remain,
+        }));
+        return true;
+    }
+
+    let Some(offset) = compensate_upward_unmeasured(pending, real_h).or_else(|| {
+        (top.item_ix != pending.row || f32::from(top.offset_in_item) <= 0.5)
+            .then(|| (real_h - pending.from_bottom).clamp(0.0, real_h))
+    }) else {
+        return false;
+    };
+    if top.item_ix == pending.row && (f32::from(top.offset_in_item) - offset).abs() <= 0.5 {
+        return false;
+    }
+    list.scroll_to(ListOffset {
+        item_ix: pending.row,
+        offset_in_item: px(offset),
+    });
     true
 }
 
@@ -252,7 +593,8 @@ impl TimelineScroll {
     }
 
     fn reset_items(&self, len: usize) {
-        #[cfg(test)] self.reset_count.set(self.reset_count.get() + 1);
+        #[cfg(test)]
+        self.reset_count.set(self.reset_count.get() + 1);
         self.list.reset_with_uniform_height(len, px(ROW_HEIGHT_HINT));
     }
 
@@ -278,9 +620,12 @@ impl TimelineScroll {
     }
 
     fn following_outcome(&self) -> SyncOutcome {
-        if self.list.is_following_tail() { SyncOutcome::Following } else { SyncOutcome::Preserved }
+        if self.list.is_following_tail() {
+            SyncOutcome::Following
+        } else {
+            SyncOutcome::Preserved
+        }
     }
-
     pub fn apply_height_hints(list: &ListState) {
         let _ = list.clone().with_uniform_item_height(px(ROW_HEIGHT_HINT));
     }
@@ -424,16 +769,13 @@ impl TimelineScroll {
             self.store(rows, keys, sigs);
             return if anchor.following { SyncOutcome::Following } else { SyncOutcome::Preserved };
         }
-
         self.reset_items(new_len);
         if anchor.following {
             self.list.set_follow_mode(FollowMode::Tail);
-            self.store(rows, keys, sigs);
-            return SyncOutcome::Following;
+            self.store(rows, keys, sigs); return SyncOutcome::Following;
         }
         self.restore_remapped_anchor(&keys, &anchor, new_len);
-        self.store(rows, keys, sigs);
-        SyncOutcome::Preserved
+        self.store(rows, keys, sigs); SyncOutcome::Preserved
     }
 }
 

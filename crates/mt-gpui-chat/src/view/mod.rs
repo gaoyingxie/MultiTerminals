@@ -24,6 +24,7 @@ mod find_bar;
 mod image_preview;
 mod panels;
 mod run_cards;
+mod settling_list;
 mod startup_card;
 mod subagent_sheet;
 mod thinking;
@@ -572,22 +573,12 @@ impl ChatView {
 
     pub fn scroll_timeline_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         if !delta.is_finite() || delta == 0.0 { return; }
-        self.scroll_generation = self.scroll_generation.wrapping_add(1);
         let list = self.timeline_scroll.handle();
         let top = list.logical_scroll_top();
         let pre = (delta < 0.0).then(|| (top.item_ix, f32::from(top.offset_in_item), -f32::from(list.scroll_px_offset_for_scrollbar().y)));
         self.timeline_scroll.scroll_by(delta);
-        if delta < 0.0 {
-            self.detach_by_reader();
-            self.pending_upward_anchor.set(timeline_scroll::detect_unmeasured_upward_entry(&list, pre));
-        } else {
-            self.pending_upward_anchor.set(None);
-            if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) { self.enter_following(); }
-            else if self.follow_intent.is_settling() { self.detach_by_reader(); }
-        }
-        cx.notify();
+        self.apply_scroll_input(delta < 0.0, delta.abs(), pre, cx);
     }
-
     pub fn push_text(&mut self, delta: &str, cx: &mut Context<Self>) {
         self.state.push_text(delta);
         let outcome = self.timeline_scroll.sync_streaming(&self.state);
@@ -905,21 +896,36 @@ impl ChatView {
         }
         cx.notify();
     }
-    fn handle_timeline_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let (dy, pre) = (event.delta.pixel_delta(px(20.)).y, self.pre_wheel_scroll.take());
-        if dy == px(0.) { return; }
+    fn apply_scroll_input(&mut self, upward: bool, dist: f32, pre: Option<(usize, f32, f32)>, cx: &mut Context<Self>) {
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
-        let list = self.timeline_scroll.handle();
-        if dy > px(0.) {
+        let (list, cur) = (self.timeline_scroll.handle(), self.pending_upward_anchor.get());
+        if upward {
             self.detach_by_reader();
-            self.pending_upward_anchor.set(timeline_scroll::detect_unmeasured_upward_entry(&list, pre));
+            self.pending_upward_anchor.set(timeline_scroll::detect_unmeasured_upward_entry(&list, pre, cur));
             cx.notify();
         } else {
-            self.pending_upward_anchor.set(None);
-            if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) {
-                self.enter_following(); cx.notify();
-            } else if self.follow_intent.is_settling() { self.detach_by_reader(); cx.notify(); }
+            self.pending_upward_anchor.set(timeline_scroll::update_pending_upward_on_downward(&list, cur, dist));
+            if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) { self.enter_following(); cx.notify(); }
+            else if self.follow_intent.is_settling() { self.detach_by_reader(); cx.notify(); }
         }
+    }
+    fn on_settling_wheel_applied(&mut self, upward: bool, _dist: f32, _pre: Option<(usize, f32, f32)>, cx: &mut Context<Self>) {
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        let list = self.timeline_scroll.handle();
+        if upward {
+            self.detach_by_reader();
+            cx.notify();
+        } else if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) {
+            self.enter_following();
+            cx.notify();
+        } else if self.follow_intent.is_settling() {
+            self.detach_by_reader();
+            cx.notify();
+        }
+    }
+    fn handle_timeline_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let (dy, pre) = (event.delta.pixel_delta(px(20.)).y, self.pre_wheel_scroll.take());
+        if dy != px(0.) { self.apply_scroll_input(dy > px(0.), f32::from(dy).abs(), pre, cx); }
     }
 
     pub fn reply_to_message(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1013,14 +1019,37 @@ impl Render for ChatView {
         let timeline: AnyElement = if empty {
             startup_card::render_empty_chat_state(self, &theme, cx)
         } else {
-            let weak = view.clone();
-            let list = gpui::list(list_state.clone(), move |ix, window, cx| {
-                weak.upgrade()
-                    .map(|e| e.update(cx, |this, cx| this.render_display_row(ix, window, cx)))
-                    .unwrap_or_else(|| div().into_any_element())
-            })
-            .flex_1()
-            .min_h_0();
+            let weak_row = view.clone();
+            let weak_ready = view.clone();
+            let weak_prewarm = view.clone();
+            let weak_wheel = view.clone();
+            let compensated_flag = Rc::new(Cell::new(false));
+            let list = settling_list::SettlingTimelineList::new(
+                list_state.clone(),
+                move |ix, window, cx| {
+                    weak_row.upgrade()
+                        .map(|e| e.update(cx, |this, cx| this.render_display_row(ix, window, cx)))
+                        .unwrap_or_else(|| div().into_any_element())
+                },
+                self.pending_upward_anchor.clone(),
+                self.suppress_wheel_until_paint.clone(),
+                move |row, cx| {
+                    weak_ready
+                        .read_with(cx, |this, cx| this.display_row_measurement_ready(row, cx))
+                        .unwrap_or(true)
+                },
+                move |window, cx| {
+                    if let Some(e) = weak_prewarm.upgrade() {
+                        e.update(cx, |this, cx| this.prewarm_rows_above_viewport(window, cx));
+                    }
+                },
+                compensated_flag.clone(),
+                move |upward, dist, pre, cx| {
+                    if let Some(e) = weak_wheel.upgrade() {
+                        e.update(cx, |this, cx| this.on_settling_wheel_applied(upward, dist, pre, cx));
+                    }
+                },
+            );
             let snap = timeline_scroll::viewport_snapshot(&list_state);
             self.visible_range = snap.visible_range;
             self.reading_row = snap.reading_row;
@@ -1044,12 +1073,21 @@ impl Render for ChatView {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let compensated = timeline_scroll::resolve_pending_upward_anchor(&list_for_canvas, &pending_upward);
+                            let compensated = compensated_flag.get()
+                                || timeline_scroll::resolve_pending_upward_anchor(
+                                    &list_for_canvas,
+                                    &pending_upward,
+                                    |row| {
+                                        weak_height
+                                            .read_with(cx, |this, cx| this.display_row_measurement_ready(row, cx))
+                                            .unwrap_or(true)
+                                    },
+                                );
                             let (w, h) = (f32::from(list_for_canvas.viewport_bounds().size.width), f32::from(bounds.size.height));
                             let (prev_w, prev_h) = size_store.get();
                             let snap = timeline_scroll::viewport_snapshot(&list_for_canvas);
                             let (dist, dragging) = (timeline_scroll::distance_from_bottom(&list_for_canvas), list_for_canvas.is_scrollbar_dragging());
-                            if w > 0.0 && prev_w != w { timeline_scroll::TimelineScroll::apply_height_hints(&list_for_canvas); }
+                            if w > 0.0 && prev_w > 0.0 && prev_w != w { timeline_scroll::TimelineScroll::apply_height_hints(&list_for_canvas); }
                             let fit_changed = if prev_w != w || (prev_h - h).abs() > 0.5 {
                                 size_store.set((w, h));
                                 question_rail::rail_fit(prev_h) != question_rail::rail_fit(h)
@@ -1067,6 +1105,7 @@ impl Render for ChatView {
                         },
                         move |bounds, _, window, _cx| {
                             suppress_wheel.set(false);
+                            pre_wheel.set(None);
                             let (suppress, pre, list_cap) = (suppress_wheel.clone(), pre_wheel.clone(), list_for_paint.clone());
                             window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
                                 if phase == DispatchPhase::Capture && suppress.get() && bounds.contains(&event.position) {
@@ -1130,3 +1169,7 @@ impl Render for ChatView {
         root
     }
 }
+
+#[cfg(test)]
+#[path = "chat_scroll_e2e_tests.rs"]
+mod chat_scroll_e2e_tests;
