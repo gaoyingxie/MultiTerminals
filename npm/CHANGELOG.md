@@ -10,6 +10,15 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.13
+
+Chat timeline scrolling, follow-state, and question rail reliability fixes.
+
+- **Fix upward wheel scroll jump on long markdown**: fixed upward wheel scrolling jumping to the top of long (>4 KB) markdown messages by wiring `ListState::set_item_measurement_readiness`, observing async markdown parse completion with placeholder height preservation, and compensating upward entry into unmeasured tall rows.
+- **Unified `FollowIntent` scroll state machine**: unified chat scroll follow state into a single view-owned `FollowIntent` state machine with split bottom thresholds (48px back-to-bottom button vs 4px rearm / last-dot band) and geometry-arrived jump settling with generation takeover.
+- **Stable local row IDs**: assigned stable monotonic local row IDs to messages without server IDs to prevent streaming key churn.
+- **Question rail precision & sampling**: upgraded the left question rail with 2px relative-viewport-offset click latching, narrow 4px bottom highlighting, and uniform sampling with protected keep-set eviction.
+
 ## 1.0.12
 
 Chat timeline scrolling stability and question rail synchronization fixes.

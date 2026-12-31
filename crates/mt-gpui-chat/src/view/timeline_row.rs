@@ -245,6 +245,7 @@ impl ChatView {
             created_linked_hash.set(hash_text(next_text));
             TextViewState::markdown(next_text, cx)
         });
+        let mut text_updated = false;
         if created {
             self.row_text_sig.insert((ix, part_ix), text_sig);
             self.row_linked_sig.insert((ix, part_ix), created_linked_hash.get());
@@ -256,7 +257,15 @@ impl ChatView {
             let next_hash = hash_text(next_text);
             if self.row_linked_sig.insert((ix, part_ix), next_hash) != Some(next_hash) {
                 entity.update(cx, |state, cx| state.set_text(next_text, cx));
+                text_updated = true;
             }
+        }
+        let parsing = entity.read(cx).is_parsing();
+        if parsing && (created || text_updated) {
+            let armed = std::cell::Cell::new(true);
+            cx.observe(&entity, move |_, state, cx| {
+                if !state.read(cx).is_parsing() && armed.replace(false) { cx.notify(); }
+            }).detach();
         }
         let misses = created_misses.into_inner();
         self.queue_path_probes(misses, cx);
@@ -360,7 +369,9 @@ impl ChatView {
         if !markdown && item.is_monospace() {
             view = view.font_family(SharedString::from(MONO_FONT_FAMILY));
         }
-        (entity, div().w_full().min_w_0().child(view).into_any_element())
+        let mut wrap = div().w_full().min_w_0().child(view);
+        if parsing && part_ix == 0 { wrap = wrap.min_h(px(super::state::estimate_item_height(item))); }
+        (entity, wrap.into_any_element())
     }
 
     pub(super) fn render_display_row(

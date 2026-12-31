@@ -118,7 +118,7 @@ pub struct ChatView {
     cached_questions_rev: u64,
     cached_questions: Vec<question_rail::QuestionRow>,
     pub(super) timeline_size: Rc<Cell<(f32, f32)>>,
-    pub(super) rail_jump_target: Option<usize>,
+    pub(super) rail_latch: Option<question_rail::RailJumpLatch>,
     pub(super) rail_hover: Option<usize>,
     pub(super) row_hover: Option<usize>,
     pub(super) row_hover_fingerprint: Option<u64>,
@@ -129,10 +129,14 @@ pub struct ChatView {
     pub(super) path_probe_rev: u64,
     pub(super) visible_range: Range<usize>,
     pub(super) reading_row: usize,
-    pub(super) jump_left_bottom: bool,
+    pub(super) follow_intent: timeline_scroll::FollowIntent,
+    pub(super) scroll_generation: u64,
+    pub(super) last_distance_from_bottom: Option<f32>,
+    was_scrollbar_dragging: bool,
     suppress_wheel_until_paint: Rc<Cell<bool>>,
-    pending_jump_settle: Rc<Cell<bool>>,
-    last_viewport_key: Rc<Cell<Option<(usize, usize, usize, usize, i32, bool)>>>,
+    pre_wheel_scroll: Rc<Cell<Option<(usize, f32, f32)>>>,
+    pending_upward_anchor: Rc<Cell<Option<timeline_scroll::PendingUpwardAnchor>>>,
+    last_viewport_key: Rc<Cell<Option<(usize, usize, usize, usize, i32, i32)>>>,
     pub(super) draft_tabs: Vec<String>,
     pub(super) draft_index: usize,
     pub(super) attachment_picker: Option<AttachmentPicker>,
@@ -218,65 +222,42 @@ impl ChatView {
                 }).unwrap_or(false); if handled { cx.stop_propagation(); }
             }),
         ];
+        let timeline_scroll = timeline_scroll::TimelineScroll::new();
+        let weak_ready = cx.weak_entity();
+        timeline_scroll.handle().set_item_measurement_readiness(move |row_ix, cx| {
+            weak_ready.read_with(cx, |this, cx| this.display_row_measurement_ready(row_ix, cx)).unwrap_or(true)
+        });
 
         Self {
-            state: ChatState::new(),
-            theme: GraphiteTheme::dark(),
-            image_cache: HashMap::new(),
-            image_preview: None,
+            state: ChatState::new(), theme: GraphiteTheme::dark(),
+            image_cache: HashMap::new(), image_preview: None,
             code_cache: Arc::new(Mutex::new(HashMap::new())),
-            row_text_sig: HashMap::new(),
-            row_linked_sig: HashMap::new(),
-            session_generation: 0,
-            composer_input,
-            completion_scroll: ScrollHandle::new(),
-            approval_input,
-            approval_prompt_sig: None,
-            timeline_scroll: timeline_scroll::TimelineScroll::new(),
-            cwd: String::new(),
-            home: None,
-            subagent_stop_enabled: false,
-            find_input,
-            file_index: Vec::new(),
-            commands: Vec::new(),
-            live_commands: false,
-            selection: SelectionQuoteModel::new(),
-            selection_sync_scheduled: false,
-            row_text_views: HashMap::new(),
-            row_highlight_sig: HashMap::new(),
-            cached_questions_rev: 0,
-            cached_questions: Vec::new(),
+            row_text_sig: HashMap::new(), row_linked_sig: HashMap::new(), session_generation: 0,
+            composer_input, completion_scroll: ScrollHandle::new(),
+            approval_input, approval_prompt_sig: None, timeline_scroll,
+            cwd: String::new(), home: None, subagent_stop_enabled: false,
+            find_input, file_index: Vec::new(), commands: Vec::new(), live_commands: false,
+            selection: SelectionQuoteModel::new(), selection_sync_scheduled: false,
+            row_text_views: HashMap::new(), row_highlight_sig: HashMap::new(),
+            cached_questions_rev: 0, cached_questions: Vec::new(),
             timeline_size: Rc::new(Cell::new((0.0, 0.0))),
-            rail_jump_target: None,
-            rail_hover: None,
-            row_hover: None,
-            row_hover_fingerprint: None,
+            rail_latch: None, rail_hover: None, row_hover: None, row_hover_fingerprint: None,
             path_exists_cache: paths::PathExistenceCache::default(),
-            path_probe_queued: Vec::new(),
-            path_probe_inflight: HashSet::new(),
-            path_probe_running: false,
-            path_probe_rev: 0,
-            visible_range: 0..0,
-            reading_row: 0,
-            jump_left_bottom: false,
+            path_probe_queued: Vec::new(), path_probe_inflight: HashSet::new(),
+            path_probe_running: false, path_probe_rev: 0,
+            visible_range: 0..0, reading_row: 0,
+            follow_intent: timeline_scroll::FollowIntent::Following, scroll_generation: 0,
+            last_distance_from_bottom: None, was_scrollbar_dragging: false,
             suppress_wheel_until_paint: Rc::new(Cell::new(false)),
-            pending_jump_settle: Rc::new(Cell::new(false)),
+            pre_wheel_scroll: Rc::new(Cell::new(None)),
+            pending_upward_anchor: Rc::new(Cell::new(None)),
             last_viewport_key: Rc::new(Cell::new(None)),
-            draft_tabs: vec![String::new()],
-            draft_index: 0,
-            attachment_picker: None,
-            persona: None,
-            pending_reset_inputs: false,
-            loading_history: false,
-            show_header: true,
-            chat_width: None,
-            zoom: 1.0,
+            draft_tabs: vec![String::new()], draft_index: 0,
+            attachment_picker: None, persona: None, pending_reset_inputs: false,
+            loading_history: false, show_header: true, chat_width: None, zoom: 1.0,
             composer_controls: ComposerControls::default(),
-            queue_panel: None,
-            queue_panel_sig: 0,
-            status_clock_running: false,
-            status_clock_task: None,
-            _subscriptions: subscriptions,
+            queue_panel: None, queue_panel_sig: 0,
+            status_clock_running: false, status_clock_task: None, _subscriptions: subscriptions,
         }
     }
 
@@ -415,21 +396,16 @@ impl ChatView {
     }
 
     fn clear_row_caches(&mut self) {
-        self.cached_questions_rev = 0;
-        self.cached_questions.clear();
-        self.selection.clear();
-        self.row_text_views.clear();
-        self.row_highlight_sig.clear();
-        self.row_text_sig.clear();
-        self.row_linked_sig.clear();
+        self.cached_questions_rev = 0; self.cached_questions.clear(); self.selection.clear();
+        self.row_text_views.clear(); self.row_highlight_sig.clear();
+        self.row_text_sig.clear(); self.row_linked_sig.clear();
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.rail_jump_target = None;
-        self.reading_row = 0;
-        self.jump_left_bottom = false;
-        self.last_viewport_key.set(None);
-        self.rail_hover = None;
-        self.row_hover = None;
-        self.row_hover_fingerprint = None;
+        self.rail_latch = None; self.reading_row = 0;
+        self.follow_intent = timeline_scroll::FollowIntent::Following;
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        self.last_distance_from_bottom = None; self.was_scrollbar_dragging = false;
+        self.pending_upward_anchor.set(None); self.last_viewport_key.set(None);
+        self.rail_hover = None; self.row_hover = None; self.row_hover_fingerprint = None;
     }
 
     fn finish_attach<E>(&mut self, result: Result<(), E>, msg: impl FnOnce(&E) -> String, cx: &mut Context<Self>) -> Result<(), E> {
@@ -595,10 +571,21 @@ impl ChatView {
     }
 
     pub fn scroll_timeline_by(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if delta.is_finite() && delta != 0.0 {
-            self.timeline_scroll.scroll_by(delta);
-            cx.notify();
+        if !delta.is_finite() || delta == 0.0 { return; }
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        let list = self.timeline_scroll.handle();
+        let top = list.logical_scroll_top();
+        let pre = (delta < 0.0).then(|| (top.item_ix, f32::from(top.offset_in_item), -f32::from(list.scroll_px_offset_for_scrollbar().y)));
+        self.timeline_scroll.scroll_by(delta);
+        if delta < 0.0 {
+            self.detach_by_reader();
+            self.pending_upward_anchor.set(timeline_scroll::detect_unmeasured_upward_entry(&list, pre));
+        } else {
+            self.pending_upward_anchor.set(None);
+            if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) { self.enter_following(); }
+            else if self.follow_intent.is_settling() { self.detach_by_reader(); }
         }
+        cx.notify();
     }
 
     pub fn push_text(&mut self, delta: &str, cx: &mut Context<Self>) {
@@ -683,8 +670,17 @@ impl ChatView {
     }
 
     fn apply_scroll_outcome(&mut self, outcome: timeline_scroll::SyncOutcome) {
-        if outcome.reset_to_bottom() || (outcome.following() && !self.state.is_pinned_to_bottom()) {
-            self.state.back_to_bottom();
+        if outcome.reset_to_bottom() { self.enter_following(); }
+        else if self.follow_intent.is_following() { self.state.back_to_bottom(); }
+    }
+    fn item_measurement_ready(&self, item_ix: usize, cx: &App) -> bool {
+        self.row_text_views.get(&item_ix).is_none_or(|views| views.iter().all(|v| !v.read(cx).is_parsing()))
+    }
+    pub(super) fn display_row_measurement_ready(&self, row_ix: usize, cx: &App) -> bool {
+        match self.state.display_rows().get(row_ix) {
+            Some(DisplayRow::Item { item_index }) => self.item_measurement_ready(*item_index, cx),
+            Some(DisplayRow::ToolRun { item_indices, .. } | DisplayRow::SubagentRun { item_indices, .. }) => item_indices.iter().all(|&ix| self.item_measurement_ready(ix, cx)),
+            None => true,
         }
     }
 
@@ -843,72 +839,86 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn begin_programmatic_jump(&mut self) {
-        self.jump_left_bottom = false;
-        self.suppress_wheel_until_paint.set(true);
-        self.pending_jump_settle.set(true);
+    fn enter_following(&mut self) {
+        self.follow_intent = timeline_scroll::FollowIntent::Following;
+        self.rail_latch = None; self.pending_upward_anchor.set(None);
+        self.timeline_scroll.follow_tail(); self.state.back_to_bottom();
     }
-
+    fn detach_by_reader(&mut self) {
+        self.follow_intent = timeline_scroll::FollowIntent::DetachedByReader;
+        self.timeline_scroll.detach_follow(); self.state.set_pinned_to_bottom(false);
+    }
+    pub(super) fn begin_programmatic_jump(&mut self, target: timeline_scroll::JumpTarget) {
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        self.follow_intent = timeline_scroll::FollowIntent::JumpSettling { target, arrived: false, generation: self.scroll_generation };
+        self.pending_upward_anchor.set(None); self.suppress_wheel_until_paint.set(true);
+    }
     pub(super) fn back_to_bottom_and_follow(&mut self, cx: &mut Context<Self>) {
-        self.state.back_to_bottom();
-        self.rail_jump_target = None;
-        self.begin_programmatic_jump();
-        self.timeline_scroll.follow_tail();
-        cx.notify();
+        self.state.back_to_bottom(); self.rail_latch = None;
+        self.begin_programmatic_jump(timeline_scroll::JumpTarget::Tail);
+        self.timeline_scroll.follow_tail(); cx.notify();
     }
-
-    pub(super) fn effective_reading_row(&self) -> usize {
-        self.rail_jump_target
-            .filter(|row| self.pending_jump_settle.get() || self.visible_range.is_empty() || self.visible_range.contains(row))
-            .unwrap_or(self.reading_row)
-    }
-
+    pub(super) fn effective_reading_row(&self) -> usize { self.rail_latch.map(|l| l.row).unwrap_or(self.reading_row) }
     pub(super) fn reveal_find_row(&mut self, message_row: usize) {
         if let Some(row) = self.state.display_row_for_message(message_row) {
-            self.state.set_pinned_to_bottom(false);
-            self.rail_jump_target = None;
-            self.begin_programmatic_jump();
+            self.state.set_pinned_to_bottom(false); self.rail_latch = None;
+            self.begin_programmatic_jump(timeline_scroll::JumpTarget::Row(row));
             self.timeline_scroll.jump_to_row(row);
         }
     }
-
-    fn sync_viewport_snapshot(&mut self, snap: timeline_scroll::ViewportSnapshot, at_bottom: bool, settled_jump: bool, scrolled: bool, cx: &mut Context<Self>) {
-        self.visible_range = snap.visible_range;
-        self.reading_row = snap.reading_row;
-        if settled_jump {
-            if self.rail_jump_target.is_some_and(|row| !self.visible_range.contains(&row)) { self.rail_jump_target = None; }
-        } else if scrolled {
-            self.rail_jump_target = None;
-            if !self.selection.is_empty() || self.state.selection_quote().is_some() {
-                self.selection.clear();
-                self.state.set_selection_quote(None);
+    fn sync_viewport_snapshot(&mut self, snap: timeline_scroll::ViewportSnapshot, dist_from_bottom: Option<f32>, dragging: bool, scrolled: bool, sent_gen: u64, cx: &mut Context<Self>) {
+        self.visible_range = snap.visible_range.clone(); self.reading_row = snap.reading_row;
+        self.last_distance_from_bottom = dist_from_bottom;
+        let list = self.timeline_scroll.handle();
+        let near_bottom = dist_from_bottom.is_some_and(|d| d <= timeline_scroll::BOTTOM_REARM_THRESHOLD_PX);
+        if dragging {
+            if !self.was_scrollbar_dragging { self.scroll_generation = self.scroll_generation.wrapping_add(1); self.pending_upward_anchor.set(None); }
+            self.was_scrollbar_dragging = true;
+            if near_bottom { self.enter_following(); } else { self.detach_by_reader(); }
+        } else if self.was_scrollbar_dragging {
+            self.was_scrollbar_dragging = false;
+            if near_bottom { self.enter_following(); }
+        }
+        if let timeline_scroll::FollowIntent::JumpSettling { target, generation, .. } = self.follow_intent {
+            if generation == sent_gen && generation == self.scroll_generation {
+                let ready = match target {
+                    timeline_scroll::JumpTarget::Row(r) => self.display_row_measurement_ready(r, cx),
+                    timeline_scroll::JumpTarget::Tail => { let n = self.state.display_rows().len(); n == 0 || self.display_row_measurement_ready(n - 1, cx) }
+                };
+                if timeline_scroll::jump_has_arrived(target, &snap, dist_from_bottom, ready) {
+                    match target {
+                        timeline_scroll::JumpTarget::Tail => self.enter_following(),
+                        timeline_scroll::JumpTarget::Row(row) => {
+                            self.follow_intent = timeline_scroll::FollowIntent::DetachedByReader;
+                            if let Some(latch) = self.rail_latch.as_mut().filter(|l| l.row == row) {
+                                match timeline_scroll::row_rel_top(&list, row) { Some(rel) => latch.land(rel), None => self.rail_latch = None }
+                            }
+                        }
+                    }
+                } else if let timeline_scroll::JumpTarget::Row(row) = target { self.timeline_scroll.jump_to_row(row); }
             }
+        } else if let Some(latch) = self.rail_latch {
+            if !latch.is_still_locked(timeline_scroll::row_rel_top(&list, latch.row)) { self.rail_latch = None; }
         }
-        if timeline_scroll::resolve_tail_resume(settled_jump, at_bottom, snap.following_tail, &mut self.jump_left_bottom) {
-            self.rail_jump_target = None;
-            self.timeline_scroll.follow_tail();
-            self.state.back_to_bottom();
-            cx.notify();
-            return;
-        }
-        if self.state.is_pinned_to_bottom() != snap.following_tail {
-            if snap.following_tail { self.rail_jump_target = None; self.state.back_to_bottom(); }
-            else { self.state.set_pinned_to_bottom(false); }
+        if !self.follow_intent.is_settling() && scrolled && (!self.selection.is_empty() || self.state.selection_quote().is_some()) {
+            self.selection.clear(); self.state.set_selection_quote(None);
         }
         cx.notify();
     }
-
     fn handle_timeline_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let dy = event.delta.pixel_delta(px(20.)).y;
+        let (dy, pre) = (event.delta.pixel_delta(px(20.)).y, self.pre_wheel_scroll.take());
         if dy == px(0.) { return; }
-        self.rail_jump_target = None;
+        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+        let list = self.timeline_scroll.handle();
         if dy > px(0.) {
-            self.jump_left_bottom = true;
-        } else if !self.timeline_scroll.is_following() && timeline_scroll::is_at_bottom(&self.timeline_scroll.handle()) {
-            self.jump_left_bottom = false;
-            self.timeline_scroll.follow_tail();
-            self.state.back_to_bottom();
+            self.detach_by_reader();
+            self.pending_upward_anchor.set(timeline_scroll::detect_unmeasured_upward_entry(&list, pre));
             cx.notify();
+        } else {
+            self.pending_upward_anchor.set(None);
+            if !self.follow_intent.is_following() && timeline_scroll::is_within_bottom(&list, timeline_scroll::BOTTOM_REARM_THRESHOLD_PX) {
+                self.enter_following(); cx.notify();
+            } else if self.follow_intent.is_settling() { self.detach_by_reader(); cx.notify(); }
         }
     }
 
@@ -999,11 +1009,6 @@ impl Render for ChatView {
         let view = cx.entity().downgrade();
         let list_state = self.timeline_scroll.handle();
         let empty = self.state.timeline().is_empty();
-        let following = self.timeline_scroll.is_following();
-        if self.state.is_pinned_to_bottom() != following {
-            if following { self.rail_jump_target = None; self.state.back_to_bottom(); }
-            else { self.state.set_pinned_to_bottom(false); }
-        }
 
         let timeline: AnyElement = if empty {
             startup_card::render_empty_chat_state(self, &theme, cx)
@@ -1020,16 +1025,18 @@ impl Render for ChatView {
             self.visible_range = snap.visible_range;
             self.reading_row = snap.reading_row;
             let height = self.timeline_size.get().1;
-            let model = question_rail::rail_model(self.display_questions(), height);
-            let active = question_rail::active_mark_for_row(
-                &model.marks, self.effective_reading_row(), self.state.is_pinned_to_bottom(),
-            );
-            let rail = self.render_question_rail(&model.marks, active, cx);
-            let overlay = self.render_timeline_overlay(cx);
+            let highlight_last = timeline_scroll::should_highlight_last_mark(self.follow_intent, self.last_distance_from_bottom, self.rail_latch.is_some());
+            let reading = self.effective_reading_row();
+            let active_q = question_rail::active_question_for_row(self.display_questions(), reading, highlight_last);
+            let protected: Vec<usize> = [active_q, self.rail_hover, self.rail_latch.map(|l| l.row)].into_iter().flatten().collect();
+            let model = question_rail::rail_model_with_protected(self.display_questions(), height, &protected);
+            let active = question_rail::active_mark_for_row(&model.marks, reading, highlight_last);
+            let (rail, overlay) = (self.render_question_rail(&model.marks, active, cx), self.render_timeline_overlay(cx));
             let (size_store, weak_height, list_for_canvas) = (self.timeline_size.clone(), view.clone(), list_state.clone());
-            let (viewport_key, pending_jump, suppress_wheel) = (
-                self.last_viewport_key.clone(), self.pending_jump_settle.clone(), self.suppress_wheel_until_paint.clone(),
+            let (viewport_key, suppress_wheel, pre_wheel, pending_upward) = (
+                self.last_viewport_key.clone(), self.suppress_wheel_until_paint.clone(), self.pre_wheel_scroll.clone(), self.pending_upward_anchor.clone(),
             );
+            let (settling, sent_gen, list_for_paint) = (self.follow_intent.is_settling(), self.scroll_generation, list_state.clone());
             div()
                 .relative().flex_1().min_h_0().flex().flex_col()
                 .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| this.handle_timeline_scroll(ev, cx)))
@@ -1037,40 +1044,36 @@ impl Render for ChatView {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
+                            let compensated = timeline_scroll::resolve_pending_upward_anchor(&list_for_canvas, &pending_upward);
                             let (w, h) = (f32::from(list_for_canvas.viewport_bounds().size.width), f32::from(bounds.size.height));
                             let (prev_w, prev_h) = size_store.get();
                             let snap = timeline_scroll::viewport_snapshot(&list_for_canvas);
-                            let at_bottom = timeline_scroll::is_at_bottom(&list_for_canvas);
+                            let (dist, dragging) = (timeline_scroll::distance_from_bottom(&list_for_canvas), list_for_canvas.is_scrollbar_dragging());
                             if w > 0.0 && prev_w != w { timeline_scroll::TimelineScroll::apply_height_hints(&list_for_canvas); }
                             let fit_changed = if prev_w != w || (prev_h - h).abs() > 0.5 {
                                 size_store.set((w, h));
                                 question_rail::rail_fit(prev_h) != question_rail::rail_fit(h)
-                            } else {
-                                false
-                            };
-                            let key = (
-                                snap.visible_range.start, snap.visible_range.end, snap.reading_row,
-                                snap.top_item, snap.top_offset_px, snap.following_tail,
-                            );
+                            } else { false };
+                            let key = (snap.visible_range.start, snap.visible_range.end, snap.reading_row, snap.top_item, snap.top_offset_px, dist.map_or(-1, |d| d.round() as i32));
                             let prev_key = viewport_key.get();
-                            let settled_jump = pending_jump.replace(false);
-                            if prev_key != Some(key) || settled_jump || fit_changed {
+                            if prev_key != Some(key) || settling || dragging || compensated || fit_changed {
                                 let scrolled = prev_key.is_some_and(|p| p.3 != key.3 || p.4 != key.4);
                                 viewport_key.set(Some(key));
                                 let weak = weak_height.clone();
                                 window.defer(cx, move |_, cx| {
-                                    if let Some(e) = weak.upgrade() {
-                                        e.update(cx, |this, cx| this.sync_viewport_snapshot(snap, at_bottom, settled_jump, scrolled, cx));
-                                    }
+                                    if let Some(e) = weak.upgrade() { e.update(cx, |this, cx| this.sync_viewport_snapshot(snap, dist, dragging, scrolled, sent_gen, cx)); }
                                 });
                             }
                         },
                         move |bounds, _, window, _cx| {
                             suppress_wheel.set(false);
-                            let suppress = suppress_wheel.clone();
+                            let (suppress, pre, list_cap) = (suppress_wheel.clone(), pre_wheel.clone(), list_for_paint.clone());
                             window.on_mouse_event(move |event: &ScrollEvent, phase, _window, cx| {
                                 if phase == DispatchPhase::Capture && suppress.get() && bounds.contains(&event.position) {
                                     cx.stop_propagation();
+                                } else if phase == DispatchPhase::Capture && bounds.contains(&event.position) && event.delta.pixel_delta(px(20.)).y > px(0.) {
+                                    let top = list_cap.logical_scroll_top();
+                                    pre.set(Some((top.item_ix, f32::from(top.offset_in_item), -f32::from(list_cap.scroll_px_offset_for_scrollbar().y))));
                                 }
                             });
                         },

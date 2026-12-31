@@ -126,11 +126,11 @@ impl ChatView {
 
     pub(super) fn jump_to_question(&mut self, row: usize, cx: &mut Context<Self>) {
         self.state.set_pinned_to_bottom(false);
-        self.rail_jump_target = Some(row);
+        self.rail_latch = Some(question_rail::RailJumpLatch::pending(row));
         self.rail_hover = None;
         self.selection.clear();
         self.state.set_selection_quote(None);
-        self.begin_programmatic_jump();
+        self.begin_programmatic_jump(super::timeline_scroll::JumpTarget::Row(row));
         self.timeline_scroll.jump_to_row(row);
         cx.notify();
     }
@@ -160,9 +160,11 @@ impl ChatView {
     }
 
     pub(super) fn render_timeline_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let show_back = self.state.new_messages() > 0 || !self.state.is_pinned_to_bottom();
+        let show_back = super::timeline_scroll::show_back_to_bottom(
+            self.follow_intent, self.last_distance_from_bottom, self.state.new_messages(),
+        );
         let jump_target = self.state.jump_target().or_else(|| {
-            if self.state.is_pinned_to_bottom() { return None; }
+            if self.follow_intent.is_following() { return None; }
             let reading = self.effective_reading_row();
             question_rail::next_question_after_row(self.display_questions(), reading)
         });

@@ -14,20 +14,19 @@ use std::ops::Range;
 use gpui::{px, FollowMode, ListOffset, ListState};
 
 use crate::view::state::{
-    ChatMessage, ChatState, DisplayRow, Role, TimelineItem, ITEM_HEADER_HEIGHT, ITEM_PADDING,
-    LINE_HEIGHT, META_SLOT_HEIGHT, META_SLOT_TOP_GAP,
+    ChatState, DisplayRow, TimelineItem, ITEM_HEADER_HEIGHT, ITEM_PADDING, LINE_HEIGHT,
+    META_SLOT_HEIGHT, META_SLOT_TOP_GAP,
 };
 
 const ROW_HEIGHT_HINT: f32 = ITEM_HEADER_HEIGHT + ITEM_PADDING + LINE_HEIGHT * 2.0 + META_SLOT_HEIGHT + META_SLOT_TOP_GAP;
 const TIMELINE_OVERDRAW_PX: f32 = 1600.0;
+pub const BACK_TO_BOTTOM_THRESHOLD_PX: f32 = 48.0;
+pub const BOTTOM_REARM_THRESHOLD_PX: f32 = 4.0;
+pub const JUMP_ARRIVE_TOLERANCE_PX: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewportSnapshot {
-    pub visible_range: Range<usize>,
-    pub reading_row: usize,
-    pub top_item: usize,
-    pub top_offset_px: i32,
-    pub following_tail: bool,
+    pub visible_range: Range<usize>, pub reading_row: usize, pub top_item: usize, pub top_offset_px: i32, pub following_tail: bool,
 }
 
 pub fn viewport_snapshot(list: &ListState) -> ViewportSnapshot {
@@ -55,91 +54,124 @@ pub fn viewport_snapshot(list: &ListState) -> ViewportSnapshot {
     ViewportSnapshot { visible_range: start..end, reading_row: reading, top_item: top.item_ix, top_offset_px, following_tail }
 }
 
-pub fn is_at_bottom(list: &ListState) -> bool {
-    let max_y = list.max_offset_for_scrollbar().y;
-    if max_y <= px(0.5) { return false; }
-    list.is_scrolled_to_end().unwrap_or_else(|| -list.scroll_px_offset_for_scrollbar().y >= max_y - px(1.0))
+pub fn distance_from_bottom(list: &ListState) -> Option<f32> {
+    let max_y = f32::from(list.max_offset_for_scrollbar().y);
+    if max_y <= 0.5 { return None; }
+    Some((max_y + f32::from(list.scroll_px_offset_for_scrollbar().y)).max(0.0))
 }
 
-pub(super) fn resolve_tail_resume(settled_jump: bool, at_bottom: bool, following_tail: bool, jump_left_bottom: &mut bool) -> bool {
-    if settled_jump {
-        if !at_bottom { *jump_left_bottom = true; }
-        return false;
-    }
-    if !at_bottom { *jump_left_bottom = true; return false; }
-    if *jump_left_bottom && !following_tail { *jump_left_bottom = false; return true; }
-    false
+pub fn is_within_bottom(list: &ListState, threshold_px: f32) -> bool {
+    distance_from_bottom(list).is_some_and(|d| d <= threshold_px)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum RowKey {
-    MessageId(String),
-    MessageText {
-        role: Role,
-        len: usize,
-        hash: u64,
-    },
-    ToolRun(String),
-    SubagentRun(String),
+pub fn row_rel_top(list: &ListState, row: usize) -> Option<f32> {
+    let vp = list.viewport_bounds();
+    if vp.size.height <= px(0.) { return None; }
+    list.bounds_for_item(row).map(|b| f32::from(b.top() - vp.top()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyncOutcome {
-    /// The list is (still) following the tail.
-    Following,
-    /// An off-bottom read position was preserved (possibly remapped).
-    Preserved,
-    /// A new/empty conversation starts at the bottom with follow-tail enabled.
-    ResetToBottom,
+pub enum JumpTarget { Row(usize), Tail }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FollowIntent {
+    Following, DetachedByReader, JumpSettling { target: JumpTarget, arrived: bool, generation: u64 },
+}
+impl FollowIntent {
+    pub fn is_following(self) -> bool { matches!(self, Self::Following) }
+    pub fn is_settling(self) -> bool { matches!(self, Self::JumpSettling { .. }) }
 }
 
-impl SyncOutcome {
-    pub fn reset_to_bottom(self) -> bool {
-        matches!(self, Self::ResetToBottom)
+pub fn jump_has_arrived(target: JumpTarget, snap: &ViewportSnapshot, dist_from_bottom: Option<f32>, target_ready: bool) -> bool {
+    if !target_ready { return false; }
+    match target {
+        JumpTarget::Tail => dist_from_bottom.is_none_or(|d| d <= JUMP_ARRIVE_TOLERANCE_PX),
+        JumpTarget::Row(row) => (snap.top_item == row && snap.top_offset_px.abs() <= JUMP_ARRIVE_TOLERANCE_PX as i32)
+            || (dist_from_bottom.is_some_and(|d| d <= JUMP_ARRIVE_TOLERANCE_PX) && snap.visible_range.contains(&row)),
     }
+}
 
-    pub fn following(self) -> bool {
-        !matches!(self, Self::Preserved)
-    }
+pub fn show_back_to_bottom(intent: FollowIntent, dist_from_bottom: Option<f32>, new_messages: usize) -> bool {
+    new_messages > 0 || (!intent.is_following() && dist_from_bottom.is_some_and(|d| d > BACK_TO_BOTTOM_THRESHOLD_PX))
+}
+
+pub fn should_highlight_last_mark(intent: FollowIntent, dist_from_bottom: Option<f32>, has_rail_latch: bool) -> bool {
+    !intent.is_settling() && !has_rail_latch && (intent.is_following() || dist_from_bottom.is_some_and(|d| d <= BOTTOM_REARM_THRESHOLD_PX))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingUpwardAnchor { pub row: usize, pub used_height: f32, pub from_bottom: f32 }
+
+pub fn detect_unmeasured_upward_entry(list: &ListState, pre: Option<(usize, f32, f32)>) -> Option<PendingUpwardAnchor> {
+    let (pre_item, pre_offset, pre_y) = pre?;
+    let after = list.logical_scroll_top();
+    if after.item_ix >= pre_item || list.bounds_for_item(after.item_ix).is_some() { return None; }
+    let (after_offset, after_y) = (f32::from(after.offset_in_item), -f32::from(list.scroll_px_offset_for_scrollbar().y));
+    let used_height = if after.item_ix + 1 == pre_item { ((pre_y - pre_offset) - (after_y - after_offset)).max(0.0) }
+        else { ROW_HEIGHT_HINT.max(after_offset) };
+    Some(PendingUpwardAnchor { row: after.item_ix, used_height, from_bottom: (used_height - after_offset).max(0.0) })
+}
+
+pub fn compensate_upward_unmeasured(pending: PendingUpwardAnchor, real_height: f32) -> Option<f32> {
+    if !real_height.is_finite() || (real_height - pending.used_height).abs() <= JUMP_ARRIVE_TOLERANCE_PX { return None; }
+    Some((real_height - pending.from_bottom).clamp(0.0, real_height))
+}
+
+pub fn resolve_pending_upward_anchor(list: &ListState, slot: &std::cell::Cell<Option<PendingUpwardAnchor>>) -> bool {
+    let Some(pending) = slot.get() else { return false };
+    if list.logical_scroll_top().item_ix != pending.row { slot.set(None); return false; }
+    let Some(b) = list.bounds_for_item(pending.row) else { return false };
+    slot.set(None);
+    let Some(off) = compensate_upward_unmeasured(pending, f32::from(b.size.height)) else { return false };
+    list.scroll_to(ListOffset { item_ix: pending.row, offset_in_item: px(off) });
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RowKey { MessageId(String), Local(u64), ToolRun(String), SubagentRun(String) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncOutcome { Following, Preserved, ResetToBottom }
+impl SyncOutcome {
+    pub fn reset_to_bottom(self) -> bool { matches!(self, Self::ResetToBottom) }
+    pub fn following(self) -> bool { !matches!(self, Self::Preserved) }
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Anchor {
-    row: usize,
-    offset: f32,
-    following: bool,
-}
+struct Anchor { row: usize, offset: f32, following: bool }
 
 fn capture(list: &ListState) -> Anchor {
     let top = list.logical_scroll_top();
-    Anchor {
-        row: top.item_ix,
-        offset: top.offset_in_item.as_f32(),
-        following: list.is_following_tail(),
-    }
+    Anchor { row: top.item_ix, offset: top.offset_in_item.as_f32(), following: list.is_following_tail() }
 }
 
-fn row_key(row: &DisplayRow, timeline: &[TimelineItem], messages: &[ChatMessage]) -> RowKey {
+fn row_key(row: &DisplayRow, state: &ChatState) -> RowKey {
     match row {
         DisplayRow::Item { item_index } => {
-            let Some(item) = timeline.get(*item_index) else {
-                return RowKey::MessageText { role: Role::System, len: 0, hash: 0 };
-            };
-            if let Some(id) = item.indices.first().and_then(|&i| messages.get(i)).and_then(|m| m.id.as_deref()).filter(|id| !id.is_empty()) {
+            let first = state.timeline().get(*item_index).and_then(|item| item.indices.first().copied());
+            if let Some(id) = first.and_then(|i| state.messages().get(i)).and_then(|m| m.id.as_deref()).filter(|id| !id.is_empty()) {
                 return RowKey::MessageId(id.to_string());
             }
-            let mut hasher = DefaultHasher::new();
-            item.role.hash(&mut hasher);
-            item.text.hash(&mut hasher);
-            RowKey::MessageText { role: item.role, len: item.text.len(), hash: hasher.finish() }
+            RowKey::Local(first.and_then(|i| state.message_local_id(i)).unwrap_or(0))
         }
         DisplayRow::ToolRun { id, .. } => RowKey::ToolRun(id.clone()),
         DisplayRow::SubagentRun { id, .. } => RowKey::SubagentRun(id.clone()),
     }
 }
 
-fn row_keys(rows: &[DisplayRow], timeline: &[TimelineItem], messages: &[ChatMessage]) -> Vec<RowKey> {
-    rows.iter().map(|row| row_key(row, timeline, messages)).collect()
+fn row_sig(row: &DisplayRow, timeline: &[TimelineItem]) -> u64 {
+    let mut h = DefaultHasher::new();
+    match row {
+        DisplayRow::Item { item_index } => { if let Some(it) = timeline.get(*item_index) { it.role.hash(&mut h); it.text.hash(&mut h); } }
+        DisplayRow::ToolRun { item_indices, .. } | DisplayRow::SubagentRun { item_indices, .. } => {
+            for &ix in item_indices { if let Some(it) = timeline.get(ix) { it.text.hash(&mut h); } }
+        }
+    }
+    h.finish()
+}
+
+fn row_keys_and_sigs(rows: &[DisplayRow], state: &ChatState) -> (Vec<RowKey>, Vec<u64>) {
+    (rows.iter().map(|r| row_key(r, state)).collect(), rows.iter().map(|r| row_sig(r, state.timeline())).collect())
 }
 
 fn rows_related(old_keys: &[RowKey], new_keys: &[RowKey]) -> bool {
@@ -148,58 +180,33 @@ fn rows_related(old_keys: &[RowKey], new_keys: &[RowKey]) -> bool {
 }
 
 fn same_row_slot(old: &DisplayRow, new: &DisplayRow) -> bool {
-    matches!(
-        (old, new),
-        (DisplayRow::Item { item_index: a }, DisplayRow::Item { item_index: b }) if a == b
-    ) || matches!(
-        (old, new),
-        (DisplayRow::ToolRun { id: a, .. }, DisplayRow::ToolRun { id: b, .. })
-            | (DisplayRow::SubagentRun { id: a, .. }, DisplayRow::SubagentRun { id: b, .. }) if a == b
-    )
+    matches!((old, new), (DisplayRow::Item { item_index: a }, DisplayRow::Item { item_index: b }) if a == b)
+        || matches!((old, new), (DisplayRow::ToolRun { id: a, .. }, DisplayRow::ToolRun { id: b, .. }) | (DisplayRow::SubagentRun { id: a, .. }, DisplayRow::SubagentRun { id: b, .. }) if a == b)
 }
 
 fn row_run_changed(old: &DisplayRow, new: &DisplayRow) -> bool {
-    matches!(
-        (old, new),
-        (DisplayRow::ToolRun { id: a, item_indices: ia }, DisplayRow::ToolRun { id: b, item_indices: ib })
-            | (DisplayRow::SubagentRun { id: a, item_indices: ia }, DisplayRow::SubagentRun { id: b, item_indices: ib })
-            if a == b && ia != ib
-    )
-}
-
-fn same_key_identity(old: &RowKey, new: &RowKey) -> bool {
-    match (old, new) {
-        (RowKey::MessageId(a), RowKey::MessageId(b)) | (RowKey::ToolRun(a), RowKey::ToolRun(b)) | (RowKey::SubagentRun(a), RowKey::SubagentRun(b)) => a == b,
-        (RowKey::MessageText { role: a, .. }, RowKey::MessageText { role: b, .. }) => a == b,
-        _ => false,
-    }
+    matches!((old, new), (DisplayRow::ToolRun { id: a, item_indices: ia }, DisplayRow::ToolRun { id: b, item_indices: ib }) | (DisplayRow::SubagentRun { id: a, item_indices: ia }, DisplayRow::SubagentRun { id: b, item_indices: ib }) if a == b && ia != ib)
 }
 
 fn remap_row_with_match(old_keys: &[RowKey], new_keys: &[RowKey], old_row: usize) -> (usize, bool) {
     let new_len = new_keys.len();
     if new_len == 0 { return (0, false); }
     if old_row >= old_keys.len() { return (new_len, false); }
-    let find = |key: &RowKey| -> Option<usize> {
-        new_keys.iter().enumerate().filter(|(_, c)| *c == key).min_by_key(|(i, _)| i.abs_diff(old_row)).map(|(i, _)| i)
-    };
+    let find = |key: &RowKey| new_keys.iter().enumerate().filter(|(_, c)| *c == key).min_by_key(|(i, _)| i.abs_diff(old_row)).map(|(i, _)| i);
     if let Some(index) = find(&old_keys[old_row]) { return (index, true); }
     for delta in 1..=old_keys.len() {
         if let Some(found) = old_row.checked_sub(delta).and_then(|i| find(&old_keys[i])) { return (found, false); }
-        if let Some(key) = old_row.checked_add(delta).and_then(|i| old_keys.get(i)) {
-            if let Some(found) = find(key) { return (found, false); }
-        }
+        if let Some(found) = old_row.checked_add(delta).and_then(|i| old_keys.get(i)).and_then(find) { return (found, false); }
     }
     (old_row.min(new_len.saturating_sub(1)), false)
 }
 
 fn first_affected_row(rows: &[DisplayRow], timeline: &[TimelineItem], from_message: usize) -> usize {
     let item_affected = |ix: &usize| timeline.get(*ix).is_some_and(|item| item.indices.iter().any(|&i| i >= from_message));
-    rows.iter()
-        .position(|row| match row {
-            DisplayRow::Item { item_index } => item_affected(item_index),
-            DisplayRow::ToolRun { item_indices, .. } | DisplayRow::SubagentRun { item_indices, .. } => item_indices.iter().any(item_affected),
-        })
-        .unwrap_or(rows.len())
+    rows.iter().position(|row| match row {
+        DisplayRow::Item { item_index } => item_affected(item_index),
+        DisplayRow::ToolRun { item_indices, .. } | DisplayRow::SubagentRun { item_indices, .. } => item_indices.iter().any(item_affected),
+    }).unwrap_or(rows.len())
 }
 
 /// Owns the timeline [`ListState`] together with the previous row structure,
@@ -209,6 +216,7 @@ pub struct TimelineScroll {
     len: usize,
     rows: Vec<DisplayRow>,
     keys: Vec<RowKey>,
+    sigs: Vec<u64>,
     #[cfg(test)] reset_count: std::cell::Cell<usize>,
 }
 
@@ -217,13 +225,14 @@ impl TimelineScroll {
         let list = ListState::new(0, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
             .with_uniform_item_height(px(ROW_HEIGHT_HINT));
         list.set_follow_mode(FollowMode::Tail);
-        Self { list, len: 0, rows: Vec::new(), keys: Vec::new(), #[cfg(test)] reset_count: std::cell::Cell::new(0) }
+        Self { list, len: 0, rows: Vec::new(), keys: Vec::new(), sigs: Vec::new(), #[cfg(test)] reset_count: std::cell::Cell::new(0) }
     }
 
     pub fn handle(&self) -> ListState { self.list.clone() }
     pub fn is_following(&self) -> bool { self.list.is_following_tail() }
     pub fn scroll_by(&self, delta_px: f32) { self.list.scroll_by(px(delta_px)); }
     pub fn follow_tail(&self) { self.list.set_follow_mode(FollowMode::Tail); }
+    pub fn detach_follow(&self) { self.list.set_follow_mode(FollowMode::Normal); }
 
     /// Jump so `row` sits at the top of the viewport, leaving follow-tail.
     pub fn jump_to_row(&self, row: usize) {
@@ -239,6 +248,7 @@ impl TimelineScroll {
         self.len = 0;
         self.rows.clear();
         self.keys.clear();
+        self.sigs.clear();
     }
 
     fn reset_items(&self, len: usize) {
@@ -246,22 +256,25 @@ impl TimelineScroll {
         self.list.reset_with_uniform_height(len, px(ROW_HEIGHT_HINT));
     }
 
-    fn reset_bottom(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>) {
+    fn reset_bottom(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>, sigs: Vec<u64>) {
         self.reset_items(rows.len());
         self.list.set_follow_mode(FollowMode::Tail);
-        self.store(rows, keys);
+        self.store(rows, keys, sigs);
     }
 
-    fn store(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>) {
+    fn store(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>, sigs: Vec<u64>) {
         self.len = rows.len();
         self.rows = rows.to_vec();
         self.keys = keys;
+        self.sigs = sigs;
     }
 
     fn refresh_keys_from(&mut self, state: &ChatState, from: usize) {
-        let keys = row_keys(&state.display_rows()[from..], state.timeline(), state.messages());
+        let (keys, sigs) = row_keys_and_sigs(&state.display_rows()[from..], state);
         self.keys.truncate(from);
         self.keys.extend(keys);
+        self.sigs.truncate(from);
+        self.sigs.extend(sigs);
     }
 
     fn following_outcome(&self) -> SyncOutcome {
@@ -336,25 +349,26 @@ impl TimelineScroll {
     /// Whole-transcript replacement (`set_messages`).
     pub fn sync_replace(&mut self, state: &ChatState) -> SyncOutcome {
         let rows = state.display_rows();
-        if rows.is_empty() { self.reset_bottom(rows, Vec::new()); return SyncOutcome::ResetToBottom; }
-        let keys = row_keys(rows, state.timeline(), state.messages());
+        if rows.is_empty() { self.reset_bottom(rows, Vec::new(), Vec::new()); return SyncOutcome::ResetToBottom; }
+        let (keys, sigs) = row_keys_and_sigs(rows, state);
         if self.len == 0 || !rows_related(&self.keys, &keys) {
-            self.reset_bottom(rows, keys);
+            self.reset_bottom(rows, keys, sigs);
             return SyncOutcome::ResetToBottom;
         }
-        if self.len == rows.len() && self.keys.iter().zip(keys.iter()).all(|(a, b)| same_key_identity(a, b)) && self.sync_in_place(rows) {
-            let from = self.keys.iter().zip(keys.iter()).position(|(old, new)| old != new).unwrap_or(rows.len());
+        if self.len == rows.len() && self.keys == keys && self.sync_in_place(rows) {
+            let from = self.sigs.iter().zip(sigs.iter()).position(|(a, b)| a != b).unwrap_or(rows.len());
             if from < rows.len() { self.list.remeasure_items(from..rows.len()); }
             self.keys = keys;
+            self.sigs = sigs;
             return self.following_outcome();
         }
-        self.apply_structural(rows, keys)
+        self.apply_structural(rows, keys, sigs)
     }
 
     fn sync_structural(&mut self, state: &ChatState) -> SyncOutcome {
         let rows = state.display_rows();
-        let keys = row_keys(rows, state.timeline(), state.messages());
-        self.apply_structural(rows, keys)
+        let (keys, sigs) = row_keys_and_sigs(rows, state);
+        self.apply_structural(rows, keys, sigs)
     }
 
     fn needs_height_hints_after_splice(&self, old_range: &Range<usize>, new_count: usize, anchor: &Anchor) -> bool {
@@ -375,9 +389,9 @@ impl TimelineScroll {
         self.list.scroll_to(ListOffset { item_ix: new_row.min(clamp_max), offset_in_item: px(offset) });
     }
 
-    fn apply_structural(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>) -> SyncOutcome {
+    fn apply_structural(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>, sigs: Vec<u64>) -> SyncOutcome {
         let new_len = rows.len();
-        if new_len == 0 || self.len == 0 { self.reset_bottom(rows, keys); return SyncOutcome::ResetToBottom; }
+        if new_len == 0 || self.len == 0 { self.reset_bottom(rows, keys, sigs); return SyncOutcome::ResetToBottom; }
         let anchor = capture(&self.list);
         let old_len = self.len;
         let prefix = self.keys.iter().zip(keys.iter()).take_while(|(a, b)| a == b).count();
@@ -392,29 +406,33 @@ impl TimelineScroll {
                 if need_hints { Self::apply_height_hints(&self.list); }
             }
             for ix in 0..prefix {
-                if row_run_changed(&self.rows[ix], &rows[ix]) { self.list.remeasure_items(ix..ix + 1); }
+                if row_run_changed(&self.rows[ix], &rows[ix]) || self.sigs.get(ix) != sigs.get(ix) {
+                    self.list.remeasure_items(ix..ix + 1);
+                }
             }
             for offset in 0..suffix {
                 let (old_ix, new_ix) = (old_end + offset, new_end + offset);
-                if row_run_changed(&self.rows[old_ix], &rows[new_ix]) { self.list.remeasure_items(new_ix..new_ix + 1); }
+                if row_run_changed(&self.rows[old_ix], &rows[new_ix]) || self.sigs.get(old_ix) != sigs.get(new_ix) {
+                    self.list.remeasure_items(new_ix..new_ix + 1);
+                }
             }
             if anchor.following {
                 if !self.list.is_following_tail() { self.list.set_follow_mode(FollowMode::Tail); }
             } else if old_range.contains(&anchor.row) {
                 self.restore_remapped_anchor(&keys, &anchor, new_len.saturating_sub(1));
             }
-            self.store(rows, keys);
+            self.store(rows, keys, sigs);
             return if anchor.following { SyncOutcome::Following } else { SyncOutcome::Preserved };
         }
 
         self.reset_items(new_len);
         if anchor.following {
             self.list.set_follow_mode(FollowMode::Tail);
-            self.store(rows, keys);
+            self.store(rows, keys, sigs);
             return SyncOutcome::Following;
         }
         self.restore_remapped_anchor(&keys, &anchor, new_len);
-        self.store(rows, keys);
+        self.store(rows, keys, sigs);
         SyncOutcome::Preserved
     }
 }

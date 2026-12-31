@@ -295,26 +295,17 @@ pub const ESTIMATED_CHARS_PER_LINE: usize = 80;
 pub const IMAGE_THUMB_HEIGHT: f32 = 72.0;
 
 pub fn estimate_text_lines(text: &str) -> usize {
-    text.split('\n')
-        .map(|l| l.chars().count().div_ceil(ESTIMATED_CHARS_PER_LINE).max(1))
-        .sum::<usize>()
-        .max(1)
+    text.split('\n').map(|l| l.chars().count().div_ceil(ESTIMATED_CHARS_PER_LINE).max(1)).sum::<usize>().max(1)
 }
-
 fn count_code_fences(text: &str) -> usize {
-    text.lines()
-        .filter(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~"))
-        .count()
-        .div_ceil(2)
+    text.lines().filter(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~")).count().div_ceil(2)
 }
-
 pub fn estimate_item_height(item: &TimelineItem) -> f32 {
     let tool = item.tool.is_some();
     let lines = if tool { 1 } else { estimate_text_lines(&item.text) };
     let fences = if tool { 0.0 } else { count_code_fences(&item.text) as f32 * 12.0 };
     let meta = if item.supports_meta() { META_SLOT_HEIGHT + META_SLOT_TOP_GAP } else { 0.0 };
-    ITEM_HEADER_HEIGHT + ITEM_PADDING + lines as f32 * LINE_HEIGHT
-        + fences + item.images.len() as f32 * IMAGE_THUMB_HEIGHT + meta
+    ITEM_HEADER_HEIGHT + ITEM_PADDING + lines as f32 * LINE_HEIGHT + fences + item.images.len() as f32 * IMAGE_THUMB_HEIGHT + meta
 }
 
 /// Prefix-sum layout used to compute the visible range in O(log n).
@@ -392,33 +383,18 @@ pub enum ChatViewEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatHintBar {
-    pub text: String,
-    pub action_label: Option<String>,
-    pub action_id: Option<String>,
-}
+pub struct ChatHintBar { pub text: String, pub action_label: Option<String>, pub action_id: Option<String> }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatSubmission {
-    pub text: String,
-    pub images: Vec<ChatImage>,
-}
-
+pub struct ChatSubmission { pub text: String, pub images: Vec<ChatImage> }
 impl ChatSubmission {
     pub fn into_event(self) -> ChatViewEvent {
-        if self.images.is_empty() {
-            ChatViewEvent::Send(self.text)
-        } else {
-            ChatViewEvent::SendWithImages { text: self.text, images: self.images }
-        }
+        if self.images.is_empty() { ChatViewEvent::Send(self.text) } else { ChatViewEvent::SendWithImages { text: self.text, images: self.images } }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SubagentTarget {
-    Message(usize),
-    Background(String),
-}
+pub enum SubagentTarget { Message(usize), Background(String) }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentDetail {
@@ -485,8 +461,16 @@ pub struct ChatState {
     read_only: bool,
     startup_resources_open: bool,
     timeline_revision: u64,
+    message_local_ids: Vec<u64>,
+    next_local_id: u64,
 }
 
+fn same_msg_slot(a: &ChatMessage, b: &ChatMessage) -> bool {
+    a.role == b.role && a.id == b.id && (a.id.is_some() || a.text == b.text || (a.timestamp_ms.is_some() && a.timestamp_ms == b.timestamp_ms))
+}
+fn grew_msg_slot(a: &ChatMessage, b: &ChatMessage) -> bool {
+    a.role == b.role && a.id.is_none() && b.id.is_none() && !a.text.is_empty() && (b.text.starts_with(&a.text) || a.text.starts_with(&b.text))
+}
 impl ChatState {
     pub fn new() -> Self {
         Self {
@@ -494,6 +478,7 @@ impl ChatState {
             code_wrap: true,
             next_quote_id: 1,
             timeline_revision: 1,
+            next_local_id: 1,
             pinned_to_bottom: true,
             ..Self::default()
         }
@@ -767,26 +752,42 @@ impl ChatState {
         self.reasoning_override.insert(message_index, next);
     }
 
+    pub fn message_local_id(&self, index: usize) -> Option<u64> { self.message_local_ids.get(index).copied() }
+    fn alloc_local_id(&mut self) -> u64 {
+        if self.next_local_id == 0 { self.next_local_id = 1; }
+        let id = self.next_local_id; self.next_local_id += 1; id
+    }
+
     pub fn set_messages(&mut self, messages: Vec<ChatMessage>) {
         // History reloads default-collapse tools; live patch_messages keeps manual state.
         self.open_runs.clear();
         if messages.is_empty() {
-            self.folded_turns.clear();
-            self.opened_turns.clear();
-            self.reasoning_override.clear();
+            self.folded_turns.clear(); self.opened_turns.clear(); self.reasoning_override.clear();
+            self.messages.clear(); self.message_local_ids.clear(); self.rebuild(); return;
         }
-        self.messages = messages;
-        self.rebuild();
+        let mut next_ids = vec![0u64; messages.len()];
+        let mut prefix = self.messages.iter().zip(messages.iter()).take_while(|(a, b)| same_msg_slot(a, b)).count();
+        for i in 0..prefix { next_ids[i] = self.message_local_ids[i]; }
+        if prefix < self.messages.len().min(messages.len()) && grew_msg_slot(&self.messages[prefix], &messages[prefix]) {
+            next_ids[prefix] = self.message_local_ids[prefix]; prefix += 1;
+        }
+        let suffix = self.messages[prefix..].iter().rev().zip(messages[prefix..].iter().rev()).take_while(|(a, b)| same_msg_slot(a, b)).count();
+        let (old_tail, new_tail) = (self.messages.len() - suffix, messages.len() - suffix);
+        for off in 0..suffix { next_ids[new_tail + off] = self.message_local_ids[old_tail + off]; }
+        for slot in &mut next_ids[prefix..new_tail] { *slot = self.alloc_local_id(); }
+        self.messages = messages; self.message_local_ids = next_ids; self.rebuild();
     }
 
     pub fn patch_messages(&mut self, prefix_len: usize, tail: Vec<ChatMessage>) {
         let keep = prefix_len.min(self.messages.len());
-        if keep == 0 && tail.is_empty() {
-            self.set_messages(Vec::new());
-            return;
+        if keep == 0 && tail.is_empty() { self.set_messages(Vec::new()); return; }
+        let old_tail: Vec<ChatMessage> = self.messages.drain(keep..).collect();
+        let old_ids: Vec<u64> = self.message_local_ids.drain(keep..).collect();
+        for (i, msg) in tail.into_iter().enumerate() {
+            let reused = old_tail.get(i).filter(|old| same_msg_slot(old, &msg) || grew_msg_slot(old, &msg)).and_then(|_| old_ids.get(i).copied());
+            let id = reused.unwrap_or_else(|| self.alloc_local_id());
+            self.messages.push(msg); self.message_local_ids.push(id);
         }
-        self.messages.truncate(keep);
-        self.messages.extend(tail);
         self.rebuild();
     }
 
@@ -794,13 +795,12 @@ impl ChatState {
         if !self.pinned_to_bottom { self.new_messages += 1; }
         if !self.messages.last().is_some_and(|m| m.role == Role::Assistant) {
             self.messages.push(ChatMessage::new(Role::Assistant, "").with_status(MessageStatus::Streaming));
+            let id = self.alloc_local_id(); self.message_local_ids.push(id);
         }
         let index = self.messages.len() - 1;
         let msg = &mut self.messages[index];
-        msg.text.push_str(delta);
-        msg.status = MessageStatus::Streaming;
-        self.rebuild();
-        index
+        msg.text.push_str(delta); msg.status = MessageStatus::Streaming;
+        self.rebuild(); index
     }
 
     pub fn find_rows(&self) -> Vec<FindRow> {

@@ -752,9 +752,13 @@ fn question_rail_tracks_real_viewport_and_survives_height_resampling() {
     // yet active_mark_for_row must still match the nearest visible mark (never all dots dark).
     let short = rail_model(&questions, 64.0);
     assert!(short.step > 1);
-    assert!(!short.marks.iter().any(|m| m.row_index == 8));
-    let resampled_active = active_mark_for_row(&short.marks, 8, false).expect("resampled active mark");
+    assert!(!short.marks.iter().any(|m| m.row_index == 6));
+    let resampled_active = active_mark_for_row(&short.marks, 6, false).expect("resampled active mark");
     assert!(short.marks.iter().any(|m| m.row_index == resampled_active), "active dot must always exist in resampled marks");
+    // Protecting the active question row guarantees the exact active dot is drawn even when height shrinks.
+    let protected = crate::view::question_rail::rail_model_with_protected(&questions, 64.0, &[6]);
+    assert_eq!(protected.marks.len(), short.fit);
+    assert_eq!(active_mark_for_row(&protected.marks, 6, false), Some(6));
 }
 
 #[test]
@@ -786,11 +790,11 @@ fn programmatic_jump_suppresses_stale_wheel_until_next_paint() {
 
     // Every programmatic jump entry must arm one-shot wheel suppression.
     let jump_q = &panels[panels.find("fn jump_to_question").expect("jump_to_question")..panels.find("fn render_status_bars").expect("status bars")];
-    assert!(jump_q.contains("begin_programmatic_jump()"));
+    assert!(jump_q.contains("begin_programmatic_jump("));
     let reveal = &view_mod[view_mod.find("fn reveal_find_row").expect("reveal_find_row")..view_mod.find("fn sync_viewport_snapshot").expect("sync_viewport_snapshot")];
-    assert!(reveal.contains("begin_programmatic_jump()"));
+    assert!(reveal.contains("begin_programmatic_jump("));
     let back = &view_mod[view_mod.find("fn back_to_bottom_and_follow").expect("back_to_bottom")..view_mod.find("fn effective_reading_row").expect("effective_reading_row")];
-    assert!(back.contains("begin_programmatic_jump()"));
+    assert!(back.contains("begin_programmatic_jump("));
 
     // Canvas paint clears suppression once the new List::paint has run, and intercepts stale ScrollEvents in Capture phase.
     assert!(view_mod.contains("suppress_wheel_until_paint: Rc::new(Cell::new(false))"), "normal scrolling starts unsuppressed");
@@ -825,23 +829,151 @@ fn overdraw_1600px_supports_large_upward_scroll_without_jumping() {
 }
 
 #[test]
-fn tail_resume_policy_never_swallows_near_bottom_rail_jump_and_resumes_after_manual_return() {
-    let mut left_bottom = false;
-    // Near-bottom dot jump settles while already at bottom: must NOT snap back to Tail.
-    assert!(!resolve_tail_resume(true, true, false, &mut left_bottom));
-    assert!(!left_bottom);
-    // Subsequent repaint while idle at bottom still does NOT snap back to Tail.
-    assert!(!resolve_tail_resume(false, true, false, &mut left_bottom));
-    // User scrolls/drags away from bottom.
-    assert!(!resolve_tail_resume(false, false, false, &mut left_bottom));
-    assert!(left_bottom);
-    // User drags scrollbar or scrolls back to bottom: cleanly resumes FollowMode::Tail.
-    assert!(resolve_tail_resume(false, true, false, &mut left_bottom));
-    assert!(!left_bottom);
+fn follow_intent_dual_thresholds_and_last_mark_policy() {
+    let detached = FollowIntent::DetachedByReader;
+    let settling = FollowIntent::JumpSettling { target: JumpTarget::Row(18), arrived: false, generation: 1 };
+    // Back-to-bottom button uses the 48px threshold; narrow 4px band controls last-mark & rearm.
+    assert!(!show_back_to_bottom(FollowIntent::Following, Some(200.0), 0));
+    assert!(show_back_to_bottom(FollowIntent::Following, Some(0.0), 1));
+    assert!(!show_back_to_bottom(detached, Some(BACK_TO_BOTTOM_THRESHOLD_PX), 0));
+    assert!(show_back_to_bottom(detached, Some(BACK_TO_BOTTOM_THRESHOLD_PX + 0.5), 0));
 
-    // Mid-list dot jump settles away from bottom -> marks left_bottom, so dragging straight to bottom resumes Tail.
-    let mut mid_left_bottom = false;
-    assert!(!resolve_tail_resume(true, false, false, &mut mid_left_bottom));
-    assert!(mid_left_bottom);
-    assert!(resolve_tail_resume(false, true, false, &mut mid_left_bottom));
+    // Last rail dot highlights on Following or <= 4px narrow band (never while JumpSettling or rail-latched).
+    assert!(should_highlight_last_mark(FollowIntent::Following, Some(100.0), false));
+    assert!(should_highlight_last_mark(detached, Some(BOTTOM_REARM_THRESHOLD_PX), false));
+    assert!(!should_highlight_last_mark(detached, Some(BOTTOM_REARM_THRESHOLD_PX + 1.0), false));
+    assert!(!should_highlight_last_mark(detached, Some(0.0), true));
+    assert!(!should_highlight_last_mark(settling, Some(0.0), false));
+}
+
+#[test]
+fn upward_scroll_into_long_unmeasured_message_reproduces_top_jump_and_fix_lands_at_bottom() {
+    // Build a 30-row list where row 10 is a 4500px long message (still Unmeasured at 98px hint).
+    let raw = ListState::new(30, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
+        .with_uniform_item_height(px(ROW_HEIGHT_HINT));
+    raw.scroll_to(ListOffset { item_ix: 11, offset_in_item: px(20.) });
+    let pre = (11usize, 20.0_f32, -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+
+    // One 60px upward wheel tick enters unmeasured row 10: GPUI computes offset against 98px hint -> 58px (near TOP!).
+    raw.scroll_by(px(-60.));
+    let raw_after = raw.logical_scroll_top();
+    assert_eq!(raw_after.item_ix, 10);
+    assert!(f32::from(raw_after.offset_in_item) < ROW_HEIGHT_HINT, "old behavior lands near top of 4500px message");
+
+    // Fix: detect_unmeasured_upward_entry captures exact used_height & from_bottom, then compensates once 4500px is measured.
+    let pending = detect_unmeasured_upward_entry(&raw, Some(pre)).expect("unmeasured upward entry detected");
+    assert_eq!(pending.row, 10);
+    assert!((pending.used_height - ROW_HEIGHT_HINT).abs() < 0.01);
+    assert!((pending.from_bottom - 40.0).abs() < 0.01);
+
+    let real_h = 4500.0_f32;
+    let compensated = compensate_upward_unmeasured(pending, real_h).expect("must compensate 98px -> 4500px inflation");
+    assert!((compensated - (real_h - 40.0)).abs() < 0.01, "must enter 4500px message 40px from its bottom, got {compensated}");
+    // Short rows near the hint need no compensation.
+    assert_eq!(compensate_upward_unmeasured(pending, ROW_HEIGHT_HINT + 1.0), None);
+
+    // Once row 10 is measured at 4500px, smooth upward wheel steps from the compensated bottom never jump to offset 0.
+    let measured = ListState::new(30, gpui::ListAlignment::Top, px(TIMELINE_OVERDRAW_PX))
+        .with_uniform_item_height(px(real_h));
+    measured.scroll_to(ListOffset { item_ix: 10, offset_in_item: px(compensated) });
+    let mut prev_off = compensated;
+    for _ in 0..10 {
+        measured.scroll_by(px(-120.));
+        let cur = measured.logical_scroll_top();
+        assert_eq!(cur.item_ix, 10);
+        let cur_off = f32::from(cur.offset_in_item);
+        assert!(cur_off > 3000.0 && cur_off < prev_off, "must step smoothly upward inside long message: {prev_off} -> {cur_off}");
+        prev_off = cur_off;
+    }
+
+    // Fast upward flick (> 1600px) landing inside a never-measured 6000px message also compensates to its bottom.
+    raw.scroll_to(ListOffset { item_ix: 28, offset_in_item: px(0.) });
+    let pre_flick = (28usize, 0.0_f32, -f32::from(raw.scroll_px_offset_for_scrollbar().y));
+    raw.scroll_by(px(-1800.));
+    let flick_pending = detect_unmeasured_upward_entry(&raw, Some(pre_flick)).expect("fast flick detects unmeasured row");
+    let flick_off = compensate_upward_unmeasured(flick_pending, 6000.0).expect("must compensate 6000px row");
+    assert!(flick_off > 5900.0, "fast flick into 6000px message must land near its bottom, got {flick_off}");
+}
+
+#[test]
+fn async_markdown_parse_readiness_and_upward_compensation_wiring_invariants() {
+    // A >4KB long message gets a large provisional height estimate (never collapsing to ~40px during async parse).
+    let long_body = format!("# Long Report\n\n{}", "Detailed analysis line with code and context.\n".repeat(160));
+    assert!(long_body.len() > 4096, "must exceed gpui-base MAX_SYNC_FULL_REPLACE_BYTES (4KB)");
+    let mut state = ChatState::new();
+    state.set_messages(vec![ChatMessage::new(Role::Assistant, long_body)]);
+    let est = crate::view::state::estimate_item_height(&state.timeline()[0]);
+    assert!(est > 2500.0, "provisional min_h estimate must reflect tall message, got {est}");
+
+    // Wiring invariants across mod.rs and timeline_row.rs.
+    let view_mod = include_str!("mod.rs");
+    let row_src = include_str!("timeline_row.rs");
+    assert!(view_mod.contains("set_item_measurement_readiness"), "ChatView::new must wire GPUI List measurement readiness");
+    assert!(view_mod.contains("display_row_measurement_ready"), "readiness predicate must inspect row TextViewState::is_parsing");
+    assert!(view_mod.contains("resolve_pending_upward_anchor"), "canvas prepaint must resolve pending upward anchor");
+    assert!(view_mod.contains("detect_unmeasured_upward_entry"), "upward scroll must detect unmeasured entry");
+    assert!(row_src.contains(".is_parsing()"), "render_text_view_part must detect >4KB async markdown parse");
+    assert!(row_src.contains("cx.observe(&entity"), "parse completion must trigger ChatView re-measurement");
+    assert!(row_src.contains("estimate_item_height(item)"), "provisional min_h must guard height during async parse");
+}
+
+#[test]
+fn jump_settling_geometric_arrival_and_generation_preemption() {
+    // Exact top landing within ±2px arrives only once target measurement is ready.
+    let exact = ViewportSnapshot { visible_range: 10..14, reading_row: 10, top_item: 10, top_offset_px: 2, following_tail: false };
+    assert!(!jump_has_arrived(JumpTarget::Row(10), &exact, Some(500.0), false), "must stay JumpSettling while target is unready");
+    assert!(jump_has_arrived(JumpTarget::Row(10), &exact, Some(500.0), true));
+    let drifted = ViewportSnapshot { top_offset_px: 3, ..exact.clone() };
+    assert!(!jump_has_arrived(JumpTarget::Row(10), &drifted, Some(500.0), true), "offset > 2px must keep settling");
+
+    // Near-bottom target clamped at max_scroll arrives when distance <= 2px and target row is visible.
+    let clamped = ViewportSnapshot { visible_range: 15..20, reading_row: 16, top_item: 15, top_offset_px: 120, following_tail: false };
+    assert!(jump_has_arrived(JumpTarget::Row(18), &clamped, Some(1.5), true));
+    assert!(!jump_has_arrived(JumpTarget::Row(18), &clamped, Some(5.0), true));
+    assert!(!jump_has_arrived(JumpTarget::Row(12), &clamped, Some(0.0), true), "invisible row must not count as clamped arrival");
+
+    // Tail jump arrives within ±2px of bottom once tail row is ready.
+    assert!(jump_has_arrived(JumpTarget::Tail, &clamped, Some(2.0), true));
+    assert!(!jump_has_arrived(JumpTarget::Tail, &clamped, Some(2.5), true));
+    assert!(!jump_has_arrived(JumpTarget::Tail, &clamped, Some(0.0), false));
+
+    // User wheel / drag / key input increments scroll_generation and sync checks generation == sent_gen.
+    let view_mod = include_str!("mod.rs");
+    assert!(view_mod.contains("generation == sent_gen && generation == self.scroll_generation"));
+    assert!(view_mod.contains("self.timeline_scroll.detach_follow()"), "DetachedByReader must put ListState in FollowMode::Normal");
+}
+
+#[test]
+fn local_row_ids_stay_monotonic_and_preserve_offset_during_streaming_without_server_id() {
+    let mut state = ChatState::new();
+    state.set_messages(vec![
+        ChatMessage::new(Role::User, "turn 1"),
+        ChatMessage::new(Role::Assistant, "turn 1 reply"),
+        ChatMessage::new(Role::User, "turn 2"),
+    ]);
+    state.push_text("long streaming reply\n".repeat(40).as_str());
+    let streaming_id = state.message_local_id(3).expect("local id for streaming row");
+    let mut scroll = loaded_scroll(&state);
+
+    // Anchor deep inside the streaming row (row 3, offset 320px), then grow text AND fold turn 1 simultaneously.
+    // With old RowKey::MessageText { role, len, hash }, text growth broke exact match and zeroed offset_in_item!
+    place_at(&scroll, 3, 320.0);
+    state.push_text("more streamed tokens");
+    assert_eq!(state.message_local_id(3), Some(streaming_id), "streaming push_text must keep stable local u64 ID");
+    state.toggle_turn_fold(0);
+    assert_eq!(scroll.sync_general(&state), SyncOutcome::Preserved);
+    assert_eq!(top(&scroll), (2, 320.0), "stable local ID must preserve offset_in_item across structural remap + text growth");
+
+    // History prefix prepend preserves existing local IDs for suffix messages.
+    let mut with_prefix = vec![ChatMessage::new(Role::System, "older history")];
+    with_prefix.extend(state.messages().iter().cloned());
+    state.set_messages(with_prefix);
+    assert_eq!(state.message_local_id(4), Some(streaming_id));
+
+    // Unrelated conversation allocates strictly greater monotonic IDs and resets to bottom.
+    let prev_max_id = (0..state.messages().len()).filter_map(|i| state.message_local_id(i)).max().unwrap();
+    state.set_messages(conversation(4, "brand new session"));
+    let new_min_id = (0..state.messages().len()).filter_map(|i| state.message_local_id(i)).min().unwrap();
+    assert!(new_min_id > prev_max_id, "local IDs must be strictly monotonic across sessions");
+    assert_eq!(scroll.sync_replace(&state), SyncOutcome::ResetToBottom);
 }
