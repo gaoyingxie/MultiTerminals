@@ -576,6 +576,11 @@ pub struct ContinuationRequest {
     pub source_agent: Option<String>,
     pub prompt: String,
     pub target_agent: AgentKind,
+    /// Working directory of the session being continued; the new session must
+    /// start in the same directory rather than the shell's selected project.
+    pub cwd: String,
+    /// Bot that owned the source thread, when continuing from a bot chat.
+    pub bot_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1091,6 +1096,8 @@ pub struct ChatWorkspace {
     pending_claude_rewind: Option<PendingClaudeRewind>,
     continuation: Option<ContinuationDialog>,
     continuation_target_agent: AgentKind,
+    continuation_source_cwd: String,
+    continuation_source_bot_id: Option<String>,
     resume_picker: Option<ResumePicker>,
     /// The `/resume` picker's filter field, its text, and the keyboard
     /// selection — the panel itself lives in [`resume`].
@@ -1382,6 +1389,8 @@ impl ChatWorkspace {
             pending_claude_rewind: None,
             continuation: None,
             continuation_target_agent: AgentKind::Pi,
+            continuation_source_cwd: String::new(),
+            continuation_source_bot_id: None,
             resume_picker: None,
             resume_filter,
             resume_query: String::new(),

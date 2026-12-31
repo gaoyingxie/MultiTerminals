@@ -642,6 +642,77 @@ fn closing_running_task_thread_archives_without_reviving_on_updates_or_restart()
 }
 
 #[test]
+fn closing_active_thread_never_falls_back_to_hidden_completed_task() {
+    let dir = temp_dir("close-fallback-hidden");
+    let svc = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+    let bot = svc
+        .create_bot(BotCreateInput {
+            name: "Fallback Bot".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let main_id = bot.main_session_id.clone().expect("main_session_id");
+    sync_worker(&svc, &bot.id, "wrk-done", "completed");
+    let completed_id = svc
+        .get_bot(&bot.id)
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.worker_id.as_deref() == Some("wrk-done"))
+        .expect("completed task synced")
+        .id
+        .clone();
+
+    // New chat created after the completed task, so it is the newest session.
+    let fresh = svc
+        .session_create(&bot.id, Some("Thread 5".to_string()), None)
+        .unwrap();
+    assert_eq!(
+        svc.get_bot(&bot.id).unwrap().active_session_id.as_deref(),
+        Some(fresh.id.as_str())
+    );
+    let after_delete = svc.session_delete(&bot.id, &fresh.id).unwrap();
+    assert_ne!(
+        after_delete.active_session_id.as_deref(),
+        Some(completed_id.as_str()),
+        "closing the active chat must not resurrect the hidden completed task"
+    );
+    assert_eq!(
+        after_delete.active_session_id.as_deref(),
+        Some(main_id.as_str()),
+        "fallback goes to Main when no other visible thread exists"
+    );
+
+    // Same rule when the active Task thread is removed because its worker was cancelled.
+    let visible_chat = svc
+        .session_create(&bot.id, Some("Visible chat".to_string()), None)
+        .unwrap();
+    sync_worker(&svc, &bot.id, "wrk-run", "running");
+    let running_id = svc
+        .get_bot(&bot.id)
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.worker_id.as_deref() == Some("wrk-run"))
+        .expect("running task synced")
+        .id
+        .clone();
+    svc.session_select(&bot.id, &running_id).unwrap();
+    sync_worker(&svc, &bot.id, "wrk-run", "cancelled");
+    let after_cancel = svc.get_bot(&bot.id).unwrap();
+    assert_ne!(
+        after_cancel.active_session_id.as_deref(),
+        Some(completed_id.as_str()),
+        "cancelling the active task must not reveal the hidden completed task"
+    );
+    assert_eq!(
+        after_cancel.active_session_id.as_deref(),
+        Some(visible_chat.id.as_str())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn http_thread_close_deletes_chat_and_finished_task_archives_live_task_and_rejects_main() {
     let dir = temp_dir("http-thread-close");
     let svc = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
@@ -884,6 +955,26 @@ fn reset_main_with_task_child_clears_stale_archived_active_and_resolves_stable_m
     let (_, _, reloaded_all) = reloaded.session_list(&bot.id, true).unwrap();
     assert!(reloaded_all.iter().any(|s| s.id == old_main_id && s.archived));
     assert!(reloaded_all.iter().any(|s| s.worker_id.as_deref() == Some("wrk-old-task")));
+}
+
+#[test]
+fn session_create_in_dir_pins_thread_cwd_and_ignores_blank() {
+    let dir = temp_dir("session-create-in-dir");
+    let svc = BotsService::new_for_test(dir.clone(), Arc::new(NoopRunner));
+    let bot = svc
+        .create_bot(BotCreateInput { name: "DirBot".to_string(), ..Default::default() })
+        .unwrap();
+
+    let pinned = svc
+        .session_create_in_dir(&bot.id, Some("Pinned".to_string()), None, Some("C:/work/project".to_string()))
+        .unwrap();
+    assert_eq!(pinned.cwd.as_deref(), Some("C:/work/project"));
+    assert_eq!(pinned.agent, bot.agent);
+
+    let blank = svc
+        .session_create_in_dir(&bot.id, Some("Blank".to_string()), None, Some("   ".to_string()))
+        .unwrap();
+    assert_eq!(blank.cwd, None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -548,7 +548,7 @@ impl AppView {
                 let _ = mt_core::orchestration::close_workers_for_session(session_id, stop_conv.as_deref());
             }
         }
-        let closed_in_chat = self.chat.update(cx, |c, cx| if allow_bot_main { c.close_archived_bot_session(session_id, cx) } else { c.close_session(session_id, cx) });
+        let closed_in_chat = self.chat.update(cx, |c, cx| if allow_bot_main { c.close_archived_bot_session(session_id, cx) } else { c.close_session_tab(session_id, cx) });
         let before = self.workspace.state.sessions.len();
         self.workspace.state.sessions.retain(|s| s.id != session_id);
         let removed_from_state = self.workspace.state.sessions.len() != before;

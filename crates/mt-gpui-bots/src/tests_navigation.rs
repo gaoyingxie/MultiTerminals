@@ -1077,6 +1077,76 @@ fn failed_worker_stopped_and_cli_thread_close_hide_from_all_surfaces_and_emit_cl
 
 
 #[test]
+fn opened_completed_task_tab_stays_visible_after_switching_away_until_closed() {
+    let mut state = state_with_task_thread("orch-wrk-done", "wrk-done");
+    let (main_id, task_id) = {
+        let bot = state
+            .snapshot
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "bot_alpha")
+            .unwrap();
+        let main = bot.main_session_id_resolved().unwrap().to_string();
+        if let Some(task) = bot.sessions.iter_mut().find(|s| s.id == "orch-wrk-done") {
+            task.worker_status = Some("completed".into());
+        }
+        bot.active_session_id = Some(main.clone());
+        (main, "orch-wrk-done".to_string())
+    };
+    assert!(
+        state.bot_tab_sessions().iter().all(|s| s.id != task_id),
+        "completed task stays hidden until the owner opens it"
+    );
+
+    // Opening it from History/sidebar reports it as the active session.
+    let mut opened = state.snapshot.clone();
+    opened
+        .bots
+        .iter_mut()
+        .find(|b| b.id == "bot_alpha")
+        .unwrap()
+        .active_session_id = Some(task_id.clone());
+    state.apply_snapshot_at(opened, NOW);
+    assert!(state.bot_tab_sessions().iter().any(|s| s.id == task_id));
+
+    // Switching to another tab must not make the opened tab disappear.
+    let mut back = state.snapshot.clone();
+    back.bots
+        .iter_mut()
+        .find(|b| b.id == "bot_alpha")
+        .unwrap()
+        .active_session_id = Some(main_id.clone());
+    state.apply_snapshot_at(back, NOW + 1);
+    assert!(
+        state.bot_tab_sessions().iter().any(|s| s.id == task_id),
+        "opened completed task tab must stay in the strip after switching away"
+    );
+    let proj = state.bot_projection("bot_alpha", NOW + 1).unwrap();
+    assert!(proj
+        .sidebar_threads
+        .iter()
+        .any(|t| t.session.id == task_id));
+    assert!(state.bot_tab_sessions().iter().any(|s| s.id == main_id));
+
+    // Closing (archiving) the task hides it and forgets the opened mark.
+    let mut closed = state.snapshot.clone();
+    let bot = closed
+        .bots
+        .iter_mut()
+        .find(|b| b.id == "bot_alpha")
+        .unwrap();
+    bot.sessions
+        .iter_mut()
+        .find(|s| s.id == task_id)
+        .unwrap()
+        .archived = true;
+    bot.active_session_id = Some(main_id.clone());
+    state.apply_snapshot_at(closed, NOW + 2);
+    assert!(state.bot_tab_sessions().iter().all(|s| s.id != task_id));
+    assert!(!state.opened_history_threads.contains(&task_id));
+}
+
+#[test]
 fn completed_task_stays_in_history_and_only_appears_in_sidebar_and_tabs_while_active() {
     let mut state = state_with_task_thread("orch-wrk-done", "wrk-done");
     let main_id = {
@@ -1186,4 +1256,48 @@ fn external_main_reset_snapshot_closes_old_main_and_opens_new_main_once() {
     assert_eq!(sidebar, vec![new_main.id.as_str()]);
     let history = state.bot_history_entries("bot_alpha", NOW + 10);
     assert!(history.iter().any(|e| e.thread_id == old_main && e.archived));
+}
+
+#[test]
+fn continuation_session_uses_source_cwd_and_sends_prompt() {
+    let (backend, mut state) = loaded();
+    let cwd = "C:/work/project-a".to_string();
+    drain(
+        &backend,
+        &mut state,
+        vec![BotsAction::CreateContinuationSession {
+            bot_id: "bot_alpha".into(),
+            title: Some("Continued work".into()),
+            agent: Some(mt_plugin_bots::types::BotAgent::Claude),
+            cwd: Some(cwd.clone()),
+            prompt: "handoff prompt".into(),
+        }],
+    );
+    assert!(state.error.is_none(), "{:?}", state.error);
+    let session = state
+        .selected_bot()
+        .unwrap()
+        .sessions
+        .iter()
+        .find(|s| s.title == "Continued work")
+        .expect("continuation thread")
+        .clone();
+    assert_eq!(session.cwd.as_deref(), Some(cwd.as_str()));
+    let ctx = state.thread_context("bot_alpha", &session.id).unwrap();
+    assert_eq!(ctx.cwd, cwd);
+    let events = state.take_events();
+    let prompt = events
+        .iter()
+        .find_map(|e| match e {
+            BotsViewEvent::ContinueInChat { session_id, text, .. } if session_id == &session.id => {
+                text.clone()
+            }
+            _ => None,
+        })
+        .expect("ContinueInChat carries the handoff prompt");
+    assert_eq!(prompt, "handoff prompt");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        BotsViewEvent::OpenBotChat { session_id, .. } if session_id == &session.id
+    )));
 }

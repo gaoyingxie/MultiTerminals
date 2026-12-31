@@ -376,6 +376,31 @@ impl BotsView {
         let action = self.state.reset_main_action(bot_id);
         self.dispatch(action, cx);
     }
+    /// "Continue in a new session" from a bot chat: create a new thread on the
+    /// same bot, pinned to `cwd`, and deliver the handoff prompt to it.
+    pub fn continue_in_new_session(
+        &mut self,
+        bot_id: &str,
+        agent: Option<BotAgent>,
+        cwd: Option<String>,
+        title: Option<String>,
+        prompt: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_bot_id.as_deref() != Some(bot_id) {
+            self.select_bot_and_load(bot_id, cx);
+        }
+        self.dispatch(
+            BotsAction::CreateContinuationSession {
+                bot_id: bot_id.to_string(),
+                title,
+                agent,
+                cwd,
+                prompt,
+            },
+            cx,
+        );
+    }
     pub fn chat_persona(&self, bot_id: &str) -> Option<BotChatPersona> { self.state.chat_persona(bot_id) }
     pub fn set_groups_sidebar(&mut self, groups: Entity<mt_gpui_groups::GroupsView>, cx: &mut Context<Self>) {
         self.groups_sidebar = Some(groups);

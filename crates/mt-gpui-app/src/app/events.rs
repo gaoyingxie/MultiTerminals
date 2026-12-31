@@ -2197,6 +2197,32 @@ impl AppView {
             self.chat.update(cx, |c, cx| c.open_fork_target(window, cx, &req.target, Some(req.title)));
         }
         for req in self.chat.update(cx, |c, _| c.take_continuation_requests()) {
+            let bot_id = req.bot_id.clone().filter(|bot_id| {
+                self.plugins
+                    .bots
+                    .read(cx, |v| v.state().snapshot.bots.iter().any(|b| &b.id == bot_id))
+                    .unwrap_or(false)
+            });
+            if let Some(bot_id) = bot_id {
+                let agent = match req.target_agent {
+                    AgentKind::Pi => mt_plugin_bots::types::BotAgent::Pi,
+                    AgentKind::Claude => mt_plugin_bots::types::BotAgent::Claude,
+                    AgentKind::Codex => mt_plugin_bots::types::BotAgent::Codex,
+                };
+                let cwd = Some(req.cwd.trim().to_string()).filter(|cwd| !cwd.is_empty());
+                self.plugins.bots.update(cx, |v, cx| {
+                    v.continue_in_new_session(
+                        &bot_id,
+                        Some(agent),
+                        cwd,
+                        Some(req.title.clone()),
+                        req.prompt.clone(),
+                        cx,
+                    );
+                });
+                mutated = true;
+                continue;
+            }
             self.chat.update(cx, |c, cx| c.open_continuation_request(window, cx, &req));
         }
         if let Some(quote) = self.pending_quote.take() {

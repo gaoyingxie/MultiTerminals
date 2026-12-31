@@ -3,7 +3,7 @@
 //! Bot UI surfaces read from [`BotThreadProjection`]:
 //! 1. Left sidebar (`panels.rs`): Task/Chat thread rows + unmirrored live workers.
 //! 2. Title-bar Bot thread tab strip (`workspace_bar.rs` + `thread_tab.rs`):
-//!    Main pinned leftmost, non-archived threads + active archived thread.
+//!    Main pinned leftmost, non-archived threads, opened history threads, and the active archived thread.
 //! 3. Right panel `Activity` (`right_panel.rs`): active live workers + open items.
 //! 4. Chat History picker (`state::bot_history_entries`): all visible threads.
 //!
@@ -16,7 +16,7 @@
 //! - Linked item deduplication (`bot_item_id` or `BotItemLinkKind::Worker`)
 //!   is defined once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use mt_gpui_theme::GraphiteTheme;
 use mt_plugin_bots::types::{
@@ -70,6 +70,10 @@ pub struct ProjectedBotThread {
     pub dot: ThreadDotKind,
     /// True when this thread is the bot's resolved active (non-cancelled) thread.
     pub is_active: bool,
+    /// True for completed/done Task threads and failed Task threads whose
+    /// linked item is already resolved: they stay tucked in the Chat History
+    /// picker unless active or kept open by the owner.
+    pub hidden_by_default: bool,
 }
 
 /// Right-panel `Working on` projection: live workers + deduplicated open items.
@@ -106,6 +110,7 @@ impl BotThreadProjection {
             &state.snapshot.items,
             &state.thread_activity,
             now_ms,
+            &state.opened_history_threads,
         ))
     }
 
@@ -116,6 +121,7 @@ impl BotThreadProjection {
         all_items: &[BotItem],
         thread_activity: &BTreeMap<String, ThreadActivity>,
         now_ms: u64,
+        opened_threads: &HashSet<String>,
     ) -> Self {
         let live_workers = filter_non_cancelled_workers(all_workers, &bot.id);
         let main_id = bot.main_session_id_resolved().map(str::to_string);
@@ -149,6 +155,7 @@ impl BotThreadProjection {
                     active_session_id.as_deref(),
                     session,
                     &live_workers,
+                    all_items,
                     thread_activity,
                 )
             })
@@ -156,11 +163,13 @@ impl BotThreadProjection {
 
         // 4. Sidebar & title-bar strip: Main (pinned) + non-archived manual Chats +
         //    running/waiting/failed Tasks + whichever history thread is currently active.
-        //    Completed/done Tasks stay tucked in the Chat History picker unless active.
+        //    Completed/done Tasks stay tucked in the Chat History picker unless active,
+        //    or once the owner has opened one (it stays open until closed) so switching
+        //    to another tab never makes a tab silently disappear.
         let show_in_strip = |t: &ProjectedBotThread| -> bool {
             t.is_main || t.is_active
-                || (!t.session.archived && !is_completed_task_thread(t)
-                    && !failed_task_has_resolved_item(&bot.id, &t.session, &live_workers, all_items))
+                || (!t.session.archived
+                    && (opened_threads.contains(&t.session.id) || !t.hidden_by_default))
         };
         let sidebar_threads: Vec<ProjectedBotThread> =
             all_visible.iter().filter(|t| show_in_strip(t)).cloned().collect();
@@ -172,7 +181,7 @@ impl BotThreadProjection {
             b.is_main
                 .cmp(&a.is_main)
                 .then_with(|| a.session.archived.cmp(&b.session.archived))
-                .then_with(|| is_completed_task_thread(a).cmp(&is_completed_task_thread(b)))
+                .then_with(|| a.hidden_by_default.cmp(&b.hidden_by_default))
                 .then_with(|| a.session.created_at.cmp(&b.session.created_at))
                 .then_with(|| a.session.id.cmp(&b.session.id))
         });
@@ -234,12 +243,23 @@ pub fn is_completed_worker_status(status: &str) -> bool {
     matches!(status.trim().to_ascii_lowercase().as_str(), "completed" | "done")
 }
 
-fn is_completed_task_thread(thread: &ProjectedBotThread) -> bool {
-    thread.is_task
-        && thread
-            .worker_status
-            .as_deref()
-            .is_some_and(is_completed_worker_status)
+fn hidden_by_default_task_thread(
+    bot_id: &str,
+    session: &BotSessionRecord,
+    is_task: bool,
+    worker_status: Option<&str>,
+    live_workers: &[BotWorker],
+    all_items: &[BotItem],
+) -> bool {
+    if !is_task {
+        return false;
+    }
+    if worker_status.is_some_and(is_completed_worker_status) {
+        return true;
+    }
+    session.source == BotSessionSource::Task
+        && worker_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("failed"))
+        && failed_task_has_resolved_item(bot_id, session, live_workers, all_items)
 }
 
 fn failed_task_has_resolved_item(
@@ -279,7 +299,7 @@ pub fn session_is_closable(bot: &BotRecord, session: &BotSessionRecord) -> bool 
 
 /// Active (non-archived, non-cancelled) sessions ordered with Main pinned leftmost.
 pub fn sorted_active_sessions(bot: &BotRecord) -> Vec<BotSessionRecord> {
-    BotThreadProjection::from_parts(bot, &[], &[], &BTreeMap::new(), 0)
+    BotThreadProjection::from_parts(bot, &[], &[], &BTreeMap::new(), 0, &HashSet::new())
         .sidebar_threads
         .into_iter()
         .map(|t| t.session)
@@ -539,6 +559,7 @@ fn project_thread(
     active_session_id: Option<&str>,
     session: &BotSessionRecord,
     live_workers: &[BotWorker],
+    all_items: &[BotItem],
     thread_activity: &BTreeMap<String, ThreadActivity>,
 ) -> ProjectedBotThread {
     let is_main = !session.archived && (is_main_id(main_id, session) || bot.is_main_session(&session.id) || bot.is_main_session(&session.session_id));
@@ -556,6 +577,14 @@ fn project_thread(
             .as_deref()
             .is_some_and(is_finished_worker_status);
     let is_active = active_session_id == Some(session.id.as_str());
+    let hidden_by_default = hidden_by_default_task_thread(
+        &bot.id,
+        session,
+        is_task,
+        worker_status.as_deref(),
+        live_workers,
+        all_items,
+    );
 
     ProjectedBotThread {
         session: session.clone(),
@@ -569,6 +598,7 @@ fn project_thread(
         worker_status,
         dot,
         is_active,
+        hidden_by_default,
     }
 }
 

@@ -157,12 +157,19 @@ impl ChatWorkspace {
             .map(|message| message.text.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let (agent, cwd, bot_id) = (
+            slot.state.agent,
+            slot.state.cwd.clone(),
+            slot.state.bot_id.clone(),
+        );
         let source = slot.state.continuation_source(
             self.selected_project_name.clone(),
             &mt_core::paths::home_dir(),
             captured,
         );
-        self.continuation_target_agent = slot.state.agent;
+        self.continuation_target_agent = agent;
+        self.continuation_source_cwd = cwd;
+        self.continuation_source_bot_id = bot_id;
         self.continuation = Some(ContinuationDialog::open(source));
         cx.notify();
     }
@@ -184,6 +191,8 @@ impl ChatWorkspace {
                 source_agent,
                 prompt,
                 target_agent,
+                cwd: self.continuation_source_cwd.clone(),
+                bot_id: self.continuation_source_bot_id.clone(),
             });
             self.continuation = None;
         }

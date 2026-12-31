@@ -366,12 +366,11 @@ impl ChatWorkspace {
     }
 
     /// Close one chat session by tab id (sidebar row close action).
+    /// Closing a background tab must not steal focus from the active tab.
     pub fn close_session(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(index) = self.session_index(tab_id) else { return false; };
         if self.sessions[index].bot_is_main { return false; }
-        self.active = index;
-        self.close_active_session(cx);
-        true
+        self.close_session_tab(tab_id, cx)
     }
 
     pub fn close_archived_bot_session(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
@@ -576,6 +575,10 @@ impl ChatWorkspace {
             slot.state.agent = request.target_agent;
             slot.state.title = request.title.clone();
             slot.state.title_auto = Some(false);
+            let cwd = request.cwd.trim();
+            if !cwd.is_empty() {
+                slot.state.cwd = cwd.to_string();
+            }
         }
         let Some(slot) = self.sessions.get(index) else {
             return;

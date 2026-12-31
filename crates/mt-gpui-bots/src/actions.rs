@@ -70,6 +70,9 @@ pub enum BotsAction {
     RunContinueInChat { bot_id: String, run_id: String, prompt: Option<String> },
 
     CreateSession { bot_id: String, title: Option<String>, agent: Option<BotAgent> },
+    /// Create a new bot thread in an explicit working directory and send it a
+    /// handoff prompt ("Continue in a new session" from a bot chat).
+    CreateContinuationSession { bot_id: String, title: Option<String>, agent: Option<BotAgent>, cwd: Option<String>, prompt: String },
     SelectSession { bot_id: String, session_id: String },
     DeleteSession { bot_id: String, session_id: String },
     ResetMainSession { bot_id: String },
@@ -159,6 +162,7 @@ impl BotsAction {
             A::RunTranscriptRead { .. } => "Read run transcript",
             A::RunContinueInChat { .. } => "Continue in chat",
             A::CreateSession { .. } => "Create thread",
+            A::CreateContinuationSession { .. } => "Continue in a new session",
             A::SelectSession { .. } => "Select thread",
             A::DeleteSession { .. } => "Delete thread",
             A::ResetMainSession { .. } => "Reset Main thread",
@@ -211,7 +215,7 @@ impl BotsAction {
             A::DeleteBot { bot_id, .. } | A::SetBotStatus { bot_id, .. } | A::LoadProfile { bot_id }
             | A::SaveProfile { bot_id, .. } | A::WriteProfileFile { bot_id, .. } | A::AppendMemory { bot_id, .. }
             | A::ListMemoryHistory { bot_id } | A::UndoMemorySnapshot { bot_id, .. }
-            | A::CreateSession { bot_id, .. } | A::SelectSession { bot_id, .. } | A::DeleteSession { bot_id, .. }
+            | A::CreateSession { bot_id, .. } | A::CreateContinuationSession { bot_id, .. } | A::SelectSession { bot_id, .. } | A::DeleteSession { bot_id, .. }
             | A::ResetMainSession { bot_id } | A::SessionUpdateConversation { bot_id, .. }
             | A::SessionUpdateTitle { bot_id, .. } | A::LoadMcp { bot_id } | A::McpDelete { bot_id, .. }
             | A::McpTest { bot_id, .. } | A::LoadSkills { bot_id } | A::SkillRead { bot_id, .. }
@@ -362,6 +366,7 @@ fn run_backend(svc: &Arc<BotsService>, action: &BotsAction) -> Result<ActionData
         A::RunTranscriptRead { bot_id, run_id, offset, limit } => svc.read_run_transcript(bot_id, run_id, *offset, *limit).map(|v| D::RunTranscript(Box::new(v))),
         A::RunContinueInChat { bot_id, run_id, prompt } => svc.continue_run_in_chat(bot_id, run_id, prompt.clone()).map(|v| D::ContinueInChat(Box::new(v))),
         A::CreateSession { bot_id, title, agent } => svc.session_create(bot_id, title.clone(), *agent).map(|v| D::Session(Box::new(v))),
+        A::CreateContinuationSession { bot_id, title, agent, cwd, .. } => svc.session_create_in_dir(bot_id, title.clone(), *agent, cwd.clone()).map(|v| D::Session(Box::new(v))),
         A::SelectSession { bot_id, session_id } => svc.session_select(bot_id, session_id).map(D::Bot),
         A::DeleteSession { bot_id, session_id } => svc.session_delete(bot_id, session_id).map(D::Bot),
         A::ResetMainSession { bot_id } => svc.session_reset_main(bot_id).map(|v| D::Session(Box::new(v))),
