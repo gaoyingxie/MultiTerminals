@@ -39,6 +39,7 @@ impl ChatView {
         .child(label(theme.type_scale.micro, theme.fg_faint.to_hsla(), if open { "Hide" } else { "Show" }).flex_none())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.state.toggle_reasoning(primary_index);
+            if let Some(row) = this.state.display_row_for_message(primary_index) { let _ = this.timeline_scroll.remeasure_row(row); }
             cx.notify();
         }));
 

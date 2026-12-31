@@ -44,6 +44,7 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
+use gpui_component::scroll::ScrollableElement;
 use mt_gpui_theme::GraphiteTheme;
 
 use crate::model::approval::TuiPermissionPrompt;
@@ -115,7 +116,7 @@ pub struct ChatView {
     pub(super) row_highlight_sig: HashMap<(usize, usize), u64>,
     cached_questions_rev: u64,
     cached_questions: Vec<question_rail::QuestionRow>,
-    pub(super) timeline_height: Rc<Cell<f32>>,
+    pub(super) timeline_size: Rc<Cell<(f32, f32)>>,
     pub(super) rail_active: Option<usize>,
     pub(super) rail_hover: Option<usize>,
     pub(super) row_hover: Option<usize>,
@@ -181,6 +182,7 @@ impl ChatView {
                 InputEvent::Change => {
                     let query = input.read(cx).value().to_string();
                     this.state.set_find_query(&query);
+                    this.timeline_scroll.remeasure_all();
                     if let Some(row) = this.state.find().current_row() { this.reveal_find_row(row); }
                     cx.notify();
                 }
@@ -239,7 +241,7 @@ impl ChatView {
             row_highlight_sig: HashMap::new(),
             cached_questions_rev: 0,
             cached_questions: Vec::new(),
-            timeline_height: Rc::new(Cell::new(0.0)),
+            timeline_size: Rc::new(Cell::new((0.0, 0.0))),
             rail_active: None,
             rail_hover: None,
             row_hover: None,
@@ -308,8 +310,8 @@ impl ChatView {
     pub fn toggle_task_dock(&mut self, cx: &mut Context<Self>) { self.state.toggle_task_dock(); cx.notify(); }
     pub fn close_subagent_sheet(&mut self, cx: &mut Context<Self>) { self.state.close_subagent_sheet(); cx.notify(); }
     pub fn set_theme(&mut self, theme: GraphiteTheme, cx: &mut Context<Self>) { self.theme = theme; cx.notify(); }
-    pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) { self.state.toggle_code_wrap(); cx.notify(); }
-    pub fn toggle_visual_source(&mut self, cx: &mut Context<Self>) { self.state.toggle_visual_source(); cx.notify(); }
+    pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) { self.state.toggle_code_wrap(); self.timeline_scroll.remeasure_all(); cx.notify(); }
+    pub fn toggle_visual_source(&mut self, cx: &mut Context<Self>) { self.state.toggle_visual_source(); self.timeline_scroll.remeasure_all(); cx.notify(); }
     pub fn set_read_only(&mut self, on: bool, cx: &mut Context<Self>) { if self.state.is_read_only() != on { self.state.set_read_only(on); cx.notify(); } }
     pub fn set_approval(&mut self, prompt: Option<TuiPermissionPrompt>, cx: &mut Context<Self>) { self.state.set_approval(prompt); cx.notify(); }
     pub fn clear_approval(&mut self, cx: &mut Context<Self>) { self.state.set_approval(None); cx.notify(); }
@@ -610,13 +612,13 @@ impl ChatView {
 
     pub fn set_chat_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
         let normalized = width.filter(|w| w.is_finite() && *w > 0.0);
-        if self.chat_width != normalized { self.chat_width = normalized; cx.notify(); }
+        if self.chat_width != normalized { self.chat_width = normalized; self.timeline_scroll.remeasure_all(); cx.notify(); }
     }
 
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         if !zoom.is_finite() || zoom <= 0.0 { return; }
         let clamped = zoom.clamp(0.6, 2.5);
-        if (self.zoom - clamped).abs() >= 0.001 { self.zoom = clamped; cx.notify(); }
+        if (self.zoom - clamped).abs() >= 0.001 { self.zoom = clamped; self.timeline_scroll.remeasure_all(); cx.notify(); }
     }
 
     pub fn set_composer_controls(&mut self, controls: ComposerControls, cx: &mut Context<Self>) {
@@ -663,7 +665,7 @@ impl ChatView {
     }
 
     pub fn collapse_tool_expansions(&mut self, cx: &mut Context<Self>) {
-        if self.state.clear_tool_folds() { self.timeline_scroll.handle().remeasure(); cx.notify(); }
+        if self.state.clear_tool_folds() { self.timeline_scroll.remeasure_all(); cx.notify(); }
     }
 
     fn apply_scroll_outcome(&mut self, outcome: timeline_scroll::SyncOutcome) {
@@ -813,11 +815,13 @@ impl ChatView {
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.close_find();
         self.find_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.timeline_scroll.remeasure_all();
         cx.notify();
     }
 
     pub fn set_find_query(&mut self, query: &str, cx: &mut Context<Self>) {
         self.state.set_find_query(query);
+        self.timeline_scroll.remeasure_all();
         if let Some(row) = self.state.find().current_row() { self.reveal_find_row(row); }
         cx.notify();
     }
@@ -933,7 +937,7 @@ impl Render for ChatView {
                     if this.state.is_pinned_to_bottom() != pinned {
                         if pinned { this.state.back_to_bottom(); } else { this.state.set_pinned_to_bottom(false); }
                     }
-                    let height = this.timeline_height.get();
+                    let height = this.timeline_size.get().1;
                     let model = question_rail::rail_model(this.display_questions(), height);
                     this.rail_active = question_rail::active_mark(&model.marks, &visible, pinned);
                     if !this.selection.is_empty() || this.state.selection_quote().is_some() {
@@ -954,28 +958,31 @@ impl Render for ChatView {
             startup_card::render_empty_chat_state(self, &theme, cx)
         } else {
             let weak = view.clone();
-            let list = gpui::list(list_state, move |ix, window, cx| {
+            let list = gpui::list(list_state.clone(), move |ix, window, cx| {
                 weak.upgrade()
                     .map(|e| e.update(cx, |this, cx| this.render_display_row(ix, window, cx)))
                     .unwrap_or_else(|| div().into_any_element())
             })
             .flex_1()
             .min_h_0();
-            let height = self.timeline_height.get();
+            let height = self.timeline_size.get().1;
             let model = question_rail::rail_model(self.display_questions(), height);
             let computed = question_rail::active_mark(&model.marks, &self.visible_range, self.state.is_pinned_to_bottom());
             let rail = self.render_question_rail(&model.marks, self.rail_active.or(computed), cx);
-            let (height_store, weak_height) = (self.timeline_height.clone(), view.clone());
+            let overlay = self.render_timeline_overlay(cx);
+            let (size_store, weak_height, list_for_canvas) = (self.timeline_size.clone(), view.clone(), list_state.clone());
             div()
                 .relative().flex_1().min_h_0().flex().flex_col()
+                .child(list)
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let h = f32::from(bounds.size.height);
-                            let prev = height_store.get();
-                            if (prev - h).abs() > 0.5 {
-                                height_store.set(h);
-                                if question_rail::rail_fit(prev) != question_rail::rail_fit(h) {
+                            let (w, h) = (f32::from(list_for_canvas.viewport_bounds().size.width), f32::from(bounds.size.height));
+                            let (prev_w, prev_h) = size_store.get();
+                            if w > 0.0 && prev_w != w { timeline_scroll::TimelineScroll::apply_height_hints(&list_for_canvas); }
+                            if prev_w != w || (prev_h - h).abs() > 0.5 {
+                                size_store.set((w, h));
+                                if question_rail::rail_fit(prev_h) != question_rail::rail_fit(h) {
                                     let weak = weak_height.clone();
                                     window.defer(cx, move |_, cx| {
                                         if let Some(e) = weak.upgrade() { e.update(cx, |_, cx| cx.notify()); }
@@ -987,8 +994,9 @@ impl Render for ChatView {
                     )
                     .absolute().top(px(0.)).left(px(0.)).size_full(),
                 )
-                .child(list)
+                .vertical_scrollbar(&list_state)
                 .children(rail)
+                .children(overlay)
                 .into_any_element()
         };
 
@@ -1012,7 +1020,7 @@ impl Render for ChatView {
         let composer = self.render_composer(cx);
         let sheet = self.state.subagent_detail().map(|d| self.render_subagent_sheet(d, cx));
         let find_bar = self.state.find().is_open().then(|| wrap_centered(self.render_find_bar(cx)));
-        let status_bars = wrap_centered(self.render_status_bars(cx));
+        let status_bars = self.render_status_bars(cx).map(&wrap_centered);
 
         let mut root = div()
             .relative().size_full().flex().flex_col()
@@ -1024,7 +1032,7 @@ impl Render for ChatView {
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseUpEvent, w, cx| this.schedule_selection_sync(w, cx)))
             .children(header)
             .children(find_bar)
-            .child(status_bars)
+            .children(status_bars)
             .child(timeline)
             .children(approval)
             .children(queue_panel)

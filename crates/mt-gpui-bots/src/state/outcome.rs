@@ -164,14 +164,9 @@ impl BotsUiState {
                     }
                 } else if let BotsAction::CreateContinuationSession { prompt, .. } = &outcome.action {
                     self.notice = Some(format!("Continued in new thread: {}", session.title));
-                    // ContinueInChat carries the handoff prompt into the launch;
-                    // OpenBotChat then keeps it (its handler reuses a pending
-                    // request for the same bot/thread).
+                    // ContinueInChat carries the handoff prompt; OpenBotChat reuses the pending request.
                     self.events_out.push(BotsViewEvent::ContinueInChat {
-                        bot_id: session.bot_id.clone(),
-                        session_id: session.id.clone(),
-                        run_id: String::new(),
-                        text: Some(prompt.clone()),
+                        bot_id: session.bot_id.clone(), session_id: session.id.clone(), run_id: String::new(), text: Some(prompt.clone()),
                     });
                 } else {
                     self.notice = Some(format!("Thread created: {}", session.title));

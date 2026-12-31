@@ -100,14 +100,8 @@ fn row_key(row: &DisplayRow, timeline: &[TimelineItem], messages: &[ChatMessage]
     }
 }
 
-fn row_keys(
-    rows: &[DisplayRow],
-    timeline: &[TimelineItem],
-    messages: &[ChatMessage],
-) -> Vec<RowKey> {
-    rows.iter()
-        .map(|row| row_key(row, timeline, messages))
-        .collect()
+fn row_keys(rows: &[DisplayRow], timeline: &[TimelineItem], messages: &[ChatMessage]) -> Vec<RowKey> {
+    rows.iter().map(|row| row_key(row, timeline, messages)).collect()
 }
 
 fn rows_related(old_keys: &[RowKey], new_keys: &[RowKey]) -> bool {
@@ -264,31 +258,28 @@ impl TimelineScroll {
     }
 
     fn refresh_keys_from(&mut self, state: &ChatState, from: usize) {
-        let rows = state.display_rows();
-        let keys = row_keys(
-            &rows[from..],
-            state.timeline(),
-            state.messages(),
-        );
+        let keys = row_keys(&state.display_rows()[from..], state.timeline(), state.messages());
         self.keys.truncate(from);
         self.keys.extend(keys);
     }
 
     fn following_outcome(&self) -> SyncOutcome {
-        if self.list.is_following_tail() {
-            SyncOutcome::Following
-        } else {
-            SyncOutcome::Preserved
-        }
+        if self.list.is_following_tail() { SyncOutcome::Following } else { SyncOutcome::Preserved }
     }
 
-    /// Streaming text delta: same row structure only remeasures the tail row.
+    pub fn apply_height_hints(list: &ListState) {
+        let _ = list.clone().with_uniform_item_height(px(ROW_HEIGHT_HINT));
+    }
+
+    pub fn remeasure_all(&self) { self.list.remeasure(); }
+
     pub fn remeasure_row(&self, row: usize) -> Option<std::ops::Range<usize>> {
         let range = (row < self.len).then_some(row..row + 1)?;
         self.list.remeasure_items(range.clone());
         Some(range)
     }
 
+    /// Streaming text delta: same row structure only remeasures the tail row.
     pub fn sync_streaming(&mut self, state: &ChatState) -> SyncOutcome {
         let rows = state.display_rows();
         if self.len == rows.len() && self.rows.as_slice() == rows {
@@ -366,47 +357,27 @@ impl TimelineScroll {
 
     fn apply_structural(&mut self, rows: &[DisplayRow], keys: Vec<RowKey>) -> SyncOutcome {
         let new_len = rows.len();
-        if new_len == 0 {
-            self.reset_bottom(rows, keys);
-            return SyncOutcome::ResetToBottom;
-        }
-        if self.len == 0 {
+        if new_len == 0 || self.len == 0 {
             self.reset_bottom(rows, keys);
             return SyncOutcome::ResetToBottom;
         }
         let anchor = capture(&self.list);
+        if new_len > self.len && self.rows.as_slice() == &rows[..self.len] && self.keys.as_slice() == &keys[..self.len] {
+            self.list.splice(self.len..self.len, new_len - self.len);
+            Self::apply_height_hints(&self.list);
+            self.store(rows, keys);
+            return if anchor.following { SyncOutcome::Following } else { SyncOutcome::Preserved };
+        }
         if anchor.following {
-            if new_len > self.len
-                && self.rows.as_slice() == &rows[..self.len]
-                && self.keys.as_slice() == &keys[..self.len]
-            {
-                self.list.splice(self.len..self.len, new_len - self.len);
-            } else {
-                self.reset_items(new_len);
-                self.list.set_follow_mode(FollowMode::Tail);
-            }
+            self.reset_items(new_len);
+            self.list.set_follow_mode(FollowMode::Tail);
             self.store(rows, keys);
             return SyncOutcome::Following;
         }
-        if new_len > self.len
-            && self.rows.as_slice() == &rows[..self.len]
-            && self.keys.as_slice() == &keys[..self.len]
-        {
-            self.list.splice(self.len..self.len, new_len - self.len);
-            self.store(rows, keys);
-            return SyncOutcome::Preserved;
-        }
         let new_row = remap_row(&self.keys, &keys, anchor.row);
         self.reset_items(new_len);
-        let offset = if anchor.offset.is_finite() {
-            anchor.offset.max(0.0)
-        } else {
-            0.0
-        };
-        self.list.scroll_to(ListOffset {
-            item_ix: new_row.min(new_len),
-            offset_in_item: px(offset),
-        });
+        let offset = if anchor.offset.is_finite() { anchor.offset.max(0.0) } else { 0.0 };
+        self.list.scroll_to(ListOffset { item_ix: new_row.min(new_len), offset_in_item: px(offset) });
         self.store(rows, keys);
         SyncOutcome::Preserved
     }

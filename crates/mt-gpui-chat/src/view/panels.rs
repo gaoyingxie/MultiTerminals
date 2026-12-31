@@ -2,7 +2,7 @@
 //! background subagents strip, task dock and permission approval bar.
 
 use gpui::prelude::*;
-use gpui::{div, px, relative, AnyElement, ClickEvent, Context, ElementId, SharedString, Window};
+use gpui::{div, px, relative, AnyElement, ClickEvent, Context, ElementId, FontWeight, SharedString, Window};
 use gpui_component::input::Textarea;
 use gpui_component::{Icon, IconName, Sizable};
 use mt_gpui_theme::GraphiteTheme;
@@ -59,13 +59,13 @@ impl ChatView {
             .child(icon_button(
                 theme, "chat-code-wrap", Icon::new(IconName::ALargeSmall),
                 if wrap_on { "Code wrap: on" } else { "Code wrap: off" }, wrap_on, cx,
-                |this, _, _, cx| { this.state.toggle_code_wrap(); cx.notify(); },
+                |this, _, _, cx| this.toggle_code_wrap(cx),
             ))
             .child(icon_button(
                 theme, "chat-visual-source",
                 Icon::new(if visual_src { IconName::Eye } else { IconName::EyeOff }),
                 if visual_src { "Showing HTML source" } else { "Show HTML source" }, visual_src, cx,
-                |this, _, _, cx| { this.state.toggle_visual_source(); cx.notify(); },
+                |this, _, _, cx| this.toggle_visual_source(cx),
             ));
 
         div()
@@ -134,64 +134,75 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn render_status_bars(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_status_bars(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (following, closed) = (self.state.following_terminal(), self.state.connection_closed());
+        if !following && !closed { return None; }
         let theme = self.theme;
         let mut column = v_stack(4.).flex_none();
+        if following {
+            let weak = cx.entity().downgrade();
+            column = column.child(Callout::new(theme, Tone::Accent, "Following terminal").action(
+                Button::new(theme, "chat-open-terminal", "Open terminal").ghost().sm().on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::OpenTerminal));
+                }),
+            ));
+        }
+        if closed {
+            let weak = cx.entity().downgrade();
+            column = column.child(Callout::new(theme, Tone::Warn, "Chat connection closed; the transcript is still readable").action(
+                Button::new(theme, "chat-reopen-connection", "Reopen").primary().sm().on_click(move |_, _, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::Reopen));
+                }),
+            ));
+        }
+        Some(column.into_any_element())
+    }
 
-        if self.state.following_terminal() {
-            let weak = cx.entity().downgrade();
-            column = column.child(
-                Callout::new(theme, Tone::Accent, "Following terminal").action(
-                    Button::new(theme, "chat-open-terminal", "Open terminal").ghost().sm().on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::OpenTerminal));
-                    }),
-                ),
-            );
-        }
-        if self.state.connection_closed() {
-            let weak = cx.entity().downgrade();
-            column = column.child(
-                Callout::new(theme, Tone::Warn, "Chat connection closed; the transcript is still readable").action(
-                    Button::new(theme, "chat-reopen-connection", "Reopen").primary().sm().on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |_, cx| cx.emit(ChatViewEvent::Reopen));
-                    }),
-                ),
-            );
-        }
-        if self.state.new_messages() > 0 || !self.state.is_pinned_to_bottom() {
-            let count = self.state.new_messages();
-            let text = if count > 0 { format!("Back to bottom ({count} new messages)") } else { "Back to bottom".to_string() };
-            let weak = cx.entity().downgrade();
-            column = column.child(
-                div().flex().flex_row().justify_center().px(px(12.)).py(px(4.)).child(
-                    Button::new(theme, "chat-back-to-bottom", text).sm().on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.state.back_to_bottom(); this.rail_active = None; this.timeline_scroll.follow_tail(); cx.notify();
-                        });
-                    }),
-                ),
-            );
-        }
-        let auto_jump = if self.state.jump_target().is_none() && !self.state.is_pinned_to_bottom() {
+    pub(super) fn render_timeline_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let show_back = self.state.new_messages() > 0 || !self.state.is_pinned_to_bottom();
+        let jump_target = self.state.jump_target().or_else(|| {
+            if self.state.is_pinned_to_bottom() { return None; }
             let visible_range = self.visible_range.clone();
             question_rail::next_question_after_reading(self.display_questions(), &visible_range)
-        } else {
-            None
-        };
-        if let Some(target) = self.state.jump_target().or(auto_jump) {
-            let weak = cx.entity().downgrade();
-            column = column.child(
-                div().flex().flex_row().justify_center().px(px(12.)).py(px(4.)).child(
-                    Button::new(theme, "chat-jump-question", "Jump to this question").ghost().sm().on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.state.set_pinned_to_bottom(false); this.rail_active = Some(target);
-                            this.timeline_scroll.jump_to_row(target); cx.notify();
-                        });
-                    }),
-                ),
+        });
+        if !show_back && jump_target.is_none() { return None; }
+        let (theme, hover_bg) = (self.theme, self.theme.row_hover.to_hsla());
+        let mut row = div()
+            .absolute().left_0().right_0().bottom(px(12.))
+            .flex().flex_row().justify_center().gap(px(6.));
+        if show_back {
+            let count = self.state.new_messages();
+            let text = if count > 0 { format!("Back to bottom ({count} new messages)") } else { "Back to bottom".to_string() };
+            row = row.child(
+                h_stack(5.)
+                    .id("chat-back-to-bottom")
+                    .flex_none().h(px(26.)).px(px(12.)).rounded_full()
+                    .border_1().border_color(theme.rule_strong.to_hsla()).bg(theme.surface.to_hsla()).shadow_md()
+                    .text_size(px(theme.type_scale.small)).font_weight(FontWeight::MEDIUM).text_color(theme.fg.to_hsla())
+                    .cursor_pointer().hover(move |s| s.bg(hover_bg))
+                    .child(Icon::new(IconName::ArrowDown).with_size(px(ICON_SM)).text_color(theme.fg_dim.to_hsla()))
+                    .child(text)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.state.back_to_bottom();
+                        this.rail_active = None;
+                        this.timeline_scroll.follow_tail();
+                        cx.notify();
+                    })),
             );
         }
-        column.into_any_element()
+        if let Some(target) = jump_target {
+            row = row.child(
+                h_stack(4.)
+                    .id("chat-jump-question")
+                    .flex_none().h(px(26.)).px(px(10.)).rounded_full()
+                    .border_1().border_color(theme.rule.to_hsla()).bg(theme.surface.to_hsla()).shadow_sm()
+                    .text_size(px(theme.type_scale.small)).text_color(theme.fg_dim.to_hsla())
+                    .cursor_pointer().hover(move |s| s.bg(hover_bg))
+                    .child("Jump to this question")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.jump_to_question(target, cx))),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     pub(super) fn render_background_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -4,139 +4,62 @@
 
 use crate::*;
 
-/// `(bot_id, worker_id)` pairs whose linked item already reached a terminal
-/// status; failed Task threads for these stay tucked in History by default.
+/// `(bot_id, worker_id)` pairs whose linked item reached a terminal status.
 fn resolved_item_workers(items: &[BotItem]) -> HashSet<(String, String)> {
-    items
-        .iter()
-        .filter(|item| item.status.is_terminal())
-        .flat_map(|item| {
-            item.links
-                .iter()
-                .filter(|link| link.kind == BotItemLinkKind::Worker)
-                .map(move |link| (item.bot_id.clone(), link.r#ref.clone()))
-        })
-        .collect()
+    items.iter().filter(|item| item.status.is_terminal()).flat_map(|item| {
+        item.links.iter().filter(|l| l.kind == BotItemLinkKind::Worker).map(move |l| (item.bot_id.clone(), l.r#ref.clone()))
+    }).collect()
 }
 
-/// True when a thread is not eligible to become the active tab on its own:
-/// archived/cancelled threads, completed/done Task threads, and failed Task
-/// threads whose linked item already resolved.
-fn hidden_history_thread(
-    bot: &BotRecord,
-    session: &BotSessionRecord,
-    resolved_workers: &HashSet<(String, String)>,
-) -> bool {
-    if session.archived || session.is_cancelled_task() {
-        return true;
-    }
-    let is_task = session.source == BotSessionSource::Task || session.worker_status.is_some();
-    if !is_task {
-        return false;
-    }
-    match session
-        .worker_status
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+/// True when a thread should not become the active tab on its own (archived/cancelled,
+/// completed/done Task, or failed Task whose linked item already resolved).
+fn hidden_history_thread(bot: &BotRecord, session: &BotSessionRecord, resolved_workers: &HashSet<(String, String)>) -> bool {
+    if session.archived || session.is_cancelled_task() { return true; }
+    if session.source != BotSessionSource::Task && session.worker_status.is_none() { return false; }
+    match session.worker_status.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("completed" | "done") => true,
-        Some("failed") => session.worker_id.as_deref().is_some_and(|worker_id| {
-            resolved_workers.contains(&(bot.id.clone(), worker_id.to_string()))
-        }),
+        Some("failed") => session.worker_id.as_deref().is_some_and(|wid| resolved_workers.contains(&(bot.id.clone(), wid.to_string()))),
         _ => false,
     }
 }
 
-/// Pick the session that takes focus when the active thread is closed: the
-/// newest thread that is actually shown in the sidebar/tab strip, else Main.
-/// Never returns a hidden History-only thread, or closing one tab would make
-/// that hidden tab pop back into the strip.
-fn fallback_active_session_id(
-    bot: &BotRecord,
-    resolved_workers: &HashSet<(String, String)>,
-) -> Option<String> {
-    bot.sessions
-        .iter()
-        .rev()
-        .find(|session| !hidden_history_thread(bot, session, resolved_workers))
-        .map(|session| session.id.clone())
+/// Pick the fallback active session when the active thread closes: newest visible thread, else Main.
+fn fallback_active_session_id(bot: &BotRecord, resolved_workers: &HashSet<(String, String)>) -> Option<String> {
+    bot.sessions.iter().rev()
+        .find(|s| !hidden_history_thread(bot, s, resolved_workers))
+        .map(|s| s.id.clone())
         .or_else(|| bot.main_session_id_resolved().map(str::to_string))
 }
 
 impl BotsService {
-    pub fn session_create(
-        &self,
-        bot_id: &str,
-        title: Option<String>,
-        agent: Option<BotAgent>,
-    ) -> Result<BotSessionRecord, String> {
+    pub fn session_create(&self, bot_id: &str, title: Option<String>, agent: Option<BotAgent>) -> Result<BotSessionRecord, String> {
         self.session_create_in_dir(bot_id, title, agent, None)
     }
 
-    /// Create a chat thread pinned to an explicit working directory (used by
-    /// "Continue in a new session" so the new thread stays in the source
-    /// thread's directory instead of falling back to the bot home).
-    pub fn session_create_in_dir(
-        &self,
-        bot_id: &str,
-        title: Option<String>,
-        agent: Option<BotAgent>,
-        cwd: Option<String>,
-    ) -> Result<BotSessionRecord, String> {
+    /// Create a chat thread pinned to an explicit working directory.
+    pub fn session_create_in_dir(&self, bot_id: &str, title: Option<String>, agent: Option<BotAgent>, cwd: Option<String>) -> Result<BotSessionRecord, String> {
         let now = now_ms();
         let session = {
             let mut inner = self.inner.lock_or_recover();
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
-
-            // A thread is pinned to one agent from the moment it is created:
-            // the bot's agent is only the default, so switching the bot later
-            // (or picking a different CLI for this one chat) leaves older
-            // threads on the agent whose transcript they actually hold.
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
+            // A thread is pinned to one agent from creation so switching the bot's default later leaves existing transcripts intact.
             let agent = agent.unwrap_or(bot.agent);
             let sess_id = mt_host::mint_id("bsess");
-            let named_title = title
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
-            let resolved_title = named_title
-                .clone()
-                .unwrap_or_else(|| format!("Thread {}", bot.sessions.len() + 1));
-            let cwd = cwd
-                .map(|c| c.trim().to_string())
-                .filter(|c| !c.is_empty());
-
+            let named_title = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+            let resolved_title = named_title.clone().unwrap_or_else(|| format!("Thread {}", bot.sessions.len() + 1));
+            let cwd = cwd.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
             let record = BotSessionRecord {
-                id: sess_id.clone(),
-                bot_id: bot.id.clone(),
-                title: resolved_title,
-                title_auto: named_title.map(|_| false),
-                agent,
-                session_id: sess_id.clone(),
-                created_at: now,
-                updated_at: now,
-                source: BotSessionSource::Chat,
-                automation_id: None,
-                archived: false,
-                worker_id: None,
-                worker_status: None,
-                parent_session_id: None,
-                worktree_path: None,
-                cwd,
-                extra: serde_json::Map::new(),
+                id: sess_id.clone(), bot_id: bot.id.clone(), title: resolved_title, title_auto: named_title.map(|_| false),
+                agent, session_id: sess_id.clone(), created_at: now, updated_at: now, source: BotSessionSource::Chat,
+                automation_id: None, archived: false, worker_id: None, worker_status: None,
+                parent_session_id: None, worktree_path: None, cwd, extra: serde_json::Map::new(),
             };
             bot.sessions.push(record.clone());
             bot.active_session_id = Some(sess_id);
             bot.updated_at = now;
-
             self.persist_registry_locked(&inner)?;
             record
         };
-
         self.emit_changed("session_created");
         Ok(session)
     }
@@ -144,19 +67,9 @@ impl BotsService {
     pub fn session_select(&self, bot_id: &str, session_id: &str) -> Result<BotRecord, String> {
         let (updated, changed) = {
             let mut inner = self.inner.lock_or_recover();
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
-
-            let found = bot
-                .sessions
-                .iter()
-                .find(|s| s.id == session_id || s.session_id == session_id)
-                .map(|s| s.id.clone())
-                .ok_or_else(|| format!("session not found on bot {bot_id}: {session_id}"))?;
-
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
+            let found = bot.sessions.iter().find(|s| s.id == session_id || s.session_id == session_id)
+                .map(|s| s.id.clone()).ok_or_else(|| format!("session not found on bot {bot_id}: {session_id}"))?;
             if bot.active_session_id.as_deref() == Some(found.as_str()) {
                 (bot.clone(), false)
             } else {
@@ -166,35 +79,18 @@ impl BotsService {
                 (cloned, true)
             }
         };
-
-        if changed {
-            self.emit_changed("session_selected");
-        }
+        if changed { self.emit_changed("session_selected"); }
         Ok(updated)
     }
 
-    pub fn session_update_conversation(
-        &self,
-        bot_id: &str,
-        session_id: &str,
-        conversation_id: &str,
-    ) -> Result<BotRecord, String> {
+    pub fn session_update_conversation(&self, bot_id: &str, session_id: &str, conversation_id: &str) -> Result<BotRecord, String> {
         let trimmed = conversation_id.trim();
-        if trimmed.is_empty() {
-            return Err("conversationId must not be empty".to_string());
-        }
+        if trimmed.is_empty() { return Err("conversationId must not be empty".to_string()); }
         let now = now_ms();
         let (updated, changed) = {
             let mut inner = self.inner.lock_or_recover();
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
-            let sess = bot
-                .sessions
-                .iter_mut()
-                .find(|s| s.id == session_id || s.session_id == session_id)
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
+            let sess = bot.sessions.iter_mut().find(|s| s.id == session_id || s.session_id == session_id)
                 .ok_or_else(|| format!("session not found on bot {bot_id}: {session_id}"))?;
             if sess.session_id == trimmed {
                 (bot.clone(), false)
@@ -207,9 +103,7 @@ impl BotsService {
                 (cloned, true)
             }
         };
-        if changed {
-            self.emit_changed("session_updated");
-        }
+        if changed { self.emit_changed("session_updated"); }
         Ok(updated)
     }
 
@@ -222,40 +116,19 @@ impl BotsService {
     ///
     /// Naming a thread is not activity: `updated_at` stays put so the sidebar's
     /// newest-first order does not jump while a turn is finishing.
-    pub fn session_update_title(
-        &self,
-        bot_id: &str,
-        session_id: &str,
-        title: &str,
-        auto: bool,
-    ) -> Result<BotRecord, String> {
+    pub fn session_update_title(&self, bot_id: &str, session_id: &str, title: &str, auto: bool) -> Result<BotRecord, String> {
         let trimmed: String = title.trim().chars().take(120).collect();
-        if trimmed.is_empty() {
-            return Err("title must not be empty".to_string());
-        }
+        if trimmed.is_empty() { return Err("title must not be empty".to_string()); }
         let next_auto = Some(auto);
         let (updated, changed) = {
             let mut inner = self.inner.lock_or_recover();
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
             let is_main = bot.is_main_session(session_id);
-            let sess = bot
-                .sessions
-                .iter_mut()
-                .find(|s| s.id == session_id || s.session_id == session_id)
+            let sess = bot.sessions.iter_mut().find(|s| s.id == session_id || s.session_id == session_id)
                 .ok_or_else(|| format!("session not found on bot {bot_id}: {session_id}"))?;
             if is_main && !trimmed.eq_ignore_ascii_case("main") {
-                if auto {
-                    (bot.clone(), false)
-                } else {
-                    return Err("Main thread title is fixed to \"Main\"".to_string());
-                }
-            } else if (auto && (is_main || sess.title_auto == Some(false)))
-                || (sess.title == trimmed && sess.title_auto == next_auto)
-            {
+                if auto { (bot.clone(), false) } else { return Err("Main thread title is fixed to \"Main\"".to_string()); }
+            } else if (auto && (is_main || sess.title_auto == Some(false))) || (sess.title == trimmed && sess.title_auto == next_auto) {
                 (bot.clone(), false)
             } else {
                 sess.title = if is_main { "Main".to_string() } else { trimmed };
@@ -265,9 +138,7 @@ impl BotsService {
                 (cloned, true)
             }
         };
-        if changed {
-            self.emit_changed("session_title_updated");
-        }
+        if changed { self.emit_changed("session_title_updated"); }
         Ok(updated)
     }
 
@@ -276,178 +147,79 @@ impl BotsService {
         let (updated, reason) = {
             let mut inner = self.inner.lock_or_recover();
             let resolved_workers = resolved_item_workers(&inner.items);
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
-
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
             if bot.is_main_session(session_id) {
-                return Err(
-                    "Main thread cannot be closed; use Reset Main to start a fresh Main context"
-                        .to_string(),
-                );
+                return Err("Main thread cannot be closed; use Reset Main to start a fresh Main context".to_string());
             }
-
-            let idx = bot
-                .sessions
-                .iter()
-                .position(|s| s.id == session_id || s.session_id == session_id)
+            let idx = bot.sessions.iter().position(|s| s.id == session_id || s.session_id == session_id)
                 .ok_or_else(|| format!("session not found on bot {bot_id}: {session_id}"))?;
-
-            let is_active_task =
-                bot.sessions[idx].source == BotSessionSource::Task && !bot.sessions[idx].archived;
-
+            let is_active_task = bot.sessions[idx].source == BotSessionSource::Task && !bot.sessions[idx].archived;
             let (closed_id, closed_conv_id, reason) = if is_active_task {
                 let sess = &mut bot.sessions[idx];
                 sess.archived = true;
                 sess.updated_at = now;
-                (
-                    sess.id.clone(),
-                    sess.session_id.clone(),
-                    "session_archived",
-                )
+                (sess.id.clone(), sess.session_id.clone(), "session_archived")
             } else {
                 let removed = bot.sessions.remove(idx);
                 (removed.id, removed.session_id, "session_deleted")
             };
-
-            if bot.active_session_id.as_deref() == Some(closed_id.as_str())
-                || bot.active_session_id.as_deref() == Some(closed_conv_id.as_str())
-            {
+            if bot.active_session_id.as_deref() == Some(closed_id.as_str()) || bot.active_session_id.as_deref() == Some(closed_conv_id.as_str()) {
                 bot.active_session_id = fallback_active_session_id(bot, &resolved_workers);
             }
             bot.updated_at = now;
             let cloned = bot.clone();
             self.persist_registry_locked(&inner)?;
-            // Queued deliveries are deliberately NOT dropped with the thread:
-            // that silently discarded a queued owner answer. The recovery sweep
-            // re-homes any delivery whose session no longer exists
-            // (`recovery.rs::rehome_orphaned_deliveries`) on the next tick, or at
-            // boot, and drains it once the surviving thread is idle.
-            let runtime_dirty = inner.usage_limits.clear_stop(&closed_conv_id).is_some();
-            if runtime_dirty {
-                let _ = self.persist_runtime_state_locked(&inner);
-            }
+            // Queued deliveries stay put and are re-homed by recovery.rs::rehome_orphaned_deliveries.
+            if inner.usage_limits.clear_stop(&closed_conv_id).is_some() { let _ = self.persist_runtime_state_locked(&inner); }
             (cloned, reason)
         };
-
         self.emit_changed(reason);
         Ok(updated)
     }
 
     /// Close a non-Main thread on behalf of `mt-bot thread close --id <thread_id>`.
-    ///
-    /// Strictly enforces Main thread protection, removes normal Chat/Automation and
-    /// finished/abandoned Task threads directly from `bot.sessions`, and preserves
-    /// the archive-without-killing-live-worker rule for running Task threads.
-    pub fn session_close_from_cli(
-        &self,
-        bot_id: &str,
-        session_id: &str,
-    ) -> Result<(BotRecord, String, &'static str), (u16, String)> {
+    pub fn session_close_from_cli(&self, bot_id: &str, session_id: &str) -> Result<(BotRecord, String, &'static str), (u16, String)> {
         let target = session_id.trim();
-        if target.is_empty() {
-            return Err((400, "thread id must not be empty".to_string()));
-        }
+        if target.is_empty() { return Err((400, "thread id must not be empty".to_string())); }
         let now = now_ms();
         let (updated, closed_id, action, reason) = {
             let mut inner = self.inner.lock_or_recover();
             let resolved_workers = resolved_item_workers(&inner.items);
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| (404, format!("bot not found: {bot_id}")))?;
-
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| (404, format!("bot not found: {bot_id}")))?;
             if bot.is_main_session(target) {
-                return Err((
-                    403,
-                    "Main thread cannot be closed; use Reset Main to start a fresh Main context"
-                        .to_string(),
-                ));
+                return Err((403, "Main thread cannot be closed; use Reset Main to start a fresh Main context".to_string()));
             }
-
-            let idx = bot
-                .sessions
-                .iter()
-                .position(|s| {
-                    s.id == target
-                        || s.session_id == target
-                        || (s.source == BotSessionSource::Task
-                            && s.worker_id.as_deref() == Some(target))
-                })
-                .ok_or_else(|| (404, format!("session not found on bot {bot_id}: {target}")))?;
-
-            if bot.is_main_session(&bot.sessions[idx].id)
-                || bot.is_main_session(&bot.sessions[idx].session_id)
-            {
-                return Err((
-                    403,
-                    "Main thread cannot be closed; use Reset Main to start a fresh Main context"
-                        .to_string(),
-                ));
+            let idx = bot.sessions.iter().position(|s| {
+                s.id == target || s.session_id == target || (s.source == BotSessionSource::Task && s.worker_id.as_deref() == Some(target))
+            }).ok_or_else(|| (404, format!("session not found on bot {bot_id}: {target}")))?;
+            if bot.is_main_session(&bot.sessions[idx].id) || bot.is_main_session(&bot.sessions[idx].session_id) {
+                return Err((403, "Main thread cannot be closed; use Reset Main to start a fresh Main context".to_string()));
             }
-
             let is_live_task = bot.sessions[idx].source == BotSessionSource::Task
-                && bot.sessions[idx]
-                    .worker_status
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|st| {
-                        st.eq_ignore_ascii_case("running")
-                            || st.eq_ignore_ascii_case("waiting_answer")
-                    });
-
+                && bot.sessions[idx].worker_status.as_deref().map(str::trim)
+                    .is_some_and(|st| st.eq_ignore_ascii_case("running") || st.eq_ignore_ascii_case("waiting_answer"));
             if is_live_task && bot.sessions[idx].archived {
-                let wid_hint = bot.sessions[idx]
-                    .worker_id
-                    .as_deref()
-                    .unwrap_or("<worker_id>");
-                return Err((
-                    409,
-                    format!(
-                        "Task thread's worker is still running; stop it first with `mt-orch stop --worker {wid_hint}`"
-                    ),
-                ));
+                let wid_hint = bot.sessions[idx].worker_id.as_deref().unwrap_or("<worker_id>");
+                return Err((409, format!("Task thread's worker is still running; stop it first with `mt-orch stop --worker {wid_hint}`")));
             }
-
             let (closed_id, closed_conv_id, action, reason) = if is_live_task {
                 let sess = &mut bot.sessions[idx];
                 sess.archived = true;
                 sess.updated_at = now;
-                (
-                    sess.id.clone(),
-                    sess.session_id.clone(),
-                    "archived",
-                    "session_archived",
-                )
+                (sess.id.clone(), sess.session_id.clone(), "archived", "session_archived")
             } else {
                 let removed = bot.sessions.remove(idx);
-                (
-                    removed.id,
-                    removed.session_id,
-                    "deleted",
-                    "session_deleted",
-                )
+                (removed.id, removed.session_id, "deleted", "session_deleted")
             };
-
-            if bot.active_session_id.as_deref() == Some(closed_id.as_str())
-                || bot.active_session_id.as_deref() == Some(closed_conv_id.as_str())
-            {
+            if bot.active_session_id.as_deref() == Some(closed_id.as_str()) || bot.active_session_id.as_deref() == Some(closed_conv_id.as_str()) {
                 bot.active_session_id = fallback_active_session_id(bot, &resolved_workers);
             }
             bot.updated_at = now;
             let cloned = bot.clone();
-            self.persist_registry_locked(&inner)
-                .map_err(|e| (500, e))?;
-            let runtime_dirty = inner.usage_limits.clear_stop(&closed_conv_id).is_some();
-            if runtime_dirty {
-                let _ = self.persist_runtime_state_locked(&inner);
-            }
+            self.persist_registry_locked(&inner).map_err(|e| (500, e))?;
+            if inner.usage_limits.clear_stop(&closed_conv_id).is_some() { let _ = self.persist_runtime_state_locked(&inner); }
             (cloned, closed_id, action, reason)
         };
-
         self.emit_changed(reason);
         Ok((updated, closed_id, action))
     }
@@ -458,16 +230,8 @@ impl BotsService {
         let now = now_ms();
         let new_session = {
             let mut inner = self.inner.lock_or_recover();
-            let bot = inner
-                .bots
-                .iter_mut()
-                .find(|b| b.id == bot_id)
-                .ok_or_else(|| format!("bot not found: {bot_id}"))?;
-
-            let old_main_ids: Option<(String, String)> = bot
-                .main_session()
-                .map(|s| (s.id.clone(), s.session_id.clone()));
-
+            let bot = inner.bots.iter_mut().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
+            let old_main_ids: Option<(String, String)> = bot.main_session().map(|s| (s.id.clone(), s.session_id.clone()));
             let active_valid = bot.active_session_id.as_deref().is_some_and(|aid| bot.sessions.iter().any(|s| !s.archived && (s.id == aid || s.session_id == aid)));
             let was_active = !active_valid || old_main_ids.as_ref().is_some_and(|(oid, oconv)| bot.active_session_id.as_deref().is_some_and(|aid| aid == oid || aid == oconv));
             if let Some((ref oid, _)) = old_main_ids {
@@ -478,82 +242,37 @@ impl BotsService {
                     if title.is_empty() || title.eq_ignore_ascii_case("main") { old_main.title = "Main (archived)".to_string(); old_main.title_auto = Some(false); }
                 }
             }
-
             let new_id = mt_host::mint_id("bsess");
             let record = BotSessionRecord {
-                id: new_id.clone(),
-                bot_id: bot.id.clone(),
-                title: "Main".to_string(),
-                agent: bot.agent,
-                session_id: new_id.clone(),
-                created_at: now,
-                updated_at: now,
-                source: BotSessionSource::Chat,
-                title_auto: Some(false),
-                automation_id: None,
-                archived: false,
-                worker_id: None,
-                worker_status: None,
-                parent_session_id: None,
-                worktree_path: None,
-                cwd: None,
-                extra: serde_json::Map::new(),
+                id: new_id.clone(), bot_id: bot.id.clone(), title: "Main".to_string(), agent: bot.agent,
+                session_id: new_id.clone(), created_at: now, updated_at: now, source: BotSessionSource::Chat,
+                title_auto: Some(false), automation_id: None, archived: false, worker_id: None, worker_status: None,
+                parent_session_id: None, worktree_path: None, cwd: None, extra: serde_json::Map::new(),
             };
             bot.sessions.insert(0, record.clone());
             bot.main_session_id = Some(new_id.clone());
-            if was_active {
-                bot.active_session_id = Some(new_id.clone());
-            }
+            if was_active { bot.active_session_id = Some(new_id.clone()); }
             bot.updated_at = now;
-
             self.persist_registry_locked(&inner)?;
-
             let mut runtime_dirty = false;
             if let Some((ref oid, ref oconv)) = old_main_ids {
-                let moved = inner.delivery_queue.reassign_session(
-                    bot_id,
-                    &[oid.as_str(), oconv.as_str()],
-                    &new_id,
-                );
-                if moved > 0 {
-                    runtime_dirty = true;
-                }
-                if inner.usage_limits.clear_stop(oid).is_some()
-                    || inner.usage_limits.clear_stop(oconv).is_some()
-                {
-                    runtime_dirty = true;
-                }
+                if inner.delivery_queue.reassign_session(bot_id, &[oid.as_str(), oconv.as_str()], &new_id) > 0 { runtime_dirty = true; }
+                if inner.usage_limits.clear_stop(oid).is_some() || inner.usage_limits.clear_stop(oconv).is_some() { runtime_dirty = true; }
             }
-            if runtime_dirty {
-                let _ = self.persist_runtime_state_locked(&inner);
-            }
+            if runtime_dirty { let _ = self.persist_runtime_state_locked(&inner); }
             record
         };
-
         self.emit_changed("main_session_reset");
         Ok(new_session)
     }
 
     /// List threads for a bot (active top-bar threads by default, or all including archived).
-    pub fn session_list(
-        &self,
-        bot_id: &str,
-        include_archived: bool,
-    ) -> Result<(Option<String>, Option<String>, Vec<BotSessionRecord>), String> {
+    pub fn session_list(&self, bot_id: &str, include_archived: bool) -> Result<(Option<String>, Option<String>, Vec<BotSessionRecord>), String> {
         let inner = self.inner.lock_or_recover();
-        let bot = inner
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .ok_or_else(|| format!("bot not found: {bot_id}"))?;
+        let bot = inner.bots.iter().find(|b| b.id == bot_id).ok_or_else(|| format!("bot not found: {bot_id}"))?;
         let main_id = bot.main_session_id_resolved().map(str::to_string);
         let active_id = bot.active_session_id.clone();
-        let threads = bot
-            .sessions
-            .iter()
-            .filter(|s| include_archived || !s.archived)
-            .cloned()
-            .collect();
+        let threads = bot.sessions.iter().filter(|s| include_archived || !s.archived).cloned().collect();
         Ok((main_id, active_id, threads))
     }
 

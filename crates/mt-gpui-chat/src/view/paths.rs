@@ -409,13 +409,15 @@ impl ChatView {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let mut found = false;
                 for (path, exists) in results {
+                    found |= exists;
                     this.path_exists_cache.insert(&path, exists);
                     this.path_probe_inflight.remove(&path);
                 }
                 this.path_probe_running = false;
                 this.path_probe_rev = this.path_probe_rev.wrapping_add(1);
-                // Continue any batches queued while this one ran.
+                if found { this.timeline_scroll.remeasure_all(); }
                 this.pump_path_probes(cx);
                 cx.notify();
             });

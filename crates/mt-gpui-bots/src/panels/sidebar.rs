@@ -24,16 +24,8 @@ fn sidebar_thread_is_active(selected: bool, active_surface: bool, active_session
 }
 
 fn sidebar_bot_session(bot: &BotRecord) -> Option<(String, String)> {
-    BotThreadProjection::from_parts(
-        bot,
-        &[],
-        &[],
-        &std::collections::BTreeMap::new(),
-        0,
-        &std::collections::HashSet::new(),
-    )
-        .active_session()
-        .map(|s| (s.id.clone(), s.session_id.clone()))
+    BotThreadProjection::from_parts(bot, &[], &[], &std::collections::BTreeMap::new(), 0, &std::collections::HashSet::new())
+        .active_session().map(|s| (s.id.clone(), s.session_id.clone()))
 }
 
 fn sidebar_thread_close_button(

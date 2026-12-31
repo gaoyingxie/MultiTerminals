@@ -10,6 +10,13 @@
 
 0.7.3 及更早的版本没有条目 —— 从那些版本升上来时，对话框只列得出 0.7.4 之后的内容。
 这一行故意放在第一个 `## ` 之前：应用按标题切节，写在文件末尾会被并进最后一节的正文。
+## 1.0.11
+
+(2026-12-31) Chat timeline scrollbar & scroll-jump fixes, plus Bot continuation directory and tab-stability fixes.
+
+- **Chat Scrollbar & Anti-Jump Timeline**: added a vertical scrollbar to the Chat timeline and eliminated three sources of scroll jumps: moved `Back to bottom` / `Jump to this question` into an absolute-positioned bottom overlay so showing or hiding them no longer resizes the timeline; applied uniform height hints on `ListState` across width changes and appended splices; and triggered accurate row/list remeasurement after layout-changing actions (thinking fold, code wrap, HTML source toggle, chat width/zoom, find highlight changes, and async path-link probes).
+- **Bot Continuation Directory & Tab Stability** (thanks `@yujunyan`, commit `e34de89`): `Continue in a new session` now preserves the source session's working directory and, when started from a Bot thread, opens a new thread on the same Bot pinned to that directory with the handoff prompt delivered automatically; opened completed/failed Bot task tabs now stay visible in the sidebar and tab strip until closed instead of vanishing on tab switch; closing an active thread no longer falls back to a hidden completed task, and closing a background Chat tab no longer steals focus.
+
 ## 1.0.10
 
 （2026-12-25）Pi auto-title generation & sync fixes, and full-viewport image preview lightbox.

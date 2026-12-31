@@ -53,9 +53,7 @@ fn sanitize_cancelled_task_sessions(snapshot: &mut BotSnapshot) {
         if !active_ok {
             let hidden_completed = |s: &BotSessionRecord| {
                 s.source == mt_plugin_bots::types::BotSessionSource::Task
-                    && s.worker_status.as_deref().is_some_and(|st| {
-                        matches!(st.trim().to_ascii_lowercase().as_str(), "completed" | "done")
-                    })
+                    && s.worker_status.as_deref().is_some_and(|st| matches!(st.trim().to_ascii_lowercase().as_str(), "completed" | "done"))
             };
             bot.active_session_id = bot.main_session_id_resolved().map(str::to_string)
                 .or_else(|| bot.sessions.iter().rev().find(|s| !s.archived && !hidden_completed(s)).map(|s| s.id.clone()))
@@ -349,29 +347,14 @@ impl BotsUiState {
         state
     }
 
-    /// Keep track of history threads the owner opened. A thread that is the
-    /// active session or was opened while active stays in the sidebar/tab
-    /// strip until it is closed, so switching tabs never makes a tab vanish
-    /// and closing a new tab never resurrects a hidden one.
+    /// Remember history threads opened by the owner so switching tabs does not hide them until closed.
     fn remember_opened_active_threads(&mut self, now_ms: u64) {
-        let live: HashSet<String> = self
-            .snapshot
-            .bots
-            .iter()
-            .flat_map(|b| b.sessions.iter().filter(|s| !s.archived).map(|s| s.id.clone()))
-            .collect();
+        let live: HashSet<String> = self.snapshot.bots.iter().flat_map(|b| b.sessions.iter().filter(|s| !s.archived).map(|s| s.id.clone())).collect();
         self.opened_history_threads.retain(|id| live.contains(id));
-        let active_hidden: Vec<String> = self
-            .snapshot
-            .bots
-            .iter()
-            .filter_map(|bot| {
-                let proj = BotThreadProjection::for_bot(self, &bot.id, now_ms)?;
-                let active = proj.active_thread()?;
-                (active.hidden_by_default && !active.session.archived)
-                    .then(|| active.session.id.clone())
-            })
-            .collect();
+        let active_hidden: Vec<String> = self.snapshot.bots.iter().filter_map(|bot| {
+            let active = BotThreadProjection::for_bot(self, &bot.id, now_ms)?.active_thread()?.clone();
+            (active.hidden_by_default && !active.session.archived).then_some(active.session.id)
+        }).collect();
         self.opened_history_threads.extend(active_hidden);
     }
 
@@ -569,14 +552,7 @@ impl BotsUiState {
     }
     pub fn bot_sessions(&self) -> Vec<BotSessionRecord> {
         let Some(bot) = self.selected_bot() else { return Vec::new(); };
-        let proj = BotThreadProjection::from_parts(
-            bot,
-            &self.workers,
-            &self.snapshot.items,
-            &self.thread_activity,
-            0,
-            &self.opened_history_threads,
-        );
+        let proj = BotThreadProjection::from_parts(bot, &self.workers, &self.snapshot.items, &self.thread_activity, 0, &self.opened_history_threads);
         let vis: HashSet<&str> = proj.all_visible.iter().map(|t| t.session.id.as_str()).collect();
         sort_bot_sessions(&bot.sessions).into_iter().filter(|s| vis.contains(s.id.as_str())).collect()
     }

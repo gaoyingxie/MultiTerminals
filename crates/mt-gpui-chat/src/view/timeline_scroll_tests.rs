@@ -414,3 +414,147 @@ fn row_height_hint_and_estimated_height_reserve_fixed_meta_slot() {
     assert_eq!(state.metrics().offsets, offsets_before);
     assert_eq!(state.display_rows(), rows_before.as_slice());
 }
+
+#[test]
+fn unmeasured_zero_height_items_jump_to_top_and_apply_height_hints_prevents_it() {
+    // Reproduce GPUI List's first-layout / width-change state where off-screen
+    // items are rebuilt as `ListItem::Unmeasured { size_hint: None }` (0px).
+    let raw = ListState::new(80, gpui::ListAlignment::Top, px(400.));
+    raw.scroll_to(ListOffset { item_ix: 75, offset_in_item: px(0.) });
+    assert_eq!(raw.max_offset_for_scrollbar().y, px(0.));
+    raw.scroll_by(px(-60.));
+    assert_eq!(
+        raw.logical_scroll_top().item_ix,
+        80,
+        "without height hints, Bias::Right skips all 0px unmeasured items and jumps to the end (80)"
+    );
+
+    // After applying height hints (as ChatView's post-list canvas prepaint does
+    // on first layout and every width change), upward scroll never jumps to 0
+    // and scrollbar extent reflects the full transcript.
+    raw.reset(80);
+    TimelineScroll::apply_height_hints(&raw);
+    assert!((raw.max_offset_for_scrollbar().y.as_f32() - 80.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+    raw.scroll_to(ListOffset { item_ix: 75, offset_in_item: px(0.) });
+    raw.scroll_by(px(-60.));
+    let after_tick = raw.logical_scroll_top();
+    assert_eq!(after_tick.item_ix, 74);
+    assert!((after_tick.offset_in_item.as_f32() - (ROW_HEIGHT_HINT - 60.0)).abs() < 0.01);
+
+    // Even a large upward flick exceeding the 400px overdraw lands proportionally.
+    raw.scroll_by(px(-1000.));
+    let after_flick = raw.logical_scroll_top();
+    assert!(
+        (60..70).contains(&after_flick.item_ix),
+        "expected smooth mid-list landing after -1000px flick, got item {}",
+        after_flick.item_ix
+    );
+
+    // Monotonic upward scroll all the way to item 0 without jumping.
+    let mut prev = after_flick.item_ix;
+    for _ in 0..80 {
+        raw.scroll_by(px(-ROW_HEIGHT_HINT));
+        let cur = raw.logical_scroll_top().item_ix;
+        assert!(cur <= prev, "upward scroll must move monotonically: {prev} -> {cur}");
+        if prev > 0 {
+            assert!(prev - cur <= 2, "must not skip large ranges: {prev} -> {cur}");
+        }
+        prev = cur;
+        if cur == 0 { break; }
+    }
+    assert_eq!(prev, 0);
+}
+
+#[test]
+fn splice_append_populates_height_hints_for_scrollbar_and_scroll() {
+    let mut messages = conversation(20, "turn");
+    let mut state = ChatState::new();
+    state.set_messages(messages.clone());
+    let mut scroll = loaded_scroll(&state);
+    assert!((scroll.handle().max_offset_for_scrollbar().y.as_f32() - 20.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+
+    // Off-bottom append hits the `splice` fast path and must keep non-zero hints.
+    place_at(&scroll, 5, 10.0);
+    for i in 20..30 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        messages.push(ChatMessage::new(role, format!("turn #{i}")).with_id(format!("turn-{i}")));
+    }
+    state.set_messages(messages.clone());
+    assert_eq!(scroll.sync_replace(&state), SyncOutcome::Preserved);
+    assert_eq!(top(&scroll), (5, 10.0));
+    assert!((scroll.handle().max_offset_for_scrollbar().y.as_f32() - 30.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+
+    // Following-tail append via `splice` also keeps hints so upward scroll never jumps to 0.
+    scroll.follow_tail();
+    for i in 30..40 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        messages.push(ChatMessage::new(role, format!("turn #{i}")).with_id(format!("turn-{i}")));
+    }
+    state.set_messages(messages);
+    assert_eq!(scroll.sync_replace(&state), SyncOutcome::Following);
+    assert!((scroll.handle().max_offset_for_scrollbar().y.as_f32() - 40.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+    place_at(&scroll, 38, 0.0);
+    scroll.scroll_by(-80.0);
+    assert_eq!(scroll.handle().logical_scroll_top().item_ix, 37);
+}
+
+#[test]
+fn remeasure_row_and_remeasure_all_preserve_anchor_and_height_hints() {
+    let state = loaded_state(30);
+    let scroll = loaded_scroll(&state);
+    place_at(&scroll, 15, 24.0);
+
+    assert_eq!(scroll.remeasure_row(15), Some(15..16));
+    assert_eq!(top(&scroll), (15, 24.0));
+    assert!(!scroll.is_following());
+    assert!((scroll.handle().max_offset_for_scrollbar().y.as_f32() - 30.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+
+    scroll.remeasure_all();
+    assert_eq!(top(&scroll), (15, 24.0));
+    assert!(!scroll.is_following());
+    assert!((scroll.handle().max_offset_for_scrollbar().y.as_f32() - 30.0 * ROW_HEIGHT_HINT).abs() < 0.01);
+}
+
+#[test]
+fn chat_view_scrollbar_overlay_and_remeasure_wiring_invariants() {
+    let view_mod = include_str!("mod.rs");
+    let panels = include_str!("panels.rs");
+    let thinking = include_str!("thinking.rs");
+    let paths = include_str!("paths.rs");
+    let find_bar = include_str!("find_bar.rs");
+
+    // 1. Scrollbar attached to ChatView's list wrapper; post-list canvas restores hints before scrollbar.
+    let child_list = view_mod.find(".child(list)").expect("list child");
+    let canvas_pos = view_mod.find("apply_height_hints(&list_for_canvas)").expect("width-change hint recovery");
+    let scrollbar_pos = view_mod.find(".vertical_scrollbar(&list_state)").expect("vertical scrollbar");
+    let rail_pos = view_mod.find(".children(rail)").expect("question rail child");
+    let overlay_pos = view_mod.find(".children(overlay)").expect("back-to-bottom overlay child");
+    assert!(child_list < canvas_pos && canvas_pos < scrollbar_pos);
+    assert!(scrollbar_pos < rail_pos && rail_pos < overlay_pos);
+
+    // 2. Question rail stays on the left edge, horizontally disjoint from the right-edge scrollbar.
+    assert!(panels.contains(".left(px(1.))"), "question rail must stay on the left edge");
+
+    // 3. In-place row height changes remeasure without shifting DisplayRow count.
+    assert!(thinking.contains("toggle_reasoning") && thinking.contains("remeasure_row"));
+    assert!(paths.contains("path_probe_rev") && paths.contains("remeasure_all"));
+    assert!(find_bar.contains("toggle_find_case") && find_bar.contains("remeasure_all"));
+    for method in ["fn toggle_code_wrap", "fn toggle_visual_source", "fn set_chat_width", "fn set_zoom", "fn close_find", "fn set_find_query"] {
+        let start = view_mod.find(method).expect(method);
+        let snippet = &view_mod[start..(start + 360).min(view_mod.len())];
+        assert!(snippet.contains("remeasure_all"), "{method} must remeasure timeline rows");
+    }
+    assert!(panels.contains("this.toggle_code_wrap(cx)"));
+    assert!(panels.contains("this.toggle_visual_source(cx)"));
+
+    // 4. Back-to-bottom moved out of flow status_bars into an absolute bottom overlay.
+    let status_start = panels.find("fn render_status_bars").expect("render_status_bars");
+    let overlay_start = panels.find("fn render_timeline_overlay").expect("render_timeline_overlay");
+    let status_body = &panels[status_start..overlay_start];
+    let overlay_body = &panels[overlay_start..panels.find("fn render_background_strip").expect("next fn")];
+    assert!(status_body.contains("Following terminal"));
+    assert!(status_body.contains("Chat connection closed"));
+    assert!(!status_body.contains("Back to bottom"), "Back to bottom must not live in flow status_bars");
+    assert!(overlay_body.contains("Back to bottom"));
+    assert!(overlay_body.contains(".absolute()") && overlay_body.contains(".bottom(px(12.))"));
+}
